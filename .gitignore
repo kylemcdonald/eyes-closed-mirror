@@ -6,3 +6,4 @@ node_modules/
 dist/
 .wrangler/
 bench/*.log
+reports/
