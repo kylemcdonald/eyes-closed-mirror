@@ -108,7 +108,7 @@ export function lucasKanade(prev, cur, pts, n, guess, out, quality, residual) {
 }
 
 // Weighted least-squares 2D affine fit src -> dst. Returns [a, b, c, d, tx, ty]: x' = a x + b y + tx, y' = c x + d y + ty.
-function fitAffine(src, dst, w, n) {
+export function fitAffine(src, dst, w, n) {
   let sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, su = 0, sv = 0, sxu = 0, syu = 0, sxv = 0, syv = 0;
   for (let i = 0; i < n; i++) {
     const wi = w[i]; if (!wi) continue;
@@ -136,6 +136,7 @@ export class FusedTracker {
     this.vel = new Float32Array(2 * n);    // last per-point displacement, used as LK initial guess
     this.flow = new Float32Array(2 * n);
     this.q = new Float32Array(n); this.r = new Float32Array(n); this.w = new Float32Array(n);
+    this.ignore = new Uint8Array(n);       // 1 = point is covered (e.g. by a hand): its flow follows the occluder
     this.pyr = null; this.spare = null;
     this.alpha = 0.1;    // detector weight per frame for small (noise-level) disagreements
     this.sigmaFrac = 0.012; // disagreement scale (fraction of eye-band width) above which the detector takes over
@@ -143,10 +144,37 @@ export class FusedTracker {
     this.mode = 'affine'; // 'affine': all points follow one robust affine fit of the flow; 'points': per-point flow
     this.stats = {};
   }
-  reset() { this.pts = null; this.pyr = null; }
+  reset() { this.pts = null; this.pyr = null; this.shape = null; }
 
   // ctx: 2D context holding the current frame. det: Float32Array of detected points (frame px) or null.
+  // While some points are covered, place them from the shape seen when nothing was: an affine fit of that
+  // reference shape onto the visible points. Neither the detector (guessing under the hand) nor the flow
+  // (dragged by the hand) is reliable there; the rigid-ish eye region is.
+  applyShape() {
+    const n = this.n, w = this.shapeW ??= new Float32Array(n);
+    let hidden = 0;
+    for (let i = 0; i < n; i++) { w[i] = this.ignore[i] ? 0 : 1; hidden += this.ignore[i]; }
+    if (!this.pts) return;
+    if (!hidden) { (this.shape ??= new Float32Array(2 * n)).set(this.pts); return; }
+    if (!this.shape || n - hidden < 8) return;
+    const A = fitAffine(this.shape, this.pts, w, n);
+    if (!A) return;
+    for (let i = 0; i < n; i++) {
+      if (!this.ignore[i]) continue;
+      const x = this.shape[2 * i], y = this.shape[2 * i + 1];
+      const nx = A[0] * x + A[1] * y + A[4], ny = A[2] * x + A[3] * y + A[5];
+      this.vel[2 * i] += nx - this.pts[2 * i]; this.vel[2 * i + 1] += ny - this.pts[2 * i + 1];
+      this.pts[2 * i] = nx; this.pts[2 * i + 1] = ny;
+    }
+  }
+
   update(ctx, W, H, det, useFlow = true) {
+    const out = this.track(ctx, W, H, det, useFlow);
+    if (out && useFlow) this.applyShape();
+    return out;
+  }
+
+  track(ctx, W, H, det, useFlow) {
     const n = this.n;
     if (!useFlow) { this.pts = det ? det.slice() : null; this.pyr = null; return this.pts; }
     const ref = this.pts || det;
@@ -178,14 +206,18 @@ export class FusedTracker {
     // 1. optical flow from the previous frame
     lucasKanade(this.pyr, cur, this.pts, n, this.vel, this.flow, this.q, this.r);
     const t2 = performance.now();
-    // 2. robust affine motion model over all points (IRLS, Huber), to reject bad individual flows
-    for (let i = 0; i < n; i++) this.w[i] = this.q[i] > 2 && this.r[i] < 25 ? Math.min(this.q[i], 50) : 0;
+    // 2. robust affine motion model over all points (IRLS, Huber), to reject bad individual flows.
+    // Covered points are left out of the fit (unless that would leave too few) and follow the model.
+    let visible = 0;
+    for (let i = 0; i < n; i++) visible += !this.ignore[i];
+    const skip = (i) => this.q[i] <= 2 || this.r[i] >= 25 || (visible >= 8 && this.ignore[i]);
+    for (let i = 0; i < n; i++) this.w[i] = skip(i) ? 0 : Math.min(this.q[i], 50);
     let Aff = null;
     for (let it = 0; it < 3; it++) {
       Aff = fitAffine(this.pts, this.flow, this.w, n);
       if (!Aff) break;
       for (let i = 0; i < n; i++) {
-        if (this.q[i] <= 2 || this.r[i] >= 25) { this.w[i] = 0; continue; }
+        if (skip(i)) { this.w[i] = 0; continue; }
         const x = this.pts[2 * i], y = this.pts[2 * i + 1];
         const ex = Aff[0] * x + Aff[1] * y + Aff[4] - this.flow[2 * i], ey = Aff[2] * x + Aff[3] * y + Aff[5] - this.flow[2 * i + 1];
         const e = Math.hypot(ex, ey);
@@ -199,15 +231,17 @@ export class FusedTracker {
       if (!Aff) break;
       const x = this.pts[2 * i], y = this.pts[2 * i + 1];
       const mx = Aff[0] * x + Aff[1] * y + Aff[4], my = Aff[2] * x + Aff[3] * y + Aff[5];
-      const bad = this.mode === 'affine' || this.q[i] <= 2 || this.r[i] >= 25 || Math.hypot(pred[2 * i] - mx, pred[2 * i + 1] - my) > 3;
+      const bad = this.mode === 'affine' || skip(i) || Math.hypot(pred[2 * i] - mx, pred[2 * i + 1] - my) > 3;
       if (bad) { pred[2 * i] = mx; pred[2 * i + 1] = my; outliers++; }
     }
     // 3. complementary filter with the detector
     let alpha = this.alpha, med = 0;
+    const hide = (i) => visible >= 8 && this.ignore[i];
     if (det) {
-      const errs = new Float32Array(n);
-      for (let i = 0; i < n; i++) errs[i] = Math.hypot(det[2 * i] - pred[2 * i], det[2 * i + 1] - pred[2 * i + 1]);
-      med = errs.slice().sort()[n >> 1];
+      // judged on visible points only: under a hand the detector's landmarks are guesses
+      const errs = [];
+      for (let i = 0; i < n; i++) if (!hide(i)) errs.push(Math.hypot(det[2 * i] - pred[2 * i], det[2 * i + 1] - pred[2 * i + 1]));
+      med = errs.sort((a, b) => a - b)[errs.length >> 1];
       if (med > this.snapPx) alpha = 1; // lost track: re-sync to the detector
     } else alpha = 0;
     // Per point: small detector/prediction disagreements are detector noise -> heavy filtering (alpha);

@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Occlusion tests</title>
+<style>
+  body { background: #111; color: #eee; font: 13px/1.4 system-ui, sans-serif; margin: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(5, 220px); gap: 6px; }
+  canvas { width: 220px; height: 220px; display: block; }
+  .cell { position: relative; } .cell span { position: absolute; left: 4px; top: 2px; font-size: 11px; text-shadow: 0 0 3px #000; }
+  pre { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h3>Hand occlusion: synthetic face + composited hand, eye-region masks</h3>
+<p>Columns: composite · ground truth occluder · A: multiclass segmenter on a face crop (body skin + clothes + other) ·
+B: hand landmarker polygon · A∪B. The summary also scores A2 (anything but face skin) and A3 (body skin + clothes, which
+the mirror uses: glasses count as "other" and should stay swapped). IoU/recall/precision are measured inside the
+eye-region hull only (the pixels the overlay would replace); a no-hand control row per face measures false positives.</p>
+<div class="grid" id="grid"></div>
+<pre id="log">running…</pre>
+<script type="module">
+// Static comparison of occluder-mask methods. Results land in window.__occ (and the page) for bench scripts.
+import { STABLE } from '/face.js';
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const { FaceLandmarker, ImageSegmenter, HandLandmarker, FilesetResolver } = await import(`${MP}/vision_bundle.mjs`);
+const fileset = await FilesetResolver.forVisionTasks(`${MP}/wasm`);
+const M = 'https://storage.googleapis.com/mediapipe-models';
+const delegate = new URLSearchParams(location.search).get('delegate') || 'GPU';
+const timed = async (name, f) => { const t = performance.now(); const r = await f(); log(`${name} loaded in ${(performance.now() - t) | 0} ms`); return r; };
+const logEl = document.getElementById('log'); let logText = '';
+const log = (s) => { logText += s + '\n'; logEl.textContent = logText; console.log(s); };
+
+const face = await timed('face landmarker', () => FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: `${M}/face_landmarker/face_landmarker/float16/1/face_landmarker.task`, delegate }, runningMode: 'IMAGE', numFaces: 1 }));
+const seg = await timed('multiclass segmenter (16 MB)', () => ImageSegmenter.createFromOptions(fileset, { baseOptions: { modelAssetPath: `${M}/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite`, delegate }, runningMode: 'IMAGE', outputConfidenceMasks: true, outputCategoryMask: false }));
+const hands = await timed('hand landmarker (7.8 MB)', () => HandLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: `${M}/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task`, delegate }, runningMode: 'IMAGE', numHands: 2, minHandDetectionConfidence: 0.3, minHandPresenceConfidence: 0.3 }));
+
+const load = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+const S = 1024;
+// hand placement in face-image coordinates: which cutout, centre, height, rotation
+const POSES = [
+  { name: 'no hand (control)', hand: null },
+  { name: 'palm over right eye', hand: 'open', at: 'eyeR', dx: 0.0, dy: 0.55, h: 1.15, rot: 0.15 },
+  { name: 'fingers across both eyes', hand: 'open', at: 'mid', dx: -0.15, dy: 0.75, h: 1.25, rot: -1.2 },
+  { name: 'from above, over left eye', hand: 'down', at: 'eyeL', dx: 0.05, dy: -0.5, h: 1.1, rot: 0.1 },
+  { name: 'fingertips at eye corner', hand: 'open', at: 'eyeR', dx: -0.55, dy: 0.95, h: 1.0, rot: 0.6 },
+];
+const imgs = { open: await load('/bench/hands/open.png'), down: await load('/bench/hands/down.png') };
+// sanity check: does the hand landmarker see the cutout on its own (white background, like the source photo)?
+for (const k of ['open', 'down']) {
+  const c = document.createElement('canvas'); c.width = 640; c.height = 640; const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, 640, 640); x.drawImage(imgs[k], 170, 60, 288 * 1.4, 378 * 1.4);
+  log(`hand landmarker on bare '${k}' cutout: ${hands.detect(c).landmarks.length} hand(s)`);
+}
+const faces = ['synthetic-1', 'synthetic-2', 'synthetic-3', 'synthetic-4'];
+const results = [];
+const grid = document.getElementById('grid');
+const mk = () => { const c = document.createElement('canvas'); c.width = c.height = S; return c; };
+function cell(c, label) { const d = document.createElement('div'); d.className = 'cell'; d.append(c); const s = document.createElement('span'); s.textContent = label; d.append(s); grid.append(d); }
+
+// region the overlay replaces: hull of the stable eye-region landmarks (as a filled mask)
+function regionMask(lm) {
+  const c = mk(), x = c.getContext('2d');
+  const pts = STABLE.map((i) => [lm[i].x * S, lm[i].y * S]);
+  // convex hull (monotone chain)
+  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [], hi = [];
+  for (const p of pts) { while (lo.length >= 2 && cross(lo.at(-2), lo.at(-1), p) <= 0) lo.pop(); lo.push(p); }
+  for (const p of pts.slice().reverse()) { while (hi.length >= 2 && cross(hi.at(-2), hi.at(-1), p) <= 0) hi.pop(); hi.push(p); }
+  const hull = lo.slice(0, -1).concat(hi.slice(0, -1));
+  x.fillStyle = '#fff'; x.beginPath(); hull.forEach(([a, b], i) => (i ? x.lineTo(a, b) : x.moveTo(a, b))); x.fill();
+  return { c, hull };
+}
+const alphaOf = (c) => { const d = c.getContext('2d').getImageData(0, 0, S, S).data; const a = new Float32Array(S * S); for (let i = 0; i < a.length; i++) a[i] = d[i * 4 + 3] / 255; return a; };
+const lumOf = (c) => { const d = c.getContext('2d').getImageData(0, 0, S, S).data; const a = new Float32Array(S * S); for (let i = 0; i < a.length; i++) a[i] = d[i * 4] / 255; return a; };
+
+// A: segment a square crop around the face (much finer than the full frame at 256x256), occluder = body skin + clothes + others
+function segMask(img, lm) {
+  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+  for (const p of lm) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
+  const size = Math.max(x1 - x0, y1 - y0) * S * 1.6, cx = (x0 + x1) / 2 * S, cy = (y0 + y1) / 2 * S;
+  const crop = document.createElement('canvas'); crop.width = crop.height = 256;
+  crop.getContext('2d').drawImage(img, cx - size / 2, cy - size / 2, size, size, 0, 0, 256, 256);
+  const t = performance.now();
+  const r = seg.segment(crop);
+  const ms = performance.now() - t;
+  const cm = r.confidenceMasks.map((m) => m.getAsFloat32Array());
+  const [mw, mh] = [r.confidenceMasks[0].width, r.confidenceMasks[0].height];
+  const small = document.createElement('canvas'); small.width = mw; small.height = mh;
+  const sx = small.getContext('2d'), id = sx.createImageData(mw, mh);
+  const variant = (fn) => {
+    for (let i = 0; i < mw * mh; i++) id.data[i * 4 + 3] = Math.round(Math.min(1, Math.max(0, fn(i))) * 255);
+    sx.putImageData(id, 0, 0);
+    const c = mk(); c.getContext('2d').drawImage(small, 0, 0, mw, mh, cx - size / 2, cy - size / 2, size, size);
+    return c;
+  };
+  // categories: 0 background, 1 hair, 2 body-skin, 3 face-skin, 4 clothes, 5 others (accessories)
+  const out = {
+    c: variant((i) => cm[2][i] + cm[4][i] + cm[5][i]),     // A: body-skin + clothes + others
+    notFace: variant((i) => 1 - cm[3][i]),                  // A2: anything that isn't face skin
+    bodyOnly: variant((i) => cm[2][i] + cm[4][i]),          // A3: body-skin + clothes (glasses stay swapped)
+    ms,
+  };
+  r.close?.();
+  return out;
+}
+// B: hand landmarks -> filled palm polygon + capsule fingers + forearm stub
+const FINGERS = [[0, 1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
+function handMask(img) {
+  const t = performance.now();
+  const r = hands.detect(img);
+  const ms = performance.now() - t;
+  const c = mk(), x = c.getContext('2d');
+  x.fillStyle = x.strokeStyle = '#fff'; x.lineCap = x.lineJoin = 'round';
+  for (const h of r.landmarks) drawHand(x, h.map((p) => [p.x * S, p.y * S]));
+  return { c, ms, n: r.landmarks.length };
+}
+function drawHand(x, P) {
+  const d = (a, b) => Math.hypot(P[a][0] - P[b][0], P[a][1] - P[b][1]);
+  const fw = 0.95 * (d(5, 9) + d(9, 13) + d(13, 17)) / 3; // finger width ~ knuckle spacing
+  x.beginPath(); [0, 1, 2, 5, 9, 13, 17].forEach((i, k) => (k ? x.lineTo(...P[i]) : x.moveTo(...P[i]))); x.closePath(); x.fill();
+  x.lineWidth = fw; x.stroke();
+  for (const f of FINGERS) { x.lineWidth = fw * (f[0] === 0 ? 1.1 : 1); x.beginPath(); f.forEach((i, k) => (k ? x.lineTo(...P[i]) : x.moveTo(...P[i]))); x.stroke(); }
+  // forearm: extend wrist away from the middle knuckle
+  const vx = P[0][0] - P[9][0], vy = P[0][1] - P[9][1];
+  x.lineWidth = fw * 2.6; x.beginPath(); x.moveTo(...P[0]); x.lineTo(P[0][0] + vx * 1.5, P[0][1] + vy * 1.5); x.stroke();
+}
+function score(pred, gt, region) {
+  let tp = 0, fp = 0, fn = 0, n = 0;
+  for (let i = 0; i < gt.length; i++) {
+    if (region[i] < 0.5) continue;
+    n++;
+    const p = pred[i] > 0.5, g = gt[i] > 0.5;
+    if (p && g) tp++; else if (p) fp++; else if (g) fn++;
+  }
+  return { iou: +(tp / Math.max(1, tp + fp + fn)).toFixed(3), recall: +(tp / Math.max(1, tp + fn)).toFixed(3), precision: +(tp / Math.max(1, tp + fp)).toFixed(3), fpFrac: +(fp / Math.max(1, n)).toFixed(3) };
+}
+function tint(base, mask, color) {
+  const c = mk(), x = c.getContext('2d');
+  x.drawImage(base, 0, 0); x.fillStyle = 'rgba(0,0,0,.55)'; x.fillRect(0, 0, S, S);
+  const m = mk(), mx = m.getContext('2d'); mx.drawImage(mask, 0, 0); mx.globalCompositeOperation = 'source-in'; mx.fillStyle = color; mx.fillRect(0, 0, S, S);
+  x.drawImage(m, 0, 0); return c;
+}
+
+for (const f of faces) {
+  const faceImg = await load(`/bench/faces/${f}.jpg`);
+  const lm = face.detect(faceImg).faceLandmarks[0];
+  if (!lm) continue;
+  const P = (i) => [lm[i].x * S, lm[i].y * S];
+  const iod = Math.hypot(P(33)[0] - P(263)[0], P(33)[1] - P(263)[1]);
+  const anchors = { eyeR: P(159), eyeL: P(386), mid: P(168) };
+  const { c: regionC, hull } = regionMask(lm);
+  const region = alphaOf(regionC);
+  for (const pose of POSES) {
+    const gtC = mk(), gx = gtC.getContext('2d');
+    if (pose.hand) {
+      const hand = imgs[pose.hand];
+      const hh = pose.h * iod * 2.2, hw = hh * hand.width / hand.height;
+      const [ax, ay] = anchors[pose.at];
+      gx.translate(ax + pose.dx * iod, ay + pose.dy * iod); gx.rotate(pose.rot);
+      gx.drawImage(hand, -hw / 2, -hh / 2, hw, hh);
+    }
+    const comp = mk(), cx = comp.getContext('2d'); cx.drawImage(faceImg, 0, 0, S, S); cx.drawImage(gtC, 0, 0);
+    const gt = alphaOf(gtC);
+    let gtArea = 0, regArea = 0; for (let i = 0; i < gt.length; i++) if (region[i] > 0.5) { regArea++; if (gt[i] > 0.5) gtArea++; }
+    // does face tracking survive the hand?
+    const lmOcc = face.detect(comp).faceLandmarks[0];
+    let lmErr = null;
+    if (lmOcc) { let s = 0; for (const i of STABLE) s += Math.hypot((lmOcc[i].x - lm[i].x) * S, (lmOcc[i].y - lm[i].y) * S); lmErr = +(s / STABLE.length / iod * 100).toFixed(1); }
+    const A = segMask(comp, lm), B = handMask(comp);
+    const a = alphaOf(A.c), b = alphaOf(B.c), ab = a.map((v, i) => Math.max(v, b[i]));
+    const row = { face: f, pose: pose.name, covered: +(gtArea / regArea).toFixed(2), faceLmErrPctIod: lmErr,
+      A: { ...score(a, gt, region), ms: +A.ms.toFixed(1) }, A2: score(alphaOf(A.notFace), gt, region), A3: score(alphaOf(A.bodyOnly), gt, region),
+      B: { ...score(b, gt, region), ms: +B.ms.toFixed(1), hands: B.n }, AB: score(ab, gt, region) };
+    results.push(row);
+    log(JSON.stringify(row));
+    const unionC = mk(); { const u = unionC.getContext('2d'); u.drawImage(A.c, 0, 0); u.drawImage(B.c, 0, 0); }
+    const withHull = (c) => { const x = c.getContext('2d'); x.strokeStyle = '#ff0'; x.lineWidth = 4; x.beginPath(); hull.forEach(([p, q], i) => (i ? x.lineTo(p, q) : x.moveTo(p, q))); x.closePath(); x.stroke(); return c; };
+    cell(withHull(comp), `${f} · ${pose.name} · ${(row.covered * 100) | 0}% of region`);
+    cell(withHull(tint(comp, gtC, '#0f0')), 'ground truth');
+    cell(withHull(tint(comp, A.c, '#f0f')), `A seg IoU ${row.A.iou}`);
+    cell(withHull(tint(comp, B.c, '#0cf')), `B hand IoU ${row.B.iou}`);
+    cell(withHull(tint(comp, unionC, '#fc0')), `A∪B IoU ${row.AB.iou}`);
+  }
+}
+const handRows = results.filter((r) => r.covered > 0), clean = results.filter((r) => r.covered === 0);
+const mean = (k, m, rows = handRows) => +(rows.reduce((s, r) => s + r[k][m], 0) / rows.length).toFixed(3);
+const summary = {};
+for (const k of ['A', 'A2', 'A3', 'B', 'AB']) summary[k] = { iou: mean(k, 'iou'), recall: mean(k, 'recall'), precision: mean(k, 'precision'), cleanFalsePos: mean(k, 'fpFrac', clean) };
+summary.A.ms = mean('A', 'ms'); summary.B.ms = mean('B', 'ms');
+log('SUMMARY ' + JSON.stringify(summary));
+window.__occ = { results, summary };
+</script>
+</body>
+</html>

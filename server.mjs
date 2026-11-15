@@ -27,7 +27,7 @@ function resolve(urlPath) {
   const base = p.startsWith('/bench/') ? root : path.join(root, 'public');
   const file = path.normalize(path.join(base, p === '/' ? 'index.html' : p));
   if (!file.startsWith(base)) return null;
-  // clean URLs like Cloudflare's assets: /about -> about.html
+  // clean URLs like Cloudflare's assets: /page -> page.html
   if (!path.extname(file) && fs.existsSync(file + '.html')) return file + '.html';
   return file;
 }
@@ -47,6 +47,10 @@ async function handler(req, res) {
     }
     if (url.pathname === '/api/edit' && req.method === 'POST') {
       const model = url.searchParams.get('model') || 'gpt-image-2.6-flare@low-816';
+      if (!availableModels().some((m) => m.id === model)) {
+        res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '300' });
+        return res.end(JSON.stringify({ error: `no API key for ${model}: add OPENAI_API_KEY to .env and restart` }));
+      }
       const prompt = req.headers['x-prompt'] ? decodeURIComponent(req.headers['x-prompt']) : DEFAULT_PROMPT;
       const jpeg = await readBody(req);
       const t0 = Date.now();
@@ -58,6 +62,7 @@ async function handler(req, res) {
       return res.end(out.data);
     }
     const file = resolve(url.pathname);
+    if (['/about', '/about.html', '/mirror', '/mirror.html'].includes(url.pathname)) { res.writeHead(301, { Location: '/' }); return res.end(); }
     if (!file || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); return res.end('not found'); }
     res.writeHead(200, { 'Content-Type': TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
     fs.createReadStream(file).pipe(res);

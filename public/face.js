@@ -3,15 +3,38 @@ export const MP_VERSION = '0.10.14';
 const MP = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
 const MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 
-export async function createLandmarker(runningMode = 'VIDEO') {
-  const { FaceLandmarker, FilesetResolver } = await import(`${MP}/vision_bundle.mjs`);
-  const fileset = await FilesetResolver.forVisionTasks(`${MP}/wasm`);
-  const make = (delegate) => FaceLandmarker.createFromOptions(fileset, {
+// One WASM fileset shared by every task (the ~9 MB wasm is downloaded and compiled once).
+let filesetPromise = null;
+function vision() {
+  return (filesetPromise ??= (async () => {
+    const mod = await import(`${MP}/vision_bundle.mjs`);
+    return { mod, fileset: await mod.FilesetResolver.forVisionTasks(`${MP}/wasm`) };
+  })());
+}
+async function withDelegate(make) {
+  try { return await make('GPU'); } catch (e) { console.warn('GPU delegate failed, using CPU', e); return await make('CPU'); }
+}
+
+export async function createLandmarker(runningMode = 'IMAGE') {
+  const { mod, fileset } = await vision();
+  return withDelegate((delegate) => mod.FaceLandmarker.createFromOptions(fileset, {
     baseOptions: { modelAssetPath: MODEL, delegate },
     runningMode, numFaces: 1, outputFaceBlendshapes: true,
     minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
-  });
-  try { return await make('GPU'); } catch { return await make('CPU'); }
+  }));
+}
+
+// Occlusion: the multiclass selfie segmenter labels every pixel as background / hair / body-skin / face-skin /
+// clothes / other. A hand is body-skin, so "body-skin + clothes" over the eye region is what must stay in front.
+// (bench/occlusion.html compares this with a hand-landmarker polygon: IoU 0.82 vs 0.41, no false positives.)
+export const SEG_BODY_SKIN = 2, SEG_CLOTHES = 4;
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
+export async function createSegmenter() {
+  const { mod, fileset } = await vision();
+  return withDelegate((delegate) => mod.ImageSegmenter.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: SEG_MODEL, delegate },
+    runningMode: 'IMAGE', outputConfidenceMasks: true, outputCategoryMask: false,
+  }));
 }
 
 // Landmarks that DON'T move when the eyelids close. The eyelid contour itself (and the upper-lid crease)

@@ -4,18 +4,22 @@
 // 3. Find landmarks in the returned image, triangulate the *stable* eye-region landmarks (not the lids).
 // 4. Every frame: warp the closed-eye image onto the live face with that mesh, then blend it with the
 //    FaceSubstitution clone trick: out = src + blur(live) - blur(src), with both blurs masked to the mesh.
-import { createLandmarker, STABLE, WEIGHTS, EYE_R, EYE_L, eyesClosedScore, stableDrift } from './face.js';
+// 5. Occlusion: a segmenter finds hands (body skin) over the eye region; there the live frame stays on top.
+// Startup is parallel: the tracker downloads while the camera opens, and the first frame is sent for editing
+// before the tracker is ready, so the mirror can open with the eyes already closed.
+import { createLandmarker, createSegmenter, SEG_BODY_SKIN, SEG_CLOTHES, STABLE, WEIGHTS, EYE_R, EYE_L, eyesClosedScore, stableDrift } from './face.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { FusedTracker, setWindow } from './flow.js';
-// phones: smaller optical-flow windows to keep per-frame tracking cheap
-if (matchMedia('(pointer: coarse)').matches) setWindow(6);
+// phones: smaller optical-flow windows to keep per-frame tracking cheap, occlusion mask every other frame
+const phone = matchMedia('(pointer: coarse)').matches;
+if (phone) setWindow(6);
 
 const $ = (s) => document.querySelector(s);
 const params = new URLSearchParams(location.search);
 const demo = params.get('demo'); // e.g. ?demo=synthetic-1 uses a test face instead of the camera
 const settings = {
   model: params.get('model') || localStorage.getItem('ecm.model') || 'gpt-image-2.6-flare@low-816',
-  view: 'final', blur: 20, auto: !params.has('bench'), mirror: true,
+  view: params.get('view') || 'final', blur: 20, auto: !params.has('bench'), mirror: true,
   hud: params.get('ui') === '1', // settings + HUD hidden by default; double-tap or press H to show
   // Tracking. 'image' = MediaPipe IMAGE mode every frame (no internal smoothing, so no lag; noisy on its own).
   // 'video' = VIDEO mode (MediaPipe smooths landmarks internally, which lags fast motion).
@@ -23,7 +27,12 @@ const settings = {
   detector: params.get('detector') || 'image',
   flow: params.get('flow') !== '0',
   smooth: +(params.get('smooth') ?? 0),
+  occlusion: params.get('occlusion') !== '0',
 };
+// The tracker starts downloading right away, in parallel with the camera permission prompt.
+let imageLM = null, videoLM = null;
+const trackerReady = createLandmarker('IMAGE').then((l) => { imageLM = l; return l; });
+trackerReady.catch(() => {});
 
 // ---------------------------------------------------------------- input source
 // Every new camera frame is copied ONCE into `frameSource` (a canvas). Tracking, the face crop and the
@@ -131,14 +140,44 @@ function demoMap(T, x, y) {
   const c = Math.cos(T.rot), s = Math.sin(T.rot);
   return [T.cx + c * lx - s * ly, T.cy + s * lx + c * ly];
 }
+// Demo occluder (&hand=open|down): a real hand photo (bench/hands, cut out by bench/make-hands.py) that
+// periodically rises over one eye, slides across to the other and drops away. It is drawn in face-image
+// coordinates, so it moves with the head, and into handGT too: the ground truth for the occlusion benchmark.
+const demoHand = params.get('hand');
+let handImg = null, handGT = null, demoEyes = null;
+if (demoHand) { handImg = new Image(); handImg.src = `/bench/hands/${demoHand === 'down' ? 'down' : 'open'}.png`; }
+const HAND_KEYS = [ // [phase, x, y, rot]: offsets from the right eye in inter-ocular distances
+  [0.00, 0.1, 2.6, 0.2], [0.14, 0.0, 0.55, 0.15], [0.32, 0.1, 0.6, 0.1], [0.50, 1.0, 0.7, -0.15],
+  [0.66, 1.05, 0.65, -0.1], [0.80, 0.9, 2.6, -0.2], [1.00, 0.1, 2.6, 0.2],
+];
+function handPose(t) {
+  const p = ((t / 1000) % 9) / 9; // 9 s cycle, the last stretch is hand-free
+  let k = 0; while (HAND_KEYS[k + 1][0] < p) k++;
+  const [p0, ...a] = HAND_KEYS[k], [p1, ...b] = HAND_KEYS[k + 1];
+  const u = (p - p0) / (p1 - p0), e = u * u * (3 - 2 * u);
+  return a.map((v, i) => v + (b[i] - v) * e);
+}
+function drawDemoHand(c, t) {
+  if (!handImg?.complete || !demoEyes) return;
+  const [hx, hy, rot] = handPose(t), { r, iod } = demoEyes;
+  const hh = 2.4 * iod, hw = hh * handImg.width / handImg.height;
+  c.translate(r[0] + hx * iod, r[1] + hy * iod); c.rotate(rot);
+  c.drawImage(handImg, -hw / 2, -hh / 2, hw, hh);
+}
 let noiseTiles = null;
 function drawDemo(t) {
   const c = frameCtx, T = demoTransform(t);
   c.fillStyle = '#ddd'; c.fillRect(0, 0, W, H);
-  c.save();
-  c.translate(T.cx, T.cy); c.rotate(T.rot);
-  c.drawImage(demoImg, -demoImg.width * T.s / 2, -demoImg.height * T.s / 2, demoImg.width * T.s, demoImg.height * T.s);
-  c.restore();
+  const toFace = (ctx) => {
+    ctx.translate(T.cx, T.cy); ctx.rotate(T.rot); ctx.scale(T.s, T.s);
+    ctx.translate(-demoImg.width / 2, -demoImg.height / 2);
+  };
+  c.save(); toFace(c); c.drawImage(demoImg, 0, 0); drawDemoHand(c, t); c.restore();
+  if (demoHand && bench) {
+    handGT ??= Object.assign(document.createElement('canvas'), { width: W, height: H });
+    const g = handGT.getContext('2d', { willReadFrequently: true });
+    g.clearRect(0, 0, W, H); g.save(); toFace(g); drawDemoHand(g, t); g.restore();
+  }
   // webcam-like sensor noise, different every frame
   if (!noiseTiles) noiseTiles = [0, 1, 2, 3].map(() => {
     const n = document.createElement('canvas'); n.width = 256; n.height = 256;
@@ -160,6 +199,21 @@ function drawDemo(t) {
 // ---------------------------------------------------------------- WebGL2
 const canvas = $('#out');
 const gl = canvas.getContext('webgl2', { premultipliedAlpha: false, preserveDrawingBuffer: !!demo });
+// phones drop WebGL contexts under memory pressure; everything here is cheap to rebuild, so just start over
+canvas.addEventListener('webglcontextlost', (e) => e.preventDefault());
+canvas.addEventListener('webglcontextrestored', () => location.reload());
+
+// Occluder mask (hands etc.): the segmenter's output for a square crop around the eye region, sampled through
+// uOccRect (crop origin + size in normalized frame coords). The segmenter's soft edges spill into the gaps
+// between fingers, so the edge is placed fairly high: in the hand benchmark (&hand=open&bench=300) a 0.7 cut
+// gives IoU 0.79-0.81 at 94-95% recall, vs 0.71 at 0.2 (which covers nearly every hand pixel but also the gaps).
+const OCC_GLSL = `
+uniform sampler2D uOcc; uniform vec4 uOccRect; uniform float uOccOn;
+float occAt(vec2 uv) {
+  vec2 q = (uv - uOccRect.xy) / uOccRect.zw;
+  if (uOccOn < 0.5 || q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) return 0.0;
+  return smoothstep(0.5, 0.8, texture(uOcc, q).r);
+}`;
 
 const VS_QUAD = `#version 300 es
 in vec2 aPos; out vec2 vUv; uniform int uScreen; uniform bool uMirror;
@@ -190,13 +244,15 @@ precision highp float; out vec4 o; void main() { o = vec4(0.0, 0.0, 0.0, 0.3); }
 const FS_BLUR = `#version 300 es
 precision highp float; in vec2 vUv; out vec4 o;
 uniform sampler2D uTex, uWarp; uniform vec2 uStep; uniform int uPass; uniform float uSigma;
+${OCC_GLSL}
 void main() {
   vec3 sum = vec3(0.0); float wsum = 0.0, norm = 0.0;
   for (int i = -12; i <= 12; i++) {
     float g = exp(-float(i * i) / (2.0 * uSigma * uSigma));
     vec2 uv = vUv + float(i) * uStep;
     vec4 t = texture(uTex, uv);
-    float m = uPass == 0 ? step(0.45, texture(uWarp, uv).a) : t.a;
+    // occluded pixels are left out too, or a hand's colour would bleed into the clone offset around it
+    float m = uPass == 0 ? step(0.45, texture(uWarp, uv).a) * (1.0 - step(0.5, occAt(uv))) : t.a;
     sum += t.rgb * m * g; wsum += m * g; norm += g;
   }
   o = wsum > 1e-4 ? vec4(sum / wsum, wsum / norm) : vec4(0.0);
@@ -204,12 +260,14 @@ void main() {
 const FS_COMP = `#version 300 es
 precision highp float; in vec2 vUv; out vec4 o;
 uniform sampler2D uCam, uWarp, uSrcBlur, uDstBlur; uniform float uAmount; uniform int uView;
+${OCC_GLSL}
 void main() {
   vec3 cam = texture(uCam, vUv).rgb;
   vec4 w = texture(uWarp, vUv);
   float covered = step(0.25, w.a);
   float weight = w.a < 0.45 ? covered : clamp((w.a - 0.5) * 2.0, 0.0, 1.0);
-  weight = smoothstep(0.0, 1.0, weight);
+  float occ = occAt(vUv);
+  weight = smoothstep(0.0, 1.0, weight) * (1.0 - occ);
   vec4 sb = texture(uSrcBlur, vUv), db = texture(uDstBlur, vUv);
   vec3 offset = (sb.a > 0.01 && db.a > 0.01) ? db.rgb - sb.rgb : vec3(0.0);
   vec3 cloned = clamp(w.rgb + offset, 0.0, 1.0);
@@ -218,6 +276,9 @@ void main() {
     vec3 c = mix(cam * 0.3, vec3(1.0, 0.2, 0.4), weight * 0.8 + covered * 0.2);
     o = vec4(w.a > 0.25 && w.a < 0.45 ? vec3(0.2, 0.9, 1.0) : c, 1.0); return; }
   if (uView == 3) { o = vec4(mix(cam, w.rgb, weight * uAmount), 1.0); return; } // feather only, no clone
+  if (uView == 4) {                                                               // occluder: green = kept live
+    vec3 c = mix(cam * 0.45, vec3(1.0, 0.2, 0.4), covered * 0.35);
+    o = vec4(mix(c, vec3(0.2, 1.0, 0.4), occ * 0.75), 1.0); return; }
   o = vec4(mix(cam, cloned, weight * uAmount), 1.0);
 }`;
 
@@ -253,7 +314,7 @@ function fbo(w, h) {
 
 let holeVao, holeBuf; const holeData = new Float32Array(2 * 16 * 3 * 2);
 let P, quadVao, warpVao, warpPosBuf, warpTexBuf, warpIdxBuf, warpCount = 0;
-let camTex, srcTex, warpFbo, blurA, blurB, srcBlur, dstBlur;
+let camTex, srcTex, warpFbo, blurA, blurB, srcBlur, dstBlur, occTex;
 function setupGL() {
   P = { warp: compile(VS_WARP, FS_WARP), blur: compile(VS_QUAD, FS_BLUR), comp: compile(VS_QUAD, FS_COMP), hole: compile(VS_HOLE, FS_HOLE) };
   quadVao = gl.createVertexArray(); gl.bindVertexArray(quadVao);
@@ -276,6 +337,7 @@ function setupGL() {
   gl.bindVertexArray(null);
 
   camTex = texture(); srcTex = texture();
+  occTex = texture(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(1));
   resizeTargets();
 }
 
@@ -291,12 +353,16 @@ function resizeTargets() {
 }
 
 function bindTex(unit, tex, prog, name) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(prog.u[name], unit); }
+function bindOcc(unit, prog) {
+  bindTex(unit, occTex, prog, 'uOcc');
+  gl.uniform4fv(prog.u.uOccRect, occ.rect); gl.uniform1f(prog.u.uOccOn, occ.on ? 1 : 0);
+}
 function maskedBlur(inputTex, out) {
   const p = P.blur; gl.useProgram(p.p); gl.bindVertexArray(quadVao);
   gl.uniform1f(p.u.uSigma, 6.0);
   const stepPx = settings.blur / 6; // spread the 25 taps so the kernel covers roughly +-2*blur px
   gl.bindFramebuffer(gl.FRAMEBUFFER, blurA.fb); gl.viewport(0, 0, blurA.w, blurA.h);
-  bindTex(0, inputTex, p, 'uTex'); bindTex(1, warpFbo.tex, p, 'uWarp');
+  bindTex(0, inputTex, p, 'uTex'); bindTex(1, warpFbo.tex, p, 'uWarp'); bindOcc(2, p);
   gl.uniform2f(p.u.uStep, stepPx / W, 0); gl.uniform1i(p.u.uPass, 0);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
@@ -305,7 +371,8 @@ function maskedBlur(inputTex, out) {
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
 
-const VIEWS = ['final', 'warp', 'mask', 'feather', 'mesh'];
+const VIEWS = ['final', 'warp', 'mask', 'feather', 'mesh', 'occlusion'];
+const SHADER_VIEW = { final: 0, warp: 1, mask: 2, feather: 3, mesh: 0, occlusion: 4 };
 // Fan-triangulate each live eye contour, dilated around its centroid to include lashes and the lid crease.
 function updateHoles(lm) {
   let k = 0;
@@ -354,11 +421,60 @@ function render(livePts, freshFrame) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
   gl.uniform1i(p.u.uScreen, 1); gl.uniform1i(p.u.uMirror, settings.mirror ? 1 : 0);
   bindTex(0, camTex, p, 'uCam'); bindTex(1, warpFbo.tex, p, 'uWarp');
-  bindTex(2, srcBlur.tex, p, 'uSrcBlur'); bindTex(3, dstBlur.tex, p, 'uDstBlur');
+  bindTex(2, srcBlur.tex, p, 'uSrcBlur'); bindTex(3, dstBlur.tex, p, 'uDstBlur'); bindOcc(4, p);
   gl.uniform1f(p.u.uAmount, active ? state.amount : 0);
-  const v = VIEWS.indexOf(settings.view);
-  gl.uniform1i(p.u.uView, v === 4 ? 0 : v);
+  gl.uniform1i(p.u.uView, SHADER_VIEW[settings.view] ?? 0);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  return active;
+}
+
+// ---------------------------------------------------------------- occlusion (hands in front of the eyes)
+// Each tracked frame, a square crop around the eye band is segmented at the model's native 256x256. Cropping
+// (instead of segmenting the whole frame) puts all 256 px where they matter: ~2 camera px per mask px.
+const OCC_N = 256;
+const occ = {
+  seg: null, loading: false, on: false, rect: new Float32Array([0, 0, 1, 1]), frac: 0, ms: 0,
+  canvas: null, ctx: null, buf: new Uint8Array(OCC_N * OCC_N),
+};
+async function loadOcclusion() {
+  if (occ.seg || occ.loading || !settings.occlusion) return;
+  occ.loading = true;
+  try { occ.seg = await createSegmenter(); } catch (e) { console.warn('occlusion segmenter unavailable', e); }
+  occ.loading = false;
+}
+function updateOcclusion(pts) {
+  if (!settings.occlusion || !occ.seg || !pts) { occ.on = false; return; }
+  // phones: refresh every other frame (the previous mask keeps its own crop rect, so it stays registered)
+  if (phone && occ.on && (occ.tick = (occ.tick || 0) + 1) % 2) return;
+  occ.on = false;
+  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+  for (let i = 0; i < pts.length; i += 2) {
+    x0 = Math.min(x0, pts[i]); x1 = Math.max(x1, pts[i]); y0 = Math.min(y0, pts[i + 1]); y1 = Math.max(y1, pts[i + 1]);
+  }
+  // the band is wide and short; a square 1.25x its width also covers a hand's context below and above
+  const s = Math.max((x1 - x0) * W, (y1 - y0) * H) * 1.25, cx = (x0 + x1) / 2 * W, cy = (y0 + y1) / 2 * H;
+  if (!occ.canvas) {
+    occ.canvas = Object.assign(document.createElement('canvas'), { width: OCC_N, height: OCC_N });
+    occ.ctx = occ.canvas.getContext('2d', { alpha: false });
+  }
+  occ.ctx.fillStyle = '#808080'; occ.ctx.fillRect(0, 0, OCC_N, OCC_N);
+  occ.ctx.drawImage(frameSource, cx - s / 2, cy - s / 2, s, s, 0, 0, OCC_N, OCC_N);
+  const t0 = performance.now();
+  const r = occ.seg.segment(occ.canvas);
+  const body = r.confidenceMasks[SEG_BODY_SKIN].getAsFloat32Array(), clothes = r.confidenceMasks[SEG_CLOTHES].getAsFloat32Array();
+  for (let i = 0; i < occ.buf.length; i++) occ.buf[i] = Math.min(1, body[i] + clothes[i]) * 255;
+  // share of the eye band's bounding box that is covered (gates captures, extends the face-lost grace)
+  const toM = (v, c0) => Math.max(0, Math.min(OCC_N - 1, Math.round((v - c0) / s * OCC_N)));
+  const bx0 = toM(x0 * W, cx - s / 2), bx1 = toM(x1 * W, cx - s / 2), by0 = toM(y0 * H, cy - s / 2), by1 = toM(y1 * H, cy - s / 2);
+  let n = 0, tot = 0;
+  for (let y = by0; y <= by1; y += 2) for (let x = bx0; x <= bx1; x += 2) { tot++; if (occ.buf[y * OCC_N + x] > 127) n++; }
+  r.close?.();
+  occ.ms += (performance.now() - t0 - occ.ms) * 0.1;
+  gl.bindTexture(gl.TEXTURE_2D, occTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, OCC_N, OCC_N, 0, gl.RED, gl.UNSIGNED_BYTE, occ.buf);
+  occ.rect.set([(cx - s / 2) / W, (cy - s / 2) / H, s / W, s / H]);
+  occ.frac = tot ? n / tot : 0;
+  occ.on = true;
 }
 
 // ---------------------------------------------------------------- smoothing (One Euro filter, in pixels)
@@ -389,6 +505,15 @@ if (params.has('sigma')) tracker.sigmaFrac = +params.get('sigma');
 // Detected landmarks -> optical-flow-fused points -> optional One Euro -> normalized mesh positions.
 function trackLive(lm, t) {
   if (lm) STABLE.forEach((idx, i) => { detPx[i * 2] = lm[idx].x * W; detPx[i * 2 + 1] = lm[idx].y * H; });
+  // points under the last occluder mask don't steer the optical flow (their flow would follow the hand)
+  tracker.ignore.fill(0);
+  if (occ.on && tracker.pts) {
+    const [rx, ry, rw, rh] = occ.rect;
+    for (let i = 0; i < STABLE.length; i++) {
+      const u = (tracker.pts[2 * i] / W - rx) / rw, v = (tracker.pts[2 * i + 1] / H - ry) / rh;
+      if (u >= 0 && v >= 0 && u < 1 && v < 1) tracker.ignore[i] = occ.buf[Math.floor(v * OCC_N) * OCC_N + Math.floor(u * OCC_N)] > 100 ? 1 : 0;
+    }
+  }
   const px = tracker.update(frameCtx, W, H, lm ? detPx : null, settings.flow);
   if (!px) return null;
   for (let i = 0; i < STABLE.length; i++) {
@@ -403,8 +528,9 @@ const resetFilters = () => { filters.forEach((f) => { f[0].x = null; f[1].x = nu
 const state = {
   phase: 'loading', // loading | idle | watching | generating | ready | error
   amount: 0, target: 0, steadySince: 0, lastSeen: 0, genId: 0, last: null, message: '', thumb: null,
+  revealed: false, // false while the feed is frosted (startup)
+  occludedAt: -1e9, // last time a hand covered the eye band
 };
-let videoLM, imageLM;
 
 function faceMetrics(lm) {
   const iod = Math.hypot((lm[33].x - lm[263].x) * W, (lm[33].y - lm[263].y) * H);
@@ -413,55 +539,141 @@ function faceMetrics(lm) {
   return { iod, yaw };
 }
 
-async function capture(result) {
-  const lm = result.faceLandmarks[0];
-  const id = ++state.genId;
-  // square crop around the face, 1.8x the landmark bbox
+// Square crop (frame px) around a face: 1.8x the landmark bbox.
+function faceCrop(lm) {
   let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
   for (const p of lm) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
   const size = Math.max((x1 - x0) * W, (y1 - y0) * H) * 1.8;
   const cx = ((x0 + x1) / 2) * W, cy = ((y0 + y1) / 2) * H;
-  const crop = { x: cx - size / 2, y: cy - size / 2, s: size };
+  return { x: cx - size / 2, y: cy - size / 2, s: size };
+}
+function cropCanvas(src, crop) {
   const N = 1024, c = document.createElement('canvas'); c.width = c.height = N;
   const ctx = c.getContext('2d'); ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, N, N);
-  ctx.drawImage(frameSource, crop.x, crop.y, crop.s, crop.s, 0, 0, N, N);
-  const capturePts = STABLE.map((i) => [(lm[i].x * W - crop.x) / crop.s, (lm[i].y * H - crop.y) / crop.s]);
+  ctx.drawImage(src, crop.x, crop.y, crop.s, crop.s, 0, 0, N, N);
+  return c;
+}
+const cropPts = (lm, crop) => STABLE.map((i) => [(lm[i].x * W - crop.x) / crop.s, (lm[i].y * H - crop.y) / crop.s]);
 
+// POST the crop to the edit endpoint. Demo mode answers with the cached benchmark output for the test face
+// instead (no API call), after &lat=ms of simulated latency.
+async function requestEdit(cropC, signal) {
+  if (demo && params.get('gen') !== 'api') {
+    await new Promise((r) => setTimeout(r, +(params.get('lat') ?? 0)));
+    const r = await fetch(`/bench/out/gpt-image-2.6-flare_low/${demo}-0.jpg`, { signal });
+    if (!r.ok) throw new Error('no cached output; run the benchmark or use &gen=api');
+    return { blob: await r.blob(), apiMs: null };
+  }
+  const jpeg = await new Promise((res) => cropC.toBlob(res, 'image/jpeg', 0.9));
+  const r = await fetch(`/api/edit?model=${encodeURIComponent(settings.model)}`, { method: 'POST', body: jpeg, signal });
+  if (!r.ok) {
+    const err = new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    err.retryAfter = Number(r.headers.get('Retry-After')) || 0;
+    throw err;
+  }
+  return { blob: await r.blob(), apiMs: Number(r.headers.get('X-Api-Ms')) || null };
+}
+// The cached demo output is an edit of the whole test image, so its reference points come from that image.
+function demoCapturePts() {
+  const lm0 = imageLM.detect(demoImg).faceLandmarks[0];
+  return STABLE.map((i) => [lm0[i].x, lm0[i].y]);
+}
+
+function failed(id, e) {
+  if (id !== state.genId || e.name === 'AbortError') return;
+  // back off: 4 s, 8 s, 16 s … up to 2 min, or longer if the server asks (Retry-After)
+  state.failures = (state.failures || 0) + 1;
+  const wait = Math.max(Math.min(4000 * 2 ** (state.failures - 1), 120000), (e.retryAfter || 0) * 1000);
+  state.phase = 'error'; state.message = `edit failed: ${e.message} (retrying in ${Math.round(wait / 1000)} s)`; console.error(e);
+  state.retryAt = performance.now() + wait; // also holds off auto-capture for the next person
+  setTimeout(() => { if (state.phase === 'error') state.phase = 'idle'; }, wait);
+}
+
+async function capture(result) {
+  const lm = result.faceLandmarks[0];
+  const id = ++state.genId;
+  const crop = faceCrop(lm);
+  const c = cropCanvas(frameSource, crop);
+  const capturePts = demo ? null : cropPts(lm, crop);
   state.phase = 'generating'; state.message = `sending to ${settings.model}…`;
   const t0 = performance.now();
-  let blob, apiMs = null;
   try {
-    if (demo && params.get('gen') !== 'api') {
-      // Demo uses the cached benchmark output for this face (no API call); the crop is irrelevant.
-      const r = await fetch(`/bench/out/gpt-image-2.6-flare_low/${demo}-0.jpg`);
-      if (!r.ok) throw new Error('no cached output; run the benchmark or use &gen=api');
-      blob = await r.blob();
-      // capture points must refer to the *original* test image, so detect on it directly
-      const r0 = imageLM.detect(demoImg);
-      const lm0 = r0.faceLandmarks[0];
-      capturePts.splice(0, capturePts.length, ...STABLE.map((i) => [lm0[i].x, lm0[i].y]));
-    } else {
-      const jpeg = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.9));
-      const r = await fetch(`/api/edit?model=${encodeURIComponent(settings.model)}`, { method: 'POST', body: jpeg });
-      if (!r.ok) {
-        const err = new Error((await r.json().catch(() => ({}))).error || r.statusText);
-        err.retryAfter = Number(r.headers.get('Retry-After')) || 0;
-        throw err;
-      }
-      apiMs = Number(r.headers.get('X-Api-Ms')) || null;
-      blob = await r.blob();
-    }
-  } catch (e) {
-    if (id !== state.genId) return;
-    // back off: 4 s, 8 s, 16 s … up to 2 min, or longer if the server asks (Retry-After)
-    state.failures = (state.failures || 0) + 1;
-    const wait = Math.max(Math.min(4000 * 2 ** (state.failures - 1), 120000), (e.retryAfter || 0) * 1000);
-    state.phase = 'error'; state.message = `edit failed: ${e.message} (retrying in ${Math.round(wait / 1000)} s)`; console.error(e);
-    state.retryAt = performance.now() + wait; // also holds off auto-capture for the next person
-    setTimeout(() => { if (state.phase === 'error') state.phase = 'idle'; }, wait);
-    return;
+    const { blob, apiMs } = await requestEdit(c);
+    if (id !== state.genId) return; // person left while we were waiting
+    await applyEdit(blob, capturePts || demoCapturePts(), t0, apiMs);
+  } catch (e) { failed(id, e); }
+}
+
+// Speculative first capture, sent before the tracker has loaded (the edit takes ~5 s, the tracker 1-3 s, so
+// doing them in parallel removes the tracker load from the wait). Without landmarks the crop is a guess: the
+// browser's FaceDetector where it exists (Chrome on Android/macOS), else the centre of the frame, where a face
+// looking into a mirror usually is. When the tracker arrives it checks the face really was inside that crop;
+// if not, the result is dropped and the normal capture takes over.
+async function earlyCapture() {
+  if (bench || !settings.auto || params.get('early') === '0') return;
+  const t0 = performance.now();
+  // webcams start dark and ramp exposure: wait until brightness settles (or 1.2 s)
+  const probe = Object.assign(document.createElement('canvas'), { width: 16, height: 9 }).getContext('2d', { willReadFrequently: true });
+  let prev = -1, stable = 0;
+  while (performance.now() - t0 < 1200) {
+    await new Promise(requestAnimationFrame);
+    if (imageLM) return; // the tracker won the race: the normal path is just as fast now
+    probe.drawImage(frameSource, 0, 0, 16, 9);
+    const d = probe.getImageData(0, 0, 16, 9).data; let m = 0;
+    for (let i = 0; i < d.length; i += 4) m += d[i] + d[i + 1] + d[i + 2];
+    m /= 16 * 9 * 3;
+    stable = prev > 0 && Math.abs(m - prev) < 0.03 * prev && m > 25 ? stable + 1 : 0;
+    prev = m;
+    if (stable >= 4) break;
   }
-  if (id !== state.genId) return; // person left while we were waiting
+  if (imageLM || state.phase !== 'loading') return;
+
+  let crop = null;
+  if ('FaceDetector' in window) {
+    try {
+      const faces = await new window.FaceDetector({ fastMode: true, maxDetectedFaces: 1 }).detect(frameSource);
+      if (!faces.length) return; // nobody there yet; don't spend an edit
+      const b = faces[0].boundingBox, size = Math.max(b.width, b.height) * 2.3;
+      crop = { x: b.x + b.width / 2 - size / 2, y: b.y + b.height * 0.45 - size / 2, s: size };
+    } catch { /* not supported on this platform */ }
+  }
+  if (!crop) { const size = 0.85 * Math.min(W, H); crop = { x: (W - size) / 2, y: (H - size) / 2 - 0.04 * H, s: size }; }
+  const frame = Object.assign(document.createElement('canvas'), { width: W, height: H });
+  frame.getContext('2d').drawImage(frameSource, 0, 0);
+  const id = ++state.genId, ac = new AbortController();
+  state.phase = 'generating'; state.message = 'early capture…';
+  const tSend = performance.now();
+  const edit = requestEdit(cropCanvas(frame, crop), ac.signal);
+  edit.catch(() => {});
+  try {
+    await trackerReady;
+    // was there a usable face inside the guessed crop?
+    // Needed: the eye band (with a margin) inside the crop, and a face big enough to keep eyelid detail.
+    const lm = imageLM.detect(frame).faceLandmarks?.[0];
+    let inside = false;
+    if (lm) {
+      const xs = STABLE.map((i) => lm[i].x * W), ys = STABLE.map((i) => lm[i].y * H);
+      const bx0 = Math.min(...xs), bx1 = Math.max(...xs), by0 = Math.min(...ys), by1 = Math.max(...ys);
+      const m = 0.2 * (bx1 - bx0);
+      inside = bx0 - m >= crop.x && bx1 + m <= crop.x + crop.s && by0 - m >= crop.y && by1 + m <= crop.y + crop.s &&
+        bx1 - bx0 > 0.22 * crop.s;
+    }
+    if (!inside) {
+      console.info('early capture discarded:', lm ? 'face not inside the guessed crop' : 'no face');
+      ac.abort();
+      if (id === state.genId) state.phase = 'idle';
+      return;
+    }
+    const capturePts = demo ? demoCapturePts() : cropPts(lm, crop);
+    const { blob, apiMs } = await edit;
+    if (id !== state.genId) return;
+    await applyEdit(blob, capturePts, tSend, apiMs);
+    console.info(`early capture applied ${Math.round(performance.now() - t0)} ms after the camera opened`);
+  } catch (e) { failed(id, e); }
+}
+
+// Install a generated image: landmarks in it, mesh, texture.
+async function applyEdit(blob, capturePts, t0, apiMs) {
   state.failures = 0;
   const bmp = await createImageBitmap(blob);
   const det = imageLM.detect(bmp);
@@ -486,9 +698,11 @@ async function capture(result) {
 
   const total = Math.round(performance.now() - t0);
   state.last = { model: settings.model, total, apiMs, closed, drift, detected: !!genLm };
+  if (state.thumb) URL.revokeObjectURL(state.thumb);
   state.thumb = URL.createObjectURL(blob);
   $('#thumb').src = state.thumb;
   state.phase = 'ready'; state.target = 1; state.message = '';
+  if (!state.revealed) state.amount = 1; // still frosted: open straight onto closed eyes, no fade
 }
 
 function reset() {
@@ -498,31 +712,59 @@ function reset() {
 function update(result, t) {
   const lm = result?.faceLandmarks?.[0];
   if (lm) state.lastSeen = t;
-  const gone = t - state.lastSeen > 2000;
+  // A hand over the face often makes the detector lose it. If the eye band was covered just before, keep this
+  // person's generated image for longer instead of paying for a new one when the hand comes down.
+  const grace = state.occludedAt > state.lastSeen - 1500 ? 10000 : 2000;
+  const gone = t - state.lastSeen > grace;
   if (gone && state.phase !== 'idle' && state.phase !== 'loading') reset();
   if (!lm) {
     state.steadySince = 0;
-    // brief detector dropouts (motion blur, a hand) are bridged by optical flow alone for up to ~0.3 s
-    if (tracker.pts && t - state.lastSeen < 300) return trackLive(null, t);
+    // Brief detector dropouts (motion blur) are bridged by optical flow alone for up to ~0.3 s. A palm over one
+    // eye makes the detector drop out for longer, so with a hand in view the bridge stretches to 0.7 s (covered
+    // points are left out of the flow fit). Longer pure-flow bridges drift badly once too little face is visible.
+    const bridge = state.occludedAt > state.lastSeen - 500 ? 700 : 300;
+    if (tracker.pts && t - state.lastSeen < bridge) return trackLive(null, t);
     tracker.reset();
+    if (state.phase === 'ready' && state.amount > 0) state.amount = 0; // fade back in when the face returns
     return null;
   }
 
   if (state.phase === 'idle' || state.phase === 'watching') {
     const { iod, yaw } = faceMetrics(lm);
     const blink = eyesClosedScore(result) ?? 0;
-    const good = iod > 40 && Math.abs(yaw) < 0.18 && blink < 0.45;
+    const covered = occ.on && occ.frac > 0.05;
+    const good = iod > 40 && Math.abs(yaw) < 0.18 && blink < 0.45 && !covered;
+    // while still frosted there's nothing to look at yet, so don't make them hold still for long
+    const hold = state.revealed ? 700 : 150;
     if (!settings.auto) state.phase = 'idle';
-    else if (!good) { state.phase = 'watching'; state.steadySince = 0; state.message = blink >= 0.45 ? 'eyes open please' : 'look at the mirror'; }
-    else {
+    else if (!good) {
+      state.phase = 'watching'; state.steadySince = 0;
+      state.message = covered ? 'hands down' : blink >= 0.45 ? 'eyes open please' : 'look at the mirror';
+    } else {
       state.phase = 'watching'; state.message = 'hold still';
       if (!state.steadySince) state.steadySince = t;
-      if (t - state.steadySince > 700 && performance.now() >= (state.retryAt || 0)) capture(result);
+      if (t - state.steadySince > hold && performance.now() >= (state.retryAt || 0)) capture(result);
     }
   }
   updateHoles(lm); state.holes = true;
   return trackLive(lm, t);
 }
+
+// Frosted until the first eyes-closed frame is on screen, or until it's clear none is coming soon
+// (nobody in view, an error, auto-capture off, or 15 s).
+let cameraAt = 0;
+function maybeReveal(active, t) {
+  if (state.revealed || !imageLM) return;
+  const now = performance.now();
+  const nobody = now - trackerAt > 1500 && t - state.lastSeen > 1500;
+  if ((state.phase === 'ready' && active) || state.phase === 'error' || nobody || !settings.auto || bench || now - cameraAt > 15000) {
+    state.revealed = true;
+    document.body.classList.remove('loading');
+    console.info(`revealed ${Math.round(now - cameraAt)} ms after the camera opened (${state.phase === 'ready' ? 'eyes closed' : state.phase})`);
+    loadOcclusion(); // 16 MB; fetched only once the mirror is open so it never delays the first frame
+  }
+}
+let trackerAt = 0;
 
 // ---------------------------------------------------------------- HUD + mesh overlay
 const overlay = $('#overlay'), octx = overlay.getContext('2d');
@@ -556,6 +798,7 @@ function drawHud(fps) {
       ` · eyes-closed ${l.closed == null ? '?' : l.closed.toFixed(2)} · drift ${l.drift == null ? 'n/a' : (l.drift * 100).toFixed(1) + '% IOD'}<br>` : '') +
     `${fps.toFixed(0)} fps · tracking ${trackMs.toFixed(0)} ms/frame (display delayed by this)` +
     (settings.flow && tracker.stats.lkMs != null ? ` · optical flow ${tracker.stats.lkMs.toFixed(1)} ms` : '') +
+    (occ.seg ? ` · occlusion ${occ.ms.toFixed(1)} ms${occ.on ? `, ${(occ.frac * 100).toFixed(0)}% covered` : ''}` : settings.occlusion ? ' · occlusion loading' : '') +
     ` · view: ${settings.view}`;
 }
 
@@ -564,7 +807,7 @@ function toggleUI(show = !settings.hud) { settings.hud = show; $('#panel').hidde
 // double-tap anywhere (touch or mouse) toggles the settings
 let lastTap = 0;
 function onTap(e) {
-  if (e.target.closest('#panel, #info')) return;
+  if (e.target.closest('#panel')) return;
   const now = performance.now();
   if (now - lastTap < 350) { toggleUI(); lastTap = 0; } else lastTap = now;
 }
@@ -594,6 +837,7 @@ async function setupUI() {
   $('#tracking').onchange = (e) => {
     const v = e.target.value;
     settings.flow = v === 'flow'; settings.detector = v === 'video' ? 'video' : 'image';
+    if (v === 'video' && !videoLM) createLandmarker('VIDEO').then((l) => { videoLM = l; }); // loaded on demand only
     resetFilters();
   };
   await refreshCameraList();
@@ -602,6 +846,8 @@ async function setupUI() {
   };
   if (!demo) navigator.mediaDevices.addEventListener('devicechange', refreshCameraList);
   $('#auto').onchange = (e) => { settings.auto = e.target.checked; };
+  $('#occlusion').checked = settings.occlusion;
+  $('#occlusion').onchange = (e) => { settings.occlusion = e.target.checked; if (settings.occlusion) loadOcclusion(); };
   $('#mirror').onchange = (e) => { settings.mirror = e.target.checked; };
   $('#capture').onclick = () => { if (lastResult?.faceLandmarks?.length) capture(lastResult); };
   $('#reset').onclick = reset;
@@ -641,12 +887,17 @@ function benchStep(lm, t) {
         S.ev += err[i] * v; S.vv += v * v;
       }
       if (S.prevE) for (let i = 0; i < truth.length; i += 2) S.d.push(Math.hypot(err[i] - S.prevE[i], err[i + 1] - S.prevE[i + 1]));
+      if (name === 'output') { let m = 0; for (let i = 0; i < truth.length; i += 2) m += Math.hypot(err[i], err[i + 1]); (bench.timeline ??= []).push([bench.k, +(m / (truth.length / 2)).toFixed(1), lm ? 1 : 0, +(occ.frac || 0).toFixed(2)]); }
       S.prevE = err; S.frames.push(err);
     }
   }
   bench.prevTruth = truth;
   if (++bench.k === bench.warm + bench.N) {
-    const out = { tstats: tracker.stats, motion: params.get('motion') || 'slow', detector: settings.detector, flow: settings.flow, smooth: settings.smooth, frames: bench.N, trackMs: +trackMs.toFixed(1) };
+    const O = bench.occ;
+    const out = { occlusion: O && { iou: +(O.tp / (O.tp + O.fp + O.fn)).toFixed(3), recall: +(O.tp / (O.tp + O.fn)).toFixed(3),
+      precision: +(O.tp / (O.tp + O.fp)).toFixed(3),
+      byThreshold: Object.fromEntries(Object.entries(O.th).map(([k, [tp, fp, fn]]) => [k, { iou: +(tp / (tp + fp + fn)).toFixed(3), recall: +(tp / (tp + fn)).toFixed(3), precision: +(tp / (tp + fp)).toFixed(3) }])),
+      framesCovered: O.covered, frames: O.frames, segMs: +occ.ms.toFixed(1) }, tstats: tracker.stats, motion: params.get('motion') || 'slow', detector: settings.detector, flow: settings.flow, smooth: settings.smooth, frames: bench.N, trackMs: +trackMs.toFixed(1) };
     for (const [name, S] of Object.entries(bench.sets)) {
       const n = truth.length, mean = new Float64Array(n);
       for (const f of S.frames) for (let i = 0; i < n; i++) mean[i] += f[i] / S.frames.length;
@@ -661,6 +912,7 @@ function benchStep(lm, t) {
         missed: bench.N - S.frames.length,
       };
     }
+    out.timeline = bench.timeline;
     window.__bench = out; console.log('BENCH', JSON.stringify(out));
   }
 }
@@ -676,36 +928,81 @@ function loop(t) {
   if (fresh) {
     const t0 = performance.now();
     // synchronous: landmarks belong to exactly this snapshot
-    lastResult = settings.detector === 'video' ? videoLM.detectForVideo(frameSource, t) : imageLM.detect(frameSource);
-    pts = update(lastResult, t);
+    lastResult = settings.detector === 'video' && videoLM ? videoLM.detectForVideo(frameSource, t) : imageLM?.detect(frameSource);
+    pts = imageLM ? update(lastResult, t) : null;
     trackMs += (performance.now() - t0 - trackMs) * 0.1;
-    if (bench) benchStep(lastResult?.faceLandmarks?.[0], t);
+    if (bench?.L0) benchStep(lastResult?.faceLandmarks?.[0], t);
   } else if (lastResult?.faceLandmarks?.length) pts = livePts;
+  if (fresh) {
+    // segment only while something is (or is about to be) drawn over the eyes
+    updateOcclusion(warpCount || state.phase === 'watching' ? pts : null);
+    if (occ.on && occ.frac > 0.1) state.occludedAt = t;
+    if (bench && demoHand) benchOcclusion(pts);
+  }
   // fade in/out
   const dt = (t - lastT) / 1000; lastT = t;
   fps += (1 / Math.max(dt, 1e-3) - fps) * 0.05;
   state.amount += Math.sign(state.target - state.amount) * Math.min(Math.abs(state.target - state.amount), dt / 0.8);
   if (state.amount === 0 && state.target === 0 && state.phase === 'idle') warpCount = 0;
-  render(pts, fresh);
+  const active = render(pts, fresh);
+  maybeReveal(active, t);
   drawOverlay(pts);
   drawHud(fps);
   requestAnimationFrame(loop);
 }
 
+// Occlusion benchmark (&hand=open&bench=N): IoU of the occluder mask vs the drawn hand, inside the eye band.
+function benchOcclusion(pts) {
+  if (!handGT || !pts || !occ.on) return;
+  const B = (bench.occ ??= { tp: 0, fp: 0, fn: 0, frames: 0, covered: 0, th: { 50: [0, 0, 0], 100: [0, 0, 0], 140: [0, 0, 0], 180: [0, 0, 0] } });
+  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+  for (let i = 0; i < pts.length; i += 2) { x0 = Math.min(x0, pts[i]); x1 = Math.max(x1, pts[i]); y0 = Math.min(y0, pts[i + 1]); y1 = Math.max(y1, pts[i + 1]); }
+  const [rx, ry, rw, rh] = occ.rect;
+  const gx = Math.floor(x0 * W), gy = Math.floor(y0 * H), gw = Math.ceil((x1 - x0) * W), gh = Math.ceil((y1 - y0) * H);
+  const gt = handGT.getContext('2d').getImageData(gx, gy, gw, gh).data;
+  let any = false;
+  for (let y = 0; y < gh; y += 2) for (let x = 0; x < gw; x += 2) {
+    const u = ((gx + x) / W - rx) / rw, v = ((gy + y) / H - ry) / rh;
+    const val = u >= 0 && v >= 0 && u < 1 && v < 1 ? occ.buf[Math.floor(v * OCC_N) * OCC_N + Math.floor(u * OCC_N)] : 0;
+    const p = val > 100;
+    const g = gt[(y * gw + x) * 4 + 3] > 127;
+    for (const [th, c] of Object.entries(B.th)) { const q = val > th; if (q && g) c[0]++; else if (q) c[1]++; else if (g) c[2]++; }
+    if (g) any = true;
+    if (p && g) B.tp++; else if (p) B.fp++; else if (g) B.fn++;
+  }
+  B.frames++; if (any) B.covered++;
+}
+
+function showError(msg) {
+  document.body.classList.remove('loading');
+  $('#error').hidden = false; $('#error').textContent = msg;
+}
+
 (async function main() {
   try {
-    $('#hud').textContent = 'loading face tracker…';
-    await setupSource();
+    await setupSource();          // the tracker is already downloading (started at module load)
+    cameraAt = performance.now();
     setupGL();
-    [videoLM, imageLM] = await Promise.all([createLandmarker('VIDEO'), createLandmarker('IMAGE')]);
-    await setupUI();
-    state.phase = 'idle';
-    if (bench) { const r = imageLM.detect(demoImg).faceLandmarks[0]; bench.L0 = STABLE.map((i) => [r[i].x * demoImg.width, r[i].y * demoImg.height]); }
-    window.__ecm = { state, settings, tracker }; // for debugging / automated screenshots
-    requestAnimationFrame(loop);
+    requestAnimationFrame(loop);  // the camera is on screen (frosted) from here
+    setupUI().catch((e) => console.error('ui', e));
+    earlyCapture();
+    await trackerReady;
+    trackerAt = performance.now();
+    if (state.phase === 'loading') state.phase = 'idle';
+    console.info(`tracker ready ${Math.round(trackerAt - cameraAt)} ms after the camera opened`);
+    if (demo) {
+      const r = imageLM.detect(demoImg).faceLandmarks[0];
+      const P = (i) => [r[i].x * demoImg.width, r[i].y * demoImg.height];
+      demoEyes = { r: [(P(33)[0] + P(133)[0]) / 2, (P(33)[1] + P(133)[1]) / 2], iod: Math.hypot(P(33)[0] - P(263)[0], P(33)[1] - P(263)[1]) };
+      if (bench) {
+        bench.L0 = STABLE.map((i) => P(i));
+        if (demoHand) { capture({ faceLandmarks: [r] }); await loadOcclusion(); }
+      }
+    }
+    window.__ecm = { state, settings, tracker, occ }; // for debugging / automated screenshots
   } catch (e) {
     console.error(e);
-    $('#hud').hidden = false;
-    $('#hud').textContent = `error: ${e.message}`;
+    showError(e.name === 'NotAllowedError' ? 'This mirror needs your camera. Allow camera access and reload.'
+      : e.name === 'NotFoundError' ? 'No camera found.' : `Something went wrong: ${e.message}`);
   }
 })();

@@ -13,12 +13,22 @@
   [hidden] { display: none !important; }
   #out, #overlay { position: absolute; width: 100vw; height: 100vh; height: 100dvh; object-fit: cover; }
   #overlay { pointer-events: none; }
+  /* Until the tracker and the first eyes-closed image are ready the feed is shown frosted. scale() hides the
+     dark fringe that blur() pulls in from outside the canvas. */
+  #out { transition: filter .7s ease, transform .7s ease; }
+  body.loading #out { filter: blur(28px) saturate(.9); transform: scale(1.12); }
+  #spinner { position: fixed; left: 50%; top: 50%; width: 36px; height: 36px; margin: -18px 0 0 -18px; border-radius: 50%;
+    border: 3px solid rgba(244,241,234,.25); border-top-color: var(--fg); animation: spin .9s linear infinite;
+    box-shadow: 0 0 14px rgba(0,0,0,.25), inset 0 0 14px rgba(0,0,0,.15);
+    opacity: 0; transition: opacity .4s; pointer-events: none; }
+  body.loading #spinner { opacity: 1; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { #spinner { animation-duration: 2.4s; } #out { transition: none; } }
+  #error { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: calc(100vw - 48px); padding: 10px 14px;
+    background: var(--panel); border-radius: 8px; text-align: center; }
   video { position: fixed; left: 0; top: 0; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
   #hud { position: fixed; left: max(16px, env(safe-area-inset-left)); bottom: max(16px, env(safe-area-inset-bottom)); padding: 8px 12px; background: var(--panel); border-radius: 8px; max-width: calc(100vw - 32px); font-variant-numeric: tabular-nums; }
   #hud b { text-transform: uppercase; letter-spacing: .06em; font-size: 11px; }
-  #info { position: fixed; right: max(16px, env(safe-area-inset-right)); top: max(16px, env(safe-area-inset-top)); width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; background: rgba(12,12,14,.35); border: 1px solid rgba(244,241,234,.35); color: var(--fg); font: italic 600 16px/1 Georgia, 'Times New Roman', serif; text-decoration: none; opacity: .55; transition: opacity .2s; -webkit-tap-highlight-color: transparent; }
-  #info:hover, #info:focus-visible { opacity: 1; }
-  #info::before { content: ""; position: absolute; inset: -8px; }
   #panel { position: fixed; right: max(16px, env(safe-area-inset-right)); top: calc(max(16px, env(safe-area-inset-top)) + 44px); max-height: calc(100dvh - 76px); overflow-y: auto; padding: 12px; background: var(--panel); border-radius: 8px; display: grid; gap: 8px; width: 240px; max-width: calc(100vw - 32px); box-sizing: border-box; }
   #panel label { display: grid; gap: 3px; color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
   #panel label.check { display: flex; align-items: center; gap: 6px; }
@@ -31,15 +41,16 @@
   #thumb { position: fixed; left: 16px; top: 16px; width: 180px; border-radius: 6px; border: 1px solid rgba(255,255,255,.3); }
 </style>
 </head>
-<body>
+<body class="loading">
 <div id="stage">
   <video id="video" playsinline muted></video>
   <canvas id="out"></canvas>
   <canvas id="overlay"></canvas>
 </div>
 <img id="thumb" hidden alt="generated eyes-closed image">
-<a id="info" href="/about" aria-label="About this project" title="About this project">i</a>
-<div id="hud"></div>
+<div id="spinner" role="progressbar" aria-label="Loading"></div>
+<div id="error" hidden></div>
+<div id="hud" hidden></div>
 <div id="panel" hidden>
   <label>Camera <select id="camera"></select></label>
   <label>Model <select id="model"></select></label>
@@ -48,6 +59,7 @@
       <option value="final">final (clone blend)</option>
       <option value="warp">raw warp (no blend)</option>
       <option value="mask">blend mask</option>
+      <option value="occlusion">occlusion mask</option>
       <option value="feather">feather only (no clone)</option>
       <option value="mesh">mesh overlay</option>
     </select>
@@ -61,6 +73,7 @@
     </select>
   </label>
   <label>Extra smoothing (adds lag) <input id="smooth" type="range" min="0" max="1" step="0.05" value="0"></label>
+  <label class="check"><input id="occlusion" type="checkbox" checked> hands stay in front (segmenter)</label>
   <label class="check"><input id="auto" type="checkbox" checked> auto-capture new faces</label>
   <label class="check"><input id="mirror" type="checkbox" checked> mirror</label>
   <div class="row"><button id="capture">Capture (space)</button><button id="reset">Reset (r)</button></div>
