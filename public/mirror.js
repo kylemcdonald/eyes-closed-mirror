@@ -41,6 +41,28 @@ trackerReady.catch(() => {});
 // to a newer frame in between, which makes the eyes trail the face.) The cost is that the displayed video
 // is delayed by the tracking time, which the HUD reports.
 let frameSource, frameCtx, video, W, H, demoImg;
+
+// Webcams deliver dark frames for a moment after connecting while auto-exposure ramps up. No still is taken
+// (early or normal capture) until the camera has delivered at least MIN_FRAMES frames AND its brightness has
+// stopped ramping: mean luma within 3% of the value 5 frames earlier, 5 frames in a row. Capped at 2.5 s so a
+// flickering room can't block capture forever.
+const exposure = {
+  MIN_FRAMES: 12, frames: 0, since: 0, luma: [], run: 0, settled: false, probe: null,
+  reset() { Object.assign(this, { frames: 0, since: performance.now(), luma: [], run: 0, settled: false }); },
+  observe() {
+    if (this.settled) return;
+    this.probe ??= Object.assign(document.createElement('canvas'), { width: 16, height: 9 }).getContext('2d', { willReadFrequently: true });
+    this.probe.drawImage(frameSource, 0, 0, 16, 9);
+    const d = this.probe.getImageData(0, 0, 16, 9).data; let m = 0;
+    for (let i = 0; i < d.length; i += 4) m += d[i] + d[i + 1] + d[i + 2];
+    m /= 16 * 9 * 3;
+    this.frames++; this.luma.push(m);
+    const ago = this.luma.at(-6);
+    this.run = ago != null && m > 20 && Math.abs(m - ago) < 0.03 * ago ? this.run + 1 : 0;
+    this.settled = (this.frames >= this.MIN_FRAMES && this.run >= 5) || performance.now() - this.since > 2500;
+    if (this.settled) console.info(`camera exposure settled after ${this.frames} frames, ${Math.round(performance.now() - this.since)} ms`);
+  },
+};
 let newVideoFrame = false, rvfcHandle = null;
 async function setupSource() {
   frameSource = document.createElement('canvas');
@@ -49,6 +71,7 @@ async function setupSource() {
     demoImg.src = `/bench/faces/${demo}.jpg`;
     await demoImg.decode();
     W = 1280; H = 720;
+    exposure.reset();
   } else {
     video = $('#video');
     await openCamera(localStorage.getItem('ecm.camera') || null);
@@ -75,6 +98,7 @@ async function openCamera(deviceId) {
   }
   video.srcObject = stream;
   await video.play();
+  exposure.reset();
   W = video.videoWidth; H = video.videoHeight;
   if ('requestVideoFrameCallback' in video) {
     if (rvfcHandle != null) video.cancelVideoFrameCallback(rvfcHandle);
@@ -105,7 +129,7 @@ async function refreshCameraList() {
 // Returns true when a new frame was snapshotted into frameSource.
 let lastVideoTime = -1;
 function grabFrame(t) {
-  if (demo) { drawDemo(t); return true; }
+  if (demo) { drawDemo(t); exposure.observe(); return true; }
   // phones rotate: the stream switches between landscape and portrait sizes
   if (video.videoWidth && (video.videoWidth !== W || video.videoHeight !== H)) {
     W = video.videoWidth; H = video.videoHeight;
@@ -115,6 +139,7 @@ function grabFrame(t) {
   if (!fresh) return false;
   newVideoFrame = false; lastVideoTime = video.currentTime;
   frameCtx.drawImage(video, 0, 0, W, H);
+  exposure.observe();
   return true;
 }
 // Demo: the still test face drifts and turns slightly so the tracking + warp are actually exercised.
@@ -612,19 +637,9 @@ async function capture(result) {
 async function earlyCapture() {
   if (bench || !settings.auto || params.get('early') === '0') return;
   const t0 = performance.now();
-  // webcams start dark and ramp exposure: wait until brightness settles (or 1.2 s)
-  const probe = Object.assign(document.createElement('canvas'), { width: 16, height: 9 }).getContext('2d', { willReadFrequently: true });
-  let prev = -1, stable = 0;
-  while (performance.now() - t0 < 1200) {
+  while (!exposure.settled) { // wait for real, properly exposed frames (see `exposure`)
     await new Promise(requestAnimationFrame);
     if (imageLM) return; // the tracker won the race: the normal path is just as fast now
-    probe.drawImage(frameSource, 0, 0, 16, 9);
-    const d = probe.getImageData(0, 0, 16, 9).data; let m = 0;
-    for (let i = 0; i < d.length; i += 4) m += d[i] + d[i + 1] + d[i + 2];
-    m /= 16 * 9 * 3;
-    stable = prev > 0 && Math.abs(m - prev) < 0.03 * prev && m > 25 ? stable + 1 : 0;
-    prev = m;
-    if (stable >= 4) break;
   }
   if (imageLM || state.phase !== 'loading') return;
 
@@ -743,7 +758,7 @@ function update(result, t) {
     } else {
       state.phase = 'watching'; state.message = 'hold still';
       if (!state.steadySince) state.steadySince = t;
-      if (t - state.steadySince > hold && performance.now() >= (state.retryAt || 0)) capture(result);
+      if (t - state.steadySince > hold && exposure.settled && performance.now() >= (state.retryAt || 0)) capture(result);
     }
   }
   updateHoles(lm); state.holes = true;
