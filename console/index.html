@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit Archive</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #111214; --panel: #1a1c1f; --line: #2a2d31; --text: #e6e6e3; --dim: #8b8f94;
+    --ok: #5fb37c; --err: #e0675a; --warn: #d6a64a; --accent: #8fb4ff; --thumb: 150px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, -apple-system, sans-serif; }
+  header {
+    position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 92%, transparent);
+    backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); padding: 10px 16px;
+    display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center;
+  }
+  h1 { font-size: 15px; font-weight: 600; margin: 0; }
+  .stats { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--dim); }
+  .stats span { white-space: nowrap; }
+  .stats b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-left: auto; }
+  select, button, input[type=range] { font: inherit; color: var(--text); }
+  select, button { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--dim); }
+  #syncState { color: var(--dim); min-width: 12ch; }
+  #syncState.err { color: var(--err); }
+  main { padding: 4px 16px 40px; }
+  h2 {
+    font-size: 12px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: .06em;
+    margin: 18px 0 8px; display: flex; gap: 10px;
+  }
+  h2 span { font-weight: 400; text-transform: none; letter-spacing: 0; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(var(--thumb) * 2 + 2px), 1fr)); gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; cursor: pointer; }
+  .card:hover { border-color: var(--dim); }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; background: var(--line); }
+  .pair img, .pair .none { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; background: #000; }
+  .none[hidden] { display: none !important; }
+  .none { display: grid !important; place-items: center; color: var(--err); font-size: 12px; padding: 8px; text-align: center; }
+  .info { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; padding: 6px 8px; color: var(--dim); }
+  .info .t { color: var(--text); font-variant-numeric: tabular-nums; }
+  .chip { border-radius: 4px; padding: 0 5px; border: 1px solid var(--line); font-size: 11px; }
+  .chip.ok { color: var(--ok); } .chip.error { color: var(--err); } .chip.aborted { color: var(--warn); }
+  .chip.early { color: var(--accent); }
+  .vis { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .empty { color: var(--dim); padding: 60px 0; text-align: center; }
+  #more { display: block; margin: 20px auto; }
+
+  #lb { position: fixed; inset: 0; z-index: 10; background: rgba(0,0,0,.96); display: none; flex-direction: column; }
+  #lb.open { display: flex; }
+  #lb .bar { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; padding: 10px 16px; color: var(--dim); }
+  #lb .bar .t { color: var(--text); white-space: nowrap; }
+  #lb .bar button { margin-left: auto; }
+  #lb .imgs { flex: 1; min-height: 0; display: flex; gap: 8px; justify-content: center; align-items: center; padding: 0 16px; }
+  #lb figure { margin: 0; display: flex; flex-direction: column; align-items: center; }
+  #lb figure img, #lb figure .none {
+    --side: min(calc(50vw - 28px), calc(100vh - 66px - 22vh));
+    width: var(--side); height: var(--side); object-fit: contain; background: #000;
+  }
+  #lb figcaption { color: var(--dim); height: 22px; line-height: 22px; }
+  #lb.single figure img, #lb.single figure .none { --side: min(calc(100vw - 32px), calc(100vh - 66px - 22vh)); }
+  #lb.single:not(.showIn) .imgs figure:first-child, #lb.single.showIn .imgs figure:last-child { display: none; }
+  #lb pre { margin: 0; padding: 10px 16px 14px; color: var(--dim); font-size: 11px; white-space: pre-wrap; max-height: 22vh; overflow: auto; }
+  .hint { color: var(--dim); font-size: 11px; }
+  @media (max-width: 700px) {
+    :root { --thumb: 42vw; }
+    #lb .imgs { flex-direction: column; }
+    #lb .hint { display: none; }
+    #lb figure img, #lb figure .none { --side: min(calc(100vw - 32px), calc((100vh - 160px - 22vh) / 2)); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Edit archive</h1>
+  <div class="stats" id="stats"></div>
+  <div class="controls">
+    <select id="fSource"><option value="">all sources</option><option value="cloud">cloud</option><option value="local">local</option></select>
+    <select id="fStatus"><option value="">all results</option><option value="ok">edited</option><option value="error">failed</option><option value="aborted">abandoned</option></select>
+    <select id="fKind"><option value="">all captures</option><option value="early">early</option><option value="capture">normal</option></select>
+    <input id="size" type="range" min="80" max="320" value="150" title="thumbnail size">
+    <span id="syncState"></span>
+    <button id="syncBtn">Sync</button>
+  </div>
+</header>
+<main id="main"></main>
+
+<div id="lb">
+  <div class="bar"><span class="t" id="lbTitle"></span><span id="lbSub"></span>
+    <span class="hint" id="lbHint"></span><button id="lbClose">Close</button></div>
+  <div class="imgs">
+    <figure><img id="lbIn" alt=""><figcaption>sent</figcaption></figure>
+    <figure><img id="lbOut" alt=""><div class="none" id="lbNone" hidden></div><figcaption id="lbOutCap">returned</figcaption></figure>
+  </div>
+  <pre id="lbMeta"></pre>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const PAGE = 240;
+let all = [], view = [], shown = PAGE, current = -1, lastSync = null, cloud = false;
+
+const status = (p) => (p.status === 'error' ? 'error' : p.clientAborted ? 'aborted' : 'ok');
+const STATUS_LABEL = { ok: 'edited', error: 'failed', aborted: 'abandoned' };
+const fmtTime = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const fmtDay = (iso) => new Date(iso).toLocaleDateString([], { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' });
+const secs = (ms) => (ms == null ? '' : (ms / 1000).toFixed(1) + ' s');
+const visColor = (v) => (v ? `hsl(${parseInt(v.slice(0, 4), 16) % 360} 60% 60%)` : 'transparent');
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+async function load() {
+  const j = await (await fetch('/api/pairs')).json();
+  all = j.pairs; lastSync = j.lastSync; cloud = j.cloud;
+  render();
+}
+
+function filter() {
+  const s = $('fSource').value, st = $('fStatus').value, k = $('fKind').value;
+  view = all.filter((p) => (!s || p.source === s) && (!st || status(p) === st) && (!k || p.kind === k));
+}
+
+function render() {
+  filter();
+  const ok = view.filter((p) => status(p) === 'ok'), today = new Date().toDateString();
+  const apiMs = ok.map((p) => p.apiMs).filter(Boolean).sort((a, b) => a - b);
+  $('stats').innerHTML = [
+    ['pairs', view.length],
+    ['today', view.filter((p) => new Date(p.time).toDateString() === today).length],
+    ['failed', view.filter((p) => status(p) === 'error').length],
+    ['abandoned', view.filter((p) => status(p) === 'aborted').length],
+    ['visitors', new Set(view.map((p) => p.visitor && p.time.slice(0, 10) + p.visitor).filter(Boolean)).size || '–'],
+    ['median edit', apiMs.length ? secs(apiMs[apiMs.length >> 1]) : '–'],
+  ].map(([k, v]) => `<span><b>${v}</b> ${k}</span>`).join('');
+
+  const main = $('main');
+  if (!view.length) {
+    main.innerHTML = `<div class="empty">${all.length ? 'Nothing matches these filters.' : 'No pairs yet. Edits made on the live site appear here after a sync; edits from the local server appear right away.'}</div>`;
+    return;
+  }
+  let html = '', day = null;
+  view.slice(0, shown).forEach((p, i) => {
+    const d = fmtDay(p.time);
+    if (d !== day) {
+      if (day) html += '</div>';
+      const n = view.filter((q) => fmtDay(q.time) === d).length;
+      html += `<h2>${d} <span>${n} pair${n === 1 ? '' : 's'}</span></h2><div class="grid">`;
+      day = d;
+    }
+    const st = status(p);
+    html += `<div class="card" data-i="${i}"><div class="pair">
+      <img loading="lazy" src="/pairs/${p.path}/in.jpg" alt="">
+      ${p.hasOut ? `<img loading="lazy" src="/pairs/${p.path}/out.jpg" alt="">` : `<div class="none">${esc((p.error || 'no image').slice(0, 80))}</div>`}
+      </div><div class="info">
+      <span class="t">${fmtTime(p.time)}</span>
+      ${st !== 'ok' ? `<span class="chip ${st}">${STATUS_LABEL[st]}</span>` : ''}
+      ${p.kind === 'early' ? '<span class="chip early">early</span>' : ''}
+      <span>${secs(p.apiMs)}</span>
+      ${p.source === 'local' ? '<span class="chip">local</span>' : ''}
+      ${p.country ? `<span>${esc(p.country)}</span>` : ''}
+      ${p.visitor ? `<span class="vis" style="background:${visColor(p.visitor)}" title="visitor ${esc(p.visitor)} (same IP, same UTC day)"></span>` : ''}
+    </div></div>`;
+  });
+  html += '</div>';
+  if (view.length > shown) html += `<button id="more">Show ${Math.min(PAGE, view.length - shown)} more (${view.length - shown} left)</button>`;
+  main.innerHTML = html;
+}
+
+$('main').addEventListener('click', (e) => {
+  if (e.target.id === 'more') { shown += PAGE; render(); return; }
+  const card = e.target.closest('.card');
+  if (card) open(Number(card.dataset.i));
+});
+
+function open(i) {
+  if (i < 0 || i >= view.length) return;
+  current = i;
+  if (i >= shown) { shown = i + 1; render(); }
+  const p = view[i], st = status(p);
+  $('lbTitle').textContent = `${fmtDay(p.time)} ${fmtTime(p.time)}`;
+  $('lbSub').textContent = [STATUS_LABEL[st], p.kind === 'early' ? 'early capture' : 'capture', secs(p.apiMs), p.model, p.source,
+    p.country, p.visitor && `visitor ${p.visitor}`, `${i + 1} / ${view.length}`].filter(Boolean).join(' · ');
+  $('lbIn').src = `/pairs/${p.path}/in.jpg`;
+  $('lbOut').hidden = !p.hasOut; $('lbNone').hidden = p.hasOut;
+  if (p.hasOut) $('lbOut').src = `/pairs/${p.path}/out.jpg`; else $('lbNone').textContent = p.error || 'no image returned';
+  const { path, hasOut, source, ...meta } = p;
+  $('lbMeta').textContent = JSON.stringify(meta, null, 1);
+  $('lb').classList.add('open');
+}
+const HINTS = { both: '← → browse · F one big image · Esc close', single: '← → browse · Space sent/returned · F side by side · Esc close' };
+const hint = () => { $('lbHint').textContent = HINTS[$('lb').classList.contains('single') ? 'single' : 'both']; };
+hint();
+const close = () => { $('lb').classList.remove('open', 'showIn'); current = -1; };
+$('lbClose').onclick = close;
+$('lb').addEventListener('click', (e) => { if (e.target.id === 'lb' || e.target.classList.contains('imgs')) close(); });
+document.addEventListener('keydown', (e) => {
+  if (current < 0) return;
+  if (e.key === 'Escape') close();
+  else if (e.key === 'ArrowRight' || e.key === 'j') open(current + 1);
+  else if (e.key === 'ArrowLeft' || e.key === 'k') open(current - 1);
+  else if (e.key === 'f') { $('lb').classList.toggle('single'); $('lb').classList.remove('showIn'); hint(); }
+  else if (e.key === ' ') { e.preventDefault(); $('lb').classList.add('single'); $('lb').classList.toggle('showIn'); hint(); }
+});
+
+for (const id of ['fSource', 'fStatus', 'fKind']) $(id).onchange = () => { shown = PAGE; render(); };
+$('size').oninput = (e) => document.documentElement.style.setProperty('--thumb', e.target.value + 'px');
+
+async function sync() {
+  if (!cloud) { $('syncState').textContent = 'local only (no Cloudflare credentials)'; return load(); }
+  $('syncState').className = ''; $('syncState').textContent = 'syncing…'; $('syncBtn').disabled = true;
+  try {
+    const r = await fetch('/api/sync', { method: 'POST' });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    $('syncState').textContent = j.added ? `${j.added} new` : 'up to date';
+    $('syncState').title = 'last sync ' + new Date(j.lastSync).toLocaleTimeString();
+  } catch (e) {
+    $('syncState').className = 'err'; $('syncState').textContent = 'sync failed'; $('syncState').title = e.message;
+  }
+  $('syncBtn').disabled = false;
+  await load();
+}
+$('syncBtn').onclick = sync;
+
+load().then(sync);
+// keep up with the live site while the page is open
+setInterval(() => { if (!document.hidden && current < 0) sync(); }, 60000);
+</script>
+</body>
+</html>

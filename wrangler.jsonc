@@ -4,11 +4,14 @@
   "name": "eyes-closed-mirror",
   "main": "worker/index.js",
   "compatibility_date": "2026-09-01",
+  "compatibility_flags": ["enable_request_signal"],
   "assets": { "directory": "./dist", "binding": "ASSETS" },
   "vars": { "DAILY_LIMIT": "300" },
   "ratelimits": [
     { "name": "EDIT_LIMITER", "namespace_id": "8417", "simple": { "limit": 6, "period": 60 } }
   ],
+  // every crop sent to OpenAI and the edit it returned (see lib/archive.js); browse with `npm run console`
+  "r2_buckets": [{ "binding": "PAIRS", "bucket_name": "eyes-closed-mirror-pairs" }],
   "durable_objects": { "bindings": [{ "name": "USAGE", "class_name": "UsageCounter" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["UsageCounter"] }],
   "observability": { "enabled": true }

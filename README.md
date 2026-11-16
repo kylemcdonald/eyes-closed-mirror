@@ -56,11 +56,30 @@ npm run deploy                       # builds dist/ and deploys worker + static 
 JPEG-only bodies under 3 MB, per-IP rate limit (6/min) and a global daily cap (`DAILY_LIMIT` in `wrangler.jsonc`,
 counted by a Durable Object).
 
+## Edit archive
+
+Every crop sent to the image API is kept with the edit that came back (or the error), plus a small `meta.json`:
+time, model, early or normal capture, API time, token usage, country, whether the visitor had already left, and
+a visitor tag (a hash that groups one IP within one UTC day; the IP itself is not stored).
+
+- Live site: R2 bucket `eyes-closed-mirror-pairs` (`wrangler r2 bucket create eyes-closed-mirror-pairs` once).
+  The edit and the save run under `waitUntil`, so edits for visitors who leave mid-request are kept too.
+- Local server: `data/pairs/local/`.
+
+```sh
+npm run console              # http://localhost:8418/  browse the pairs (not deployed; never part of dist/)
+```
+
+The console mirrors the bucket into `data/pairs/cloud/` through the Cloudflare API (`CLOUDFLARE_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID` from the environment, the same credentials as wrangler) on load, on Sync, and every
+minute while open. Click a pair to open it; arrows browse, F shows one big image and Space swaps sent/returned.
+
 ## Layout
 
 - `lib/providers.js`: model table and the OpenAI / Gemini edit calls (runtime agnostic; keys passed in)
 - `providers.mjs`, `server.mjs`: local Node server (loads `.env`)
 - `worker/index.js`, `wrangler.jsonc`: Cloudflare deployment
+- `lib/archive.js`: pair ids and metadata for the edit archive; `console/`: the local archive viewer
 - `public/mirror.js`: capture state machine, mesh warp, masked blur, clone composite
 - `public/flow.js`: pyramidal Lucas-Kanade + fused optical-flow/detector tracker
 - `public/face.js`: MediaPipe loaders (face landmarker, occlusion segmenter) and the "stable" landmark sets (eyelids excluded)

@@ -582,7 +582,7 @@ const cropPts = (lm, crop) => STABLE.map((i) => [(lm[i].x * W - crop.x) / crop.s
 
 // POST the crop to the edit endpoint. Demo mode answers with the cached benchmark output for the test face
 // instead (no API call), after &lat=ms of simulated latency.
-async function requestEdit(cropC, signal) {
+async function requestEdit(cropC, signal, kind = 'capture') {
   if (demo && params.get('gen') !== 'api') {
     await new Promise((r) => setTimeout(r, +(params.get('lat') ?? 0)));
     const r = await fetch(`/bench/out/gpt-image-2.6-flare_low/${demo}-0.jpg`, { signal });
@@ -590,7 +590,7 @@ async function requestEdit(cropC, signal) {
     return { blob: await r.blob(), apiMs: null };
   }
   const jpeg = await new Promise((res) => cropC.toBlob(res, 'image/jpeg', 0.9));
-  const r = await fetch(`/api/edit?model=${encodeURIComponent(settings.model)}`, { method: 'POST', body: jpeg, signal });
+  const r = await fetch(`/api/edit?model=${encodeURIComponent(settings.model)}&kind=${kind}`, { method: 'POST', body: jpeg, signal });
   if (!r.ok) {
     const err = new Error((await r.json().catch(() => ({}))).error || r.statusText);
     err.retryAfter = Number(r.headers.get('Retry-After')) || 0;
@@ -658,7 +658,7 @@ async function earlyCapture() {
   const id = ++state.genId, ac = new AbortController();
   state.phase = 'generating'; state.message = 'early capture…';
   const tSend = performance.now();
-  const edit = requestEdit(cropCanvas(frame, crop), ac.signal);
+  const edit = requestEdit(cropCanvas(frame, crop), ac.signal, 'early');
   edit.catch(() => {});
   try {
     await trackerReady;

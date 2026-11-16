@@ -9,11 +9,22 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { editImage, availableModels, DEFAULT_PROMPT } from './providers.mjs';
+import { newPair, finishMeta } from './lib/archive.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const port = Number(args[args.indexOf('--port') + 1]) || Number(process.env.PORT) || 8417;
 const useHttps = args.includes('--https');
+// every edit is archived here, in the same layout the Worker uses in R2 (browse with `npm run console`)
+const PAIRS_DIR = path.join(root, 'data', 'pairs', 'local');
+
+async function archive(dir, input, output, meta) {
+  const d = path.join(PAIRS_DIR, dir);
+  await fs.promises.mkdir(d, { recursive: true });
+  await fs.promises.writeFile(path.join(d, 'in.jpg'), input);
+  if (output) await fs.promises.writeFile(path.join(d, 'out.jpg'), output);
+  await fs.promises.writeFile(path.join(d, 'meta.json'), JSON.stringify(meta));
+}
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
@@ -54,7 +65,13 @@ async function handler(req, res) {
       const prompt = req.headers['x-prompt'] ? decodeURIComponent(req.headers['x-prompt']) : DEFAULT_PROMPT;
       const jpeg = await readBody(req);
       const t0 = Date.now();
-      const out = await editImage(model, jpeg, prompt);
+      const pair = newPair(model, url.searchParams.get('kind'));
+      let out, err, gone = false;
+      res.on('close', () => { if (!res.writableEnded) gone = true; }); // the browser gave up (e.g. a discarded early capture)
+      try { out = await editImage(model, jpeg, prompt); } catch (e) { err = e; }
+      archive(pair.dir, jpeg, out?.data, { ...finishMeta(pair.meta, jpeg, out, err), source: 'local', clientAborted: gone })
+        .catch((e) => console.error('[archive]', e.message));
+      if (err) throw err;
       console.log(`[edit] ${model} in=${(jpeg.length / 1024) | 0}KB api=${out.ms}ms total=${Date.now() - t0}ms`);
       res.writeHead(200, {
         'Content-Type': out.mime, 'X-Api-Ms': String(out.ms), 'Access-Control-Expose-Headers': 'X-Api-Ms', 'Cache-Control': 'no-store',

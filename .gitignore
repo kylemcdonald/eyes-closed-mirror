@@ -7,3 +7,4 @@ dist/
 .wrangler/
 bench/*.log
 reports/
+data

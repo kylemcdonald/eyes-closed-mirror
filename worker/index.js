@@ -6,7 +6,11 @@
 //   - JPEG bodies under 3 MB only
 //   - per-IP rate limit (Workers rate limiting binding)
 //   - global daily cap (Durable Object counter, DAILY_LIMIT)
+// Every request is archived to R2 (binding PAIRS): the crop, the edit, and a meta.json (see lib/archive.js).
+// The edit and the archive run under waitUntil, so a visitor who navigates away mid-edit still gets their
+// paid-for edit archived (and a failure still refunds the daily counter).
 import { editImage, availableModels, DEFAULT_PROMPT } from '../lib/providers.js';
+import { newPair, finishMeta, visitorTag } from '../lib/archive.js';
 
 const ALLOWED_MODELS = ['gpt-image-2.6-flare@low-816', 'gpt-image-2.6-flare@low'];
 const MAX_BYTES = 3 * 1024 * 1024;
@@ -15,7 +19,7 @@ const json = (body, status = 200, headers = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers } });
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
 
     if (url.pathname === '/api/models') {
@@ -47,29 +51,50 @@ export default {
 
       const q = url.searchParams.get('model');
       const model = ALLOWED_MODELS.includes(q) ? q : ALLOWED_MODELS[0];
-      try {
-        const out = await editImage(model, body, DEFAULT_PROMPT, env, { timeoutMs: 60000 });
+      const pair = newPair(model, url.searchParams.get('kind'));
+      const edit = editImage(model, body, DEFAULT_PROMPT, env, { timeoutMs: 60000 }).then((out) => ({ out }), (err) => ({ err }));
+      ctx.waitUntil(edit.then(async ({ out, err }) => {
+        // failed edits don't spend the daily budget
+        if (err) await counter.fetch('https://usage/refund', { method: 'POST', body: '{}' }).catch(() => {});
+        const meta = finishMeta(pair.meta, body, out, err);
+        Object.assign(meta, {
+          visitor: await visitorTag(ip, meta.time.slice(0, 10), env.VISITOR_SALT || env.OPENAI_API_KEY),
+          country: req.cf?.country ?? null, colo: req.cf?.colo ?? null, usageToday: count,
+          clientAborted: req.signal?.aborted ?? null,
+        });
+        await archive(env, pair.dir, body, out?.data, meta);
+      }).catch((e) => console.error('archive failed', pair.dir, e.message)));
+
+      const { out, err } = await edit;
+      if (out) {
         return new Response(out.data, {
           headers: {
             'Content-Type': out.mime, 'Cache-Control': 'no-store',
             'X-Api-Ms': String(out.ms), 'X-Usage-Today': String(count),
           },
         });
-      } catch (e) {
-        console.error('edit failed', model, e.message);
-        // failed edits don't spend the daily budget
-        await counter.fetch('https://usage/refund', { method: 'POST', body: '{}' }).catch(() => {});
-        // upstream key/billing problems: tell clients to back off for a while (no details leaked)
-        if (/openai (401|403|429)|api key|quota|billing/i.test(e.message)) {
-          return json({ error: 'service temporarily unavailable' }, 503, { 'Retry-After': '300' });
-        }
-        return json({ error: 'image edit failed' }, 502);
       }
+      console.error('edit failed', model, err.message);
+      // upstream key/billing problems: tell clients to back off for a while (no details leaked)
+      if (/openai (401|403|429)|api key|quota|billing/i.test(err.message)) {
+        return json({ error: 'service temporarily unavailable' }, 503, { 'Retry-After': '300' });
+      }
+      return json({ error: 'image edit failed' }, 502);
     }
 
     return env.ASSETS.fetch(req);
   },
 };
+
+async function archive(env, dir, input, output, meta) {
+  if (!env.PAIRS) return;
+  const jpeg = { httpMetadata: { contentType: 'image/jpeg' } };
+  await Promise.all([
+    env.PAIRS.put(`pairs/${dir}/in.jpg`, input, jpeg),
+    output && env.PAIRS.put(`pairs/${dir}/out.jpg`, output, jpeg),
+  ]);
+  await env.PAIRS.put(`pairs/${dir}/meta.json`, JSON.stringify(meta), { httpMetadata: { contentType: 'application/json' } });
+}
 
 // One instance (idFromName('global')) counts edits per UTC day.
 export class UsageCounter {

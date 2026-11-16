@@ -7,6 +7,7 @@
     "bench": "node bench/bench.mjs 3",
     "build": "node scripts/build.mjs",
     "dev:worker": "node scripts/build.mjs && wrangler dev",
-    "deploy": "node scripts/build.mjs && wrangler deploy"
+    "deploy": "node scripts/build.mjs && wrangler deploy",
+    "console": "node console/server.mjs"
   }
 }
