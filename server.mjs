@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { editImage, availableModels, DEFAULT_PROMPT } from './providers.mjs';
-import { newPair, finishMeta } from './lib/archive.js';
+import { newPair, finishMeta, promptId } from './lib/archive.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -69,7 +69,7 @@ async function handler(req, res) {
       let out, err, gone = false;
       res.on('close', () => { if (!res.writableEnded) gone = true; }); // the browser gave up (e.g. a discarded early capture)
       try { out = await editImage(model, jpeg, prompt); } catch (e) { err = e; }
-      archive(pair.dir, jpeg, out?.data, { ...finishMeta(pair.meta, jpeg, out, err), source: 'local', clientAborted: gone })
+      archive(pair.dir, jpeg, out?.data, { ...finishMeta(pair.meta, jpeg, out, err), source: 'local', promptId: await promptId(prompt), clientAborted: gone })
         .catch((e) => console.error('[archive]', e.message));
       if (err) throw err;
       console.log(`[edit] ${model} in=${(jpeg.length / 1024) | 0}KB api=${out.ms}ms total=${Date.now() - t0}ms`);

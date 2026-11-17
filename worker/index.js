@@ -10,7 +10,7 @@
 // The edit and the archive run under waitUntil, so a visitor who navigates away mid-edit still gets their
 // paid-for edit archived (and a failure still refunds the daily counter).
 import { editImage, availableModels, DEFAULT_PROMPT } from '../lib/providers.js';
-import { newPair, finishMeta, visitorTag } from '../lib/archive.js';
+import { newPair, finishMeta, visitorTag, promptId } from '../lib/archive.js';
 
 const ALLOWED_MODELS = ['gpt-image-2.6-flare@low-816', 'gpt-image-2.6-flare@low'];
 const MAX_BYTES = 3 * 1024 * 1024;
@@ -59,7 +59,7 @@ export default {
         const meta = finishMeta(pair.meta, body, out, err);
         Object.assign(meta, {
           visitor: await visitorTag(ip, meta.time.slice(0, 10), env.VISITOR_SALT || env.OPENAI_API_KEY),
-          country: req.cf?.country ?? null, colo: req.cf?.colo ?? null, usageToday: count,
+          promptId: await promptId(DEFAULT_PROMPT), country: req.cf?.country ?? null, colo: req.cf?.colo ?? null, usageToday: count,
           clientAborted: req.signal?.aborted ?? null,
         });
         await archive(env, pair.dir, body, out?.data, meta);
