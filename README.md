@@ -22,9 +22,43 @@ dropped and the normal capture runs. On a 20 Mbps connection this cuts time-to-c
 `bench/occlusion.html` composites real hand photos onto the synthetic faces and scores occluder masks against the
 known hand, inside the eye region: multiclass segmenter (body skin + clothes) IoU 0.82 / recall 0.93 / no false
 positives on clean faces, vs 0.41 for a polygon built from the hand landmarker. In the live demo
-(`?demo=synthetic-1&hand=open`, benchmark with `&bench=300`) the mask scores IoU ~0.8 at ~5 ms/frame. Points under
-the hand are left out of the optical-flow fit and placed from the last unoccluded shape, and a hand over the face
-keeps the generated image for 10 s instead of 2 s so covering your eyes doesn't trigger a new (paid) edit.
+(`?demo=synthetic-1&hand=open`, benchmark with `&bench=300`) the mask scores IoU ~0.8 at ~5 ms/frame. A hand over the
+face keeps the generated image for 10 s instead of 2 s so covering your eyes doesn't trigger a new (paid) edit.
+
+**Head lock.** The eye region is rigidly attached to the skull, so while anything covers part of the face the eye
+band is placed from the pose of the whole head instead of from the landmarks near the hand (`public/flow.js`):
+
+- Besides the eye band, ~40 head anchors are tracked: forehead, nose and cheekbones (not the mouth or jaw, which move
+  when talking, and not the face outline, which slides when the head turns).
+- A 3D reference shape (the person's own landmarks with the detector's depth, from a recent frame with nothing in
+  front of the face) is fitted under weak perspective: rotation, scale and translation, so turning and nodding are
+  modelled, not approximated.
+- The fit uses only uncovered points. Each is matched against its patch in a keyframe (the last clean frame), warped by
+  the head's rotation and scale since then, so errors can't build up from frame to frame and fingers moving past can't
+  drag it. The keyframe is refreshed from confident fits as the head turns. The detector re-anchors the pose when it
+  is present and consistently disagrees.
+- A fit the matches don't agree on is rejected: the detector alone is used if present, otherwise the last pose is
+  held (exact for a still head). If the head was moving, the overlay is hidden after a frame until tracking is sure
+  again, rather than drawn in the wrong place.
+- With head lock, a detector dropout under a hand can be bridged for up to 3 s instead of 0.7 s.
+
+Benchmarks with a real hand photo moving over the synthetic faces (`?demo=synthetic-1&hand=open&bench=600`; mean /
+p95 / max eye-band error in px while covered, and frames out of 600 where the overlay was missing):
+
+| | before | head lock |
+|---|---|---|
+| hand from the side (3 faces) | 6.4-7.2 / 14 / 21-37, lost 20-164 | 2.9-3.1 / 6-7 / 10-15, lost 7-28 |
+| hand from above (`&hand=down`) | 25 / 86 / 89, lost 164 | 7.0 / 10 / 14, lost 212 (hidden while unsure) |
+| side hand + fast head shake (`&motion=fast`) | 6.6 / 14 / 14, lost 180 | 3.8-4.1 / 7-10 / 21, lost 22-38 |
+| side hand + head turning and nodding (`&motion=turn`) | 7.9-9.1 / 23-33 / 38-95 (head lock off) | 4.7-5.4 / 11-12 / 27-54 |
+| no hand | 0.87 | 0.88 |
+
+`&motion=turn` renders the test face as a 3D mesh (its own landmarks and depth) that turns and nods, to check this
+under real head rotation; there the in-plane-only variant of the model (`&rigid=2d`) is 4x worse than the 3D one.
+`&rigid=0` turns head lock off for comparison; the HUD shows when it is active.
+
+The optical flow itself got 2-2.5x faster (gradients computed once per pyramid level, window sampling with shared
+bilinear weights), so tracking the extra points still costs less per frame than the eye band alone did before.
 
 ## Run locally
 
@@ -42,7 +76,7 @@ node bench/bench.mjs 3 [re]  # latency benchmark, optional model-id regex
 
 Mirror controls are hidden by default: **double-tap** (or press `h`) to show them, `?ui=1` to start with them shown.
 Keys: space = capture now, r = reset, d = cycle debug view (`?view=occlusion` shows the hand mask), f = fullscreen.
-Demo params: `&lat=4800` simulated edit latency, `&motion=still|fast`, `&occlusion=0`, `&early=0`.
+Demo params: `&lat=4800` simulated edit latency, `&motion=still|fast|turn`, `&occlusion=0`, `&early=0`.
 Tracking benchmark: `/?demo=synthetic-3&bench=300&motion=fast` (results in the console, and `window.__bench`).
 
 ## Deploy (Cloudflare Workers)

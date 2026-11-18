@@ -7,9 +7,9 @@
 // 5. Occlusion: a segmenter finds hands (body skin) over the eye region; there the live frame stays on top.
 // Startup is parallel: the tracker downloads while the camera opens, and the first frame is sent for editing
 // before the tracker is ready, so the mirror can open with the eyes already closed.
-import { createLandmarker, createSegmenter, SEG_BODY_SKIN, SEG_CLOTHES, STABLE, WEIGHTS, EYE_R, EYE_L, eyesClosedScore, stableDrift } from './face.js';
+import { createLandmarker, createSegmenter, SEG_BODY_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, EYE_R, EYE_L, eyesClosedScore, stableDrift } from './face.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
-import { FusedTracker, setWindow } from './flow.js';
+import { FusedTracker, setWindow, setKeyEps } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap, occlusion mask every other frame
 const phone = matchMedia('(pointer: coarse)').matches;
 if (phone) setWindow(6);
@@ -153,17 +153,82 @@ function demoTransform(t) {
     rot: 0.12 * Math.sin(TAU * 0.5 * τ),
     s: (H / demoImg.height) * (1 + 0.08 * Math.sin(TAU * 0.4 * τ)),
   };
+  // motion=turn: the face is rendered as a 3D mesh (see demoMesh) that turns left/right and nods, while drifting
+  if (params.get('motion') === 'turn') return {
+    cx: W / 2 + 40 * Math.sin(TAU * 0.09 * τ), cy: H / 2 + 15 * Math.sin(TAU * 0.07 * τ),
+    rot: 0.04 * Math.sin(TAU * 0.11 * τ), s: (H / demoImg.height) * (1 + 0.04 * Math.sin(TAU * 0.06 * τ)),
+    yaw: 0.35 * Math.sin(TAU * 0.13 * τ), pitch: 0.18 * Math.sin(TAU * 0.21 * τ + 1),
+  };
   if (params.get('motion') === 'still') return { cx: W / 2, cy: H / 2, rot: 0.03, s: H / demoImg.height };
   return {
     cx: W / 2 + Math.sin(t * 0.0007) * 60, cy: H / 2 + Math.sin(t * 0.0011) * 20,
     rot: Math.sin(t * 0.0009) * 0.07, s: (H / demoImg.height) * (1 + Math.sin(t * 0.0005) * 0.06),
   };
 }
-// image px -> frame px under the demo transform (ground truth for the tracking benchmark)
-function demoMap(T, x, y) {
-  const lx = (x - demoImg.width / 2) * T.s, ly = (y - demoImg.height / 2) * T.s;
-  const c = Math.cos(T.rot), s = Math.sin(T.rot);
-  return [T.cx + c * lx - s * ly, T.cy + s * lx + c * ly];
+// image px (+ depth) -> frame px under the demo transform (ground truth for the tracking benchmark).
+// Rotation R = roll * yaw * pitch about a pivot behind the face; weak perspective. Without yaw/pitch this is the
+// plain 2D similarity the flat demo uses.
+function demoRot(T) {
+  const cr = Math.cos(T.rot), sr = Math.sin(T.rot), cy = Math.cos(T.yaw || 0), sy = Math.sin(T.yaw || 0);
+  const cp = Math.cos(T.pitch || 0), sp = Math.sin(T.pitch || 0);
+  const Ry = [cy, 0, sy, 0, 1, 0, -sy, 0, cy], Rx = [1, 0, 0, 0, cp, -sp, 0, sp, cp], Rz = [cr, -sr, 0, sr, cr, 0, 0, 0, 1];
+  const mul = (A, B) => Array.from({ length: 9 }, (_, k) => A[3 * (k / 3 | 0)] * B[k % 3] + A[3 * (k / 3 | 0) + 1] * B[3 + k % 3] + A[3 * (k / 3 | 0) + 2] * B[6 + k % 3]);
+  return mul(Rz, mul(Ry, Rx));
+}
+function demoMap(T, x, y, z = 0, R = demoRot(T)) {
+  const px = x - demoImg.width / 2, py = y - demoImg.height / 2, pz = z - (demoMesh?.pivotZ ?? 0);
+  return [T.cx + T.s * (R[0] * px + R[1] * py + R[2] * pz), T.cy + T.s * (R[3] * px + R[4] * py + R[5] * pz), R[6] * px + R[7] * py + R[8] * pz];
+}
+
+// 3D demo face (&motion=turn): the test portrait's own landmarks (with the detector's depth) plus a background
+// grid at the depth of the face outline, triangulated and texture-mapped, drawn with a small WebGL2 renderer.
+let demoMesh = null;
+function buildDemoMesh(lm) {
+  const iw = demoImg.width, ih = demoImg.height;
+  const P = lm.map((p) => [p.x * iw, p.y * ih, p.z * iw]);
+  const zBg = Math.max(...P.map((p) => p[2]));
+  const iod = Math.hypot(P[33][0] - P[263][0], P[33][1] - P[263][1]);
+  const grid = [], G = 18;
+  for (let gy = 0; gy <= G; gy++) for (let gx = 0; gx <= G; gx++) {
+    const x = gx / G * iw, y = gy / G * ih;
+    if (Math.min(...P.map((p) => Math.hypot(p[0] - x, p[1] - y))) > 0.7 * iw / G) grid.push([x, y, zBg]);
+  }
+  const V = [...P, ...grid];
+  const tri = new Delaunator(V.flatMap((v) => [v[0], v[1]])).triangles;
+  const c = Object.assign(document.createElement('canvas'), { width: W, height: H });
+  const g = c.getContext('webgl2', { preserveDrawingBuffer: true, premultipliedAlpha: false });
+  const sh = (type, src) => { const o = g.createShader(type); g.shaderSource(o, src); g.compileShader(o); return o; };
+  const prog = g.createProgram();
+  g.attachShader(prog, sh(g.VERTEX_SHADER, `#version 300 es
+in vec3 aP; in vec2 aUV; uniform vec2 uSize; out vec2 vUV;
+void main() { vUV = aUV; gl_Position = vec4(aP.x / uSize.x * 2.0 - 1.0, 1.0 - aP.y / uSize.y * 2.0, clamp(aP.z / 8000.0, -1.0, 1.0), 1.0); }`));
+  g.attachShader(prog, sh(g.FRAGMENT_SHADER, `#version 300 es
+precision mediump float; in vec2 vUV; uniform sampler2D uTex; out vec4 o;
+void main() { o = texture(uTex, vUV); }`));
+  g.linkProgram(prog); g.useProgram(prog);
+  const vao = g.createVertexArray(); g.bindVertexArray(vao);
+  const pos = g.createBuffer(), uv = g.createBuffer(), idx = g.createBuffer();
+  g.bindBuffer(g.ARRAY_BUFFER, uv); g.bufferData(g.ARRAY_BUFFER, new Float32Array(V.flatMap((v) => [v[0] / iw, v[1] / ih])), g.STATIC_DRAW);
+  g.enableVertexAttribArray(g.getAttribLocation(prog, 'aUV')); g.vertexAttribPointer(g.getAttribLocation(prog, 'aUV'), 2, g.FLOAT, false, 0, 0);
+  g.bindBuffer(g.ARRAY_BUFFER, pos); g.bufferData(g.ARRAY_BUFFER, V.length * 12, g.DYNAMIC_DRAW);
+  g.enableVertexAttribArray(g.getAttribLocation(prog, 'aP')); g.vertexAttribPointer(g.getAttribLocation(prog, 'aP'), 3, g.FLOAT, false, 0, 0);
+  g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, idx); g.bufferData(g.ELEMENT_ARRAY_BUFFER, new Uint16Array(tri), g.STATIC_DRAW);
+  const tex = g.createTexture(); g.bindTexture(g.TEXTURE_2D, tex);
+  g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, demoImg);
+  g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE);
+  g.uniform2f(g.getUniformLocation(prog, 'uSize'), W, H);
+  g.enable(g.DEPTH_TEST);
+  // pivot well behind the face, roughly where the neck turns the head
+  const zFace = P.reduce((a, p) => a + p[2], 0) / P.length;
+  demoMesh = { V, n: tri.length, g, pos, buf: new Float32Array(V.length * 3), canvas: c, pivotZ: zFace + 1.6 * iod, zHand: Math.min(...P.map((p) => p[2])) - 0.15 * iod };
+}
+function drawDemoMesh(T) {
+  const m = demoMesh, g = m.g, R = demoRot(T);
+  m.V.forEach((v, i) => { const [x, y, z] = demoMap(T, v[0], v[1], v[2], R); m.buf[3 * i] = x; m.buf[3 * i + 1] = y; m.buf[3 * i + 2] = z * T.s; });
+  g.viewport(0, 0, W, H); g.clearColor(0xdd / 255, 0xdd / 255, 0xdd / 255, 1); g.clear(g.COLOR_BUFFER_BIT | g.DEPTH_BUFFER_BIT);
+  g.bindBuffer(g.ARRAY_BUFFER, m.pos); g.bufferSubData(g.ARRAY_BUFFER, 0, m.buf);
+  g.drawElements(g.TRIANGLES, m.n, g.UNSIGNED_SHORT, 0);
+  frameCtx.drawImage(m.canvas, 0, 0);
 }
 // Demo occluder (&hand=open|down): a real hand photo (bench/hands, cut out by bench/make-hands.py) that
 // periodically rises over one eye, slides across to the other and drops away. It is drawn in face-image
@@ -193,11 +258,18 @@ let noiseTiles = null;
 function drawDemo(t) {
   const c = frameCtx, T = demoTransform(t);
   c.fillStyle = '#ddd'; c.fillRect(0, 0, W, H);
+  const turn = demoMesh && T.yaw != null;
   const toFace = (ctx) => {
+    if (turn) { // image plane at the hand's depth (in front of the nose), under the 3D rotation: exactly affine
+      const R = demoRot(T), [e, f] = demoMap(T, 0, 0, demoMesh.zHand, R);
+      ctx.transform(T.s * R[0], T.s * R[3], T.s * R[1], T.s * R[4], e, f);
+      return;
+    }
     ctx.translate(T.cx, T.cy); ctx.rotate(T.rot); ctx.scale(T.s, T.s);
     ctx.translate(-demoImg.width / 2, -demoImg.height / 2);
   };
-  c.save(); toFace(c); c.drawImage(demoImg, 0, 0); drawDemoHand(c, t); c.restore();
+  if (turn) { drawDemoMesh(T); c.save(); toFace(c); drawDemoHand(c, t); c.restore(); }
+  else { c.save(); toFace(c); c.drawImage(demoImg, 0, 0); drawDemoHand(c, t); c.restore(); }
   if (demoHand && bench) {
     handGT ??= Object.assign(document.createElement('canvas'), { width: W, height: H });
     const g = handGT.getContext('2d', { willReadFrequently: true });
@@ -417,6 +489,15 @@ function updateHoles(lm) {
   }
 }
 
+// While tracking rigidly, the eye holes come from the head pose too (the detector's eyelids are guesses under a
+// hand, or missing).
+const holeLm = [];
+function rigidHoles() {
+  const P = tracker.refPts, k0 = TRACK.length;
+  [...EYE_R, ...EYE_L].forEach((idx, j) => { holeLm[idx] = { x: P[2 * (k0 + j)] / W, y: P[2 * (k0 + j) + 1] / H }; });
+  updateHoles(holeLm); state.holes = true;
+}
+
 function render(livePts, freshFrame) {
   if (freshFrame) {
     gl.bindTexture(gl.TEXTURE_2D, camTex);
@@ -425,7 +506,7 @@ function render(livePts, freshFrame) {
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, warpFbo.fb); gl.viewport(0, 0, W, H);
   gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
-  const active = livePts && warpCount && state.amount > 0;
+  const active = livePts && warpCount && state.amount > 0 && !state.unsure;
   if (active) {
     gl.useProgram(P.warp.p); gl.bindVertexArray(warpVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, warpPosBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, livePts);
@@ -508,8 +589,7 @@ function updateOcclusion(pts) {
 // is followed with almost no lag.
 class OneEuro {
   constructor() { Object.assign(this, { x: null, dx: 0, t: 0, dCutoff: 1 }); }
-  filter(x, t) {
-    const s = settings.smooth;
+  filter(x, t, s = settings.smooth) {
     if (this.x == null || s <= 0) { this.x = x; this.t = t; this.dx = 0; return x; }
     const minCutoff = 0.4 / s, beta = 0.1 * (1 - s) + 0.004;
     const dt = Math.max(1e-3, (t - this.t) / 1000); this.t = t;
@@ -521,29 +601,76 @@ class OneEuro {
 }
 const filters = STABLE.map(() => [new OneEuro(), new OneEuro()]);
 const livePts = new Float32Array(STABLE.length * 2);
-const detPx = new Float32Array(STABLE.length * 2);
-const tracker = new FusedTracker(STABLE.length);
+// Tracked: the eye band (drawn) + head anchors (hold the head pose under a hand). The rigid head model also
+// carries the eye contours, untracked, so the eye holes can follow the head while the detector is unreliable.
+const TRACK = [...STABLE, ...HEAD], REF = [...TRACK, ...EYE_R, ...EYE_L];
+const detPx = new Float32Array(TRACK.length * 2);
+const ref3d = { xy: new Float32Array(REF.length * 2), z: new Float32Array(REF.length) };
+const tracker = new FusedTracker(TRACK.length, STABLE.length, REF.length);
+if (params.get('rigid') === '0') tracker.rigidOn = false;
+if (params.get('rigid') === '2d') tracker.head.planar = true;
+if (params.has('keyeps')) setKeyEps(+params.get('keyeps'));
+if (params.has('maxrms')) tracker.maxRms = +params.get('maxrms');
+if (params.has('maxres')) tracker.maxRes = +params.get('maxres');
+if (params.get('warpkey') === '0') tracker.warpKey = false;
+if (params.has('reanchor')) tracker.reanchorPx = +params.get('reanchor');
+if (params.has('refresh')) tracker.refreshAngle = +params.get('refresh');
+if (params.has('refreshrms')) tracker.refreshRms = +params.get('refreshrms');
+// Smoothing while tracking rigidly: each frame's keyframe match is independent, so the pose shimmers a little.
+// An alpha-beta (constant velocity) filter: no lag on steady motion, unlike a plain low-pass.
+// Adaptive: residuals well above the noise level (real acceleration) pass straight through, so a head shake
+// isn't trailed.
+const GH_A = +(params.get('gha') ?? 0.35), GH_B = +(params.get('ghb') ?? 0.05), GH_SIGMA = +(params.get('ghs') ?? 3);
+const ghX = new Float32Array(STABLE.length * 2), ghV = new Float32Array(STABLE.length * 2);
+const OCC_DILATE = +(params.get('occdil') ?? 0);
+const FORCE_RIGID = params.get('forcerigid') === '1'; // benchmark: rigid tracking even with nothing in front
+tracker.forceRigid = FORCE_RIGID; // px around the mask that also counts as covered
 if (params.has('alpha')) tracker.alpha = +params.get('alpha');
 if (params.has('fmode')) tracker.mode = params.get('fmode');
 if (params.has('hw')) setWindow(+params.get('hw'));
 if (params.has('sigma')) tracker.sigmaFrac = +params.get('sigma');
 // Detected landmarks -> optical-flow-fused points -> optional One Euro -> normalized mesh positions.
 function trackLive(lm, t) {
-  if (lm) STABLE.forEach((idx, i) => { detPx[i * 2] = lm[idx].x * W; detPx[i * 2 + 1] = lm[idx].y * H; });
+  if (lm) {
+    TRACK.forEach((idx, i) => { detPx[i * 2] = lm[idx].x * W; detPx[i * 2 + 1] = lm[idx].y * H; });
+    REF.forEach((idx, i) => { ref3d.xy[i * 2] = lm[idx].x * W; ref3d.xy[i * 2 + 1] = lm[idx].y * H; ref3d.z[i] = lm[idx].z * W; });
+  }
   // points under the last occluder mask don't steer the optical flow (their flow would follow the hand)
   tracker.ignore.fill(0);
+  let covered = 0;
   if (occ.on && tracker.pts) {
     const [rx, ry, rw, rh] = occ.rect;
-    for (let i = 0; i < STABLE.length; i++) {
-      const u = (tracker.pts[2 * i] / W - rx) / rw, v = (tracker.pts[2 * i + 1] / H - ry) / rh;
-      if (u >= 0 && v >= 0 && u < 1 && v < 1) tracker.ignore[i] = occ.buf[Math.floor(v * OCC_N) * OCC_N + Math.floor(u * OCC_N)] > 100 ? 1 : 0;
+    // a point also counts as covered when the hand is within OCC_DILATE px: its LK window sees the hand's
+    // edge, and the mask is a frame old while the hand moves
+    const d = OCC_DILATE / (rw * W) * OCC_N, ring = d > 0 ? [[0, 0], ...[0, 1, 2, 3, 4, 5, 6, 7].map((k) => [Math.cos(k * Math.PI / 4) * d, Math.sin(k * Math.PI / 4) * d])] : [[0, 0]];
+    for (let i = 0; i < TRACK.length; i++) {
+      const u = (tracker.pts[2 * i] / W - rx) / rw * OCC_N, v = (tracker.pts[2 * i + 1] / H - ry) / rh * OCC_N;
+      let hit = 0;
+      for (const [ox, oy] of ring) {
+        const x = Math.floor(u + ox), y = Math.floor(v + oy);
+        if (x >= 0 && y >= 0 && x < OCC_N && y < OCC_N && occ.buf[y * OCC_N + x] > 100) { hit = 1; break; }
+      }
+      covered += tracker.ignore[i] = hit;
     }
   }
-  const px = tracker.update(frameCtx, W, H, lm ? detPx : null, settings.flow);
+  // anything in front of the face: place the eye band from the rigid head pose (see FusedTracker)
+  tracker.wantRigid = FORCE_RIGID || (occ.on && (covered > 0 || occ.frac > 0.02));
+  const px = tracker.update(frameCtx, W, H, lm ? detPx : null, settings.flow, lm ? ref3d : null);
+  if (tracker.rigid) rigidHoles();
+  // nothing can say where the eyes are right now (head moving, almost all of it covered, detector gone): hide
+  // the overlay rather than show a guess; tracking carries on and it comes back with the next confident fit
+  state.unsure = tracker.rigid && tracker.unsure;
   if (!px) return null;
   for (let i = 0; i < STABLE.length; i++) {
-    livePts[i * 2] = filters[i][0].filter(px[i * 2], t) / W;
-    livePts[i * 2 + 1] = filters[i][1].filter(px[i * 2 + 1], t) / H;
+    if (tracker.rigid && GH_A < 1) {
+      const k = 2 * i, rx = px[k] - (ghX[k] + ghV[k]), ry = px[k + 1] - (ghX[k + 1] + ghV[k + 1]);
+      const e = Math.hypot(rx, ry) / GH_SIGMA, a = GH_A + (1 - GH_A) * (1 - Math.exp(-0.5 * e * e));
+      for (const [j, r] of [[k, rx], [k + 1, ry]]) { const pred = ghX[j] + ghV[j]; ghX[j] = pred + a * r; ghV[j] += GH_B * r; }
+    } else {
+      for (let k = 2 * i; k < 2 * i + 2; k++) { ghV[k] = px[k] - ghX[k]; ghX[k] = px[k]; }
+    }
+    livePts[i * 2] = filters[i][0].filter(ghX[i * 2], t) / W;
+    livePts[i * 2 + 1] = filters[i][1].filter(ghX[i * 2 + 1], t) / H;
   }
   return livePts;
 }
@@ -733,11 +860,13 @@ function update(result, t) {
   const gone = t - state.lastSeen > grace;
   if (gone && state.phase !== 'idle' && state.phase !== 'loading') reset();
   if (!lm) {
-    state.steadySince = 0;
+    state.steadySince = 0; state.unsure = false;
     // Brief detector dropouts (motion blur) are bridged by optical flow alone for up to ~0.3 s. A palm over one
     // eye makes the detector drop out for longer, so with a hand in view the bridge stretches to 0.7 s (covered
     // points are left out of the flow fit). Longer pure-flow bridges drift badly once too little face is visible.
-    const bridge = state.occludedAt > state.lastSeen - 500 ? 700 : 300;
+    // While the rigid head model holds (enough of the head visible and agreeing), it carries on for longer: its
+    // pose comes from the whole visible head, not from a few points next to the hand.
+    const bridge = tracker.rigid && tracker.rigidOk ? 3000 : state.occludedAt > state.lastSeen - 500 ? 700 : 300;
     if (tracker.pts && t - state.lastSeen < bridge) return trackLive(null, t);
     tracker.reset();
     if (state.phase === 'ready' && state.amount > 0) state.amount = 0; // fade back in when the face returns
@@ -814,6 +943,8 @@ function drawHud(fps) {
     `${fps.toFixed(0)} fps · tracking ${trackMs.toFixed(0)} ms/frame (display delayed by this)` +
     (settings.flow && tracker.stats.lkMs != null ? ` · optical flow ${tracker.stats.lkMs.toFixed(1)} ms` : '') +
     (occ.seg ? ` · occlusion ${occ.ms.toFixed(1)} ms${occ.on ? `, ${(occ.frac * 100).toFixed(0)}% covered` : ''}` : settings.occlusion ? ' · occlusion loading' : '') +
+    (tracker.rigid ? `<br><b>head lock</b> · ${tracker.stats.inliers ?? 0} points agree, ${(tracker.stats.rms ?? 0).toFixed(1)} px rms` +
+      `${state.unsure ? ' · <b>unsure: overlay hidden</b>' : tracker.rigidOk ? '' : ' · detector fallback'}` : '') +
     ` · view: ${settings.view}`;
 }
 
@@ -886,10 +1017,11 @@ const bench = params.has('bench') ? { k: 0, warm: 20, N: +params.get('bench') ||
 function benchStep(lm, t) {
   const T = demoTransform(t);
   const truth = new Float32Array(STABLE.length * 2);
-  STABLE.forEach((idx, i) => { const [x, y] = demoMap(T, bench.L0[i][0], bench.L0[i][1]); truth[2 * i] = x; truth[2 * i + 1] = y; });
+  const R = demoRot(T);
+  STABLE.forEach((idx, i) => { const [x, y] = demoMap(T, bench.L0[i][0], bench.L0[i][1], bench.L0[i][2], R); truth[2 * i] = x; truth[2 * i + 1] = y; });
   const est = {
     detector: lm ? STABLE.flatMap((idx) => [lm[idx].x * W, lm[idx].y * H]) : null,
-    output: lm || tracker.pts ? Array.from(livePts, (v, i) => v * (i % 2 ? H : W)) : null,
+    output: (lm || tracker.pts) && !state.unsure ? Array.from(livePts, (v, i) => v * (i % 2 ? H : W)) : null,
   };
   if (bench.prevTruth && bench.k > bench.warm) {
     for (const [name, e] of Object.entries(est)) {
@@ -902,7 +1034,9 @@ function benchStep(lm, t) {
         S.ev += err[i] * v; S.vv += v * v;
       }
       if (S.prevE) for (let i = 0; i < truth.length; i += 2) S.d.push(Math.hypot(err[i] - S.prevE[i], err[i + 1] - S.prevE[i + 1]));
-      if (name === 'output') { let m = 0; for (let i = 0; i < truth.length; i += 2) m += Math.hypot(err[i], err[i + 1]); (bench.timeline ??= []).push([bench.k, +(m / (truth.length / 2)).toFixed(1), lm ? 1 : 0, +(occ.frac || 0).toFixed(2)]); }
+      if (name === 'output') { let m = 0; for (let i = 0; i < truth.length; i += 2) m += Math.hypot(err[i], err[i + 1]); (bench.timeline ??= []).push([bench.k, +(m / (truth.length / 2)).toFixed(1), lm ? 1 : 0, +(occ.frac || 0).toFixed(2),
+        tracker.rigid ? 1 : 0, tracker.stats.inliers ?? 0, +(tracker.stats.rms ?? 0).toFixed(2), tracker.ignore.reduce((x, y) => x + y, 0),
+        lm ? +(STABLE.reduce((acc, idx, i) => acc + Math.hypot(lm[idx].x * W - truth[2 * i], lm[idx].y * H - truth[2 * i + 1]), 0) / STABLE.length).toFixed(1) : -1]); }
       S.prevE = err; S.frames.push(err);
     }
   }
@@ -1007,7 +1141,8 @@ function showError(msg) {
     console.info(`tracker ready ${Math.round(trackerAt - cameraAt)} ms after the camera opened`);
     if (demo) {
       const r = imageLM.detect(demoImg).faceLandmarks[0];
-      const P = (i) => [r[i].x * demoImg.width, r[i].y * demoImg.height];
+      const P = (i) => [r[i].x * demoImg.width, r[i].y * demoImg.height, r[i].z * demoImg.width];
+      if (params.get('motion') === 'turn') buildDemoMesh(r);
       demoEyes = { r: [(P(33)[0] + P(133)[0]) / 2, (P(33)[1] + P(133)[1]) / 2], iod: Math.hypot(P(33)[0] - P(263)[0], P(33)[1] - P(263)[1]) };
       if (bench) {
         bench.L0 = STABLE.map((i) => P(i));

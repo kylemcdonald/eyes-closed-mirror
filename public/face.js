@@ -63,6 +63,15 @@ export const OUTER = [...R.browUpper, ...R.ring4, ...L.browUpper, ...L.ring4, 9,
 export const STABLE = [...CORE, ...OUTER];
 export const WEIGHTS = STABLE.map((_, i) => (i < CORE.length ? 1 : 0));
 
+// Head anchors: points that move rigidly with the skull, tracked only to hold the head pose while a hand covers
+// part of the eye band. Forehead, nose and cheekbones. Left out: mouth and jaw (move when talking) and the face
+// outline (a silhouette, not a fixed point on the skin, so it slides when the head turns).
+export const HEAD = [
+  10, 151, 108, 337, 67, 297, 109, 338, 69, 299, 104, 333, 103, 332, // forehead
+  1, 4, 5, 195, 45, 275, 48, 278, 64, 294, 129, 358, 98, 327,       // nose
+  116, 345, 123, 352, 50, 280, 101, 330, 36, 266,                   // cheekbones
+].filter((i) => !STABLE.includes(i));
+
 export const EYE_R = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246];
 export const EYE_L = [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466];
 
