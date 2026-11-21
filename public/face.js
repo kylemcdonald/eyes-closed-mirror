@@ -24,6 +24,16 @@ export async function createLandmarker(runningMode = 'IMAGE') {
   }));
 }
 
+// MediaPipe's canonical face mesh as triangles (it ships only the edge list; every triangle is a 3-clique of it).
+export async function faceTriangles() {
+  const { mod } = await vision();
+  const nb = Array.from({ length: 478 }, () => new Set());
+  for (const { start, end } of mod.FaceLandmarker.FACE_LANDMARKS_TESSELATION) { nb[start].add(end); nb[end].add(start); }
+  const tri = [];
+  for (let a = 0; a < nb.length; a++) for (const b of nb[a]) if (b > a) for (const c of nb[b]) if (c > b && nb[a].has(c)) tri.push(a, b, c);
+  return new Uint16Array(tri);
+}
+
 // Occlusion: the multiclass selfie segmenter labels every pixel as background / hair / body-skin / face-skin /
 // clothes / other. A hand is body-skin, so "body-skin + clothes" over the eye region is what must stay in front.
 // (bench/occlusion.html compares this with a hand-landmarker polygon: IoU 0.82 vs 0.41, no false positives.)

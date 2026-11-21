@@ -211,6 +211,7 @@ export class RigidHead {
     out[k] = this.s * (R[0] * a + R[1] * b + R[2] * c) + this.t[0];
     out[k + 1] = this.s * (R[3] * a + R[4] * b + R[5] * c) + this.t[1];
   }
+  depth(i) { const R = this.R, X = this.X; return this.s * (R[6] * X[3 * i] + R[7] * X[3 * i + 1] + R[8] * X[3 * i + 2]); }
   // Measurements j: reference point idx[j] observed at (meas[2j], meas[2j+1]) with weight w[j].
   fit(idx, meas, w, count, iters = 5) {
     const H = new Float64Array(36), g = new Float64Array(6), d = new Float64Array(6);

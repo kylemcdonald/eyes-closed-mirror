@@ -7,7 +7,7 @@
 // 5. Occlusion: a segmenter finds hands (body skin) over the eye region; there the live frame stays on top.
 // Startup is parallel: the tracker downloads while the camera opens, and the first frame is sent for editing
 // before the tracker is ready, so the mirror can open with the eyes already closed.
-import { createLandmarker, createSegmenter, SEG_BODY_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, EYE_R, EYE_L, eyesClosedScore, stableDrift } from './face.js';
+import { createLandmarker, createSegmenter, SEG_BODY_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, EYE_R, EYE_L, eyesClosedScore, stableDrift, faceTriangles } from './face.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { FusedTracker, setWindow, setKeyEps } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap, occlusion mask every other frame
@@ -157,7 +157,7 @@ function demoTransform(t) {
   if (params.get('motion') === 'turn') return {
     cx: W / 2 + 40 * Math.sin(TAU * 0.09 * τ), cy: H / 2 + 15 * Math.sin(TAU * 0.07 * τ),
     rot: 0.04 * Math.sin(TAU * 0.11 * τ), s: (H / demoImg.height) * (1 + 0.04 * Math.sin(TAU * 0.06 * τ)),
-    yaw: 0.35 * Math.sin(TAU * 0.13 * τ), pitch: 0.18 * Math.sin(TAU * 0.21 * τ + 1),
+    yaw: +(params.get('turnyaw') ?? 0.35) * Math.sin(TAU * 0.13 * τ), pitch: 0.18 * Math.sin(TAU * 0.21 * τ + 1),
   };
   if (params.get('motion') === 'still') return { cx: W / 2, cy: H / 2, rot: 0.03, s: H / demoImg.height };
   return {
@@ -185,7 +185,9 @@ function demoMap(T, x, y, z = 0, R = demoRot(T)) {
 let demoMesh = null;
 function buildDemoMesh(lm) {
   const iw = demoImg.width, ih = demoImg.height;
-  const P = lm.map((p) => [p.x * iw, p.y * ih, p.z * iw]);
+  // &demoz=2: a face twice as deep as the detector thinks (its depth estimate is flatter than real faces)
+  const zk = +(params.get('demoz') ?? 1), z0 = lm.reduce((a, p) => a + p.z, 0) / lm.length;
+  const P = lm.map((p) => [p.x * iw, p.y * ih, (z0 + (p.z - z0) * zk) * iw]);
   const zBg = Math.max(...P.map((p) => p[2]));
   const iod = Math.hypot(P[33][0] - P[263][0], P[33][1] - P[263][1]);
   const grid = [], G = 18;
@@ -320,9 +322,16 @@ void main() {
   gl_Position = vec4(aPos, 0.0, 1.0);
 }`;
 // Mesh: positions are live landmarks, texcoords are landmarks in the generated image.
+// aZ: live depth (normalized like x, smaller = nearer), so parts of the band the face itself hides fail the
+// depth test against the face mesh (see updateDepth).
 const VS_WARP = `#version 300 es
-in vec2 aPos; in vec2 aTex; in float aW; out vec2 vTex; out float vW;
-void main() { vTex = aTex; vW = aW; gl_Position = vec4(aPos * 2.0 - 1.0, 0.0, 1.0); }`;
+in vec2 aPos; in vec2 aTex; in float aW; in float aZ; out vec2 vTex; out float vW;
+void main() { vTex = aTex; vW = aW; gl_Position = vec4(aPos * 2.0 - 1.0, clamp(aZ * 0.5, -1.0, 1.0), 1.0); }`;
+// The whole face mesh, depth only: what of the face is in front of the eye band (the nose, when the head turns).
+const VS_OCC = `#version 300 es
+in vec3 aPos; void main() { gl_Position = vec4(aPos.xy * 2.0 - 1.0, clamp(aPos.z * 0.5, -1.0, 1.0), 1.0); }`;
+const FS_OCC = `#version 300 es
+precision mediump float; out vec4 o; void main() { o = vec4(0.0); }`;
 // alpha encodes three things in one 8-bit channel:
 //   0          outside the mesh
 //   0.3        "eye hole": fully swapped, but excluded from the clone blur statistics
@@ -402,18 +411,25 @@ function texture(w, h) {
   if (w) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
   return t;
 }
-function fbo(w, h) {
+function fbo(w, h, withDepth = false) {
   const tex = texture(w, h), fb = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-  return { tex, fb, w, h };
+  let rb = null;
+  if (withDepth) {
+    rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+  }
+  return { tex, fb, w, h, rb };
 }
 
 let holeVao, holeBuf; const holeData = new Float32Array(2 * 16 * 3 * 2);
+let occVao, occPosBuf, occIdxBuf, occCount = 0, warpZBuf;
 let P, quadVao, warpVao, warpPosBuf, warpTexBuf, warpIdxBuf, warpCount = 0;
 let camTex, srcTex, warpFbo, blurA, blurB, srcBlur, dstBlur, occTex;
 function setupGL() {
-  P = { warp: compile(VS_WARP, FS_WARP), blur: compile(VS_QUAD, FS_BLUR), comp: compile(VS_QUAD, FS_COMP), hole: compile(VS_HOLE, FS_HOLE) };
+  P = { warp: compile(VS_WARP, FS_WARP), blur: compile(VS_QUAD, FS_BLUR), comp: compile(VS_QUAD, FS_COMP), hole: compile(VS_HOLE, FS_HOLE), occ: compile(VS_OCC, FS_OCC) };
   quadVao = gl.createVertexArray(); gl.bindVertexArray(quadVao);
   gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
@@ -427,10 +443,15 @@ function setupGL() {
   warpPosBuf = attr('aPos', 2, new Float32Array(STABLE.length * 2));
   warpTexBuf = attr('aTex', 2, new Float32Array(STABLE.length * 2));
   attr('aW', 1, new Float32Array(WEIGHTS));
+  warpZBuf = attr('aZ', 1, new Float32Array(STABLE.length));
   warpIdxBuf = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, warpIdxBuf);
   holeVao = gl.createVertexArray(); gl.bindVertexArray(holeVao);
   holeBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, holeBuf); gl.bufferData(gl.ARRAY_BUFFER, holeData, gl.DYNAMIC_DRAW);
   { const l = P.hole.a('aPos'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 0, 0); }
+  occVao = gl.createVertexArray(); gl.bindVertexArray(occVao);
+  occPosBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, occPosBuf); gl.bufferData(gl.ARRAY_BUFFER, depth.xyz, gl.DYNAMIC_DRAW);
+  { const l = P.occ.a('aPos'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 0, 0); }
+  occIdxBuf = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, occIdxBuf);
   gl.bindVertexArray(null);
 
   camTex = texture(); srcTex = texture();
@@ -440,11 +461,11 @@ function setupGL() {
 
 // (Re)allocate everything sized to the camera; called again when switching to a camera with another resolution.
 function resizeTargets() {
-  for (const f of [warpFbo, blurA, blurB, srcBlur, dstBlur]) if (f) { gl.deleteFramebuffer(f.fb); gl.deleteTexture(f.tex); }
+  for (const f of [warpFbo, blurA, blurB, srcBlur, dstBlur]) if (f) { gl.deleteFramebuffer(f.fb); gl.deleteTexture(f.tex); if (f.rb) gl.deleteRenderbuffer(f.rb); }
   canvas.width = W; canvas.height = H;
   overlay.width = W; overlay.height = H;
   if (frameSource) { frameSource.width = W; frameSource.height = H; }
-  warpFbo = fbo(W, H);
+  warpFbo = fbo(W, H, true);
   const bw = W >> 1, bh = H >> 1; // low frequencies only: half resolution is plenty
   blurA = fbo(bw, bh); blurB = fbo(bw, bh); srcBlur = fbo(bw, bh); dstBlur = fbo(bw, bh);
 }
@@ -484,7 +505,7 @@ function updateHoles(lm) {
     };
     for (let j = 0; j < eye.length; j++) {
       const a = pt(eye[j]), b = pt(eye[(j + 1) % eye.length]);
-      holeData.set([cx, cy, a[0], a[1], b[0], b[1]], k); k += 6;
+      holeData.set([cx, cy, ...a, ...b], k); k += 6;
     }
   }
 }
@@ -505,9 +526,25 @@ function render(livePts, freshFrame) {
   }
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, warpFbo.fb); gl.viewport(0, 0, W, H);
-  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.clearColor(0, 0, 0, 0); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   const active = livePts && warpCount && state.amount > 0 && !state.unsure;
   if (active) {
+    // Self-occlusion: the face mesh goes into the depth buffer first (pushed back a little, see updateDepth), then
+    // the eye band is drawn only where nothing of the face is in front of it (the nose, when the head turns).
+    if (depth.tri && !occCount) {
+      gl.bindVertexArray(occVao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, occIdxBuf);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, depth.tri, gl.STATIC_DRAW); occCount = depth.tri.length;
+    }
+    const selfOcc = depth.on && occCount && !depth.off;
+    gl.bindBuffer(gl.ARRAY_BUFFER, warpZBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, depth.warpZ);
+    if (selfOcc) {
+      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
+      gl.useProgram(P.occ.p); gl.bindVertexArray(occVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, occPosBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, depth.xyz);
+      gl.colorMask(false, false, false, false);
+      gl.drawElements(gl.TRIANGLES, occCount, gl.UNSIGNED_SHORT, 0);
+      gl.colorMask(true, true, true, true); gl.depthMask(false);
+    }
     gl.useProgram(P.warp.p); gl.bindVertexArray(warpVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, warpPosBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, livePts);
     bindTex(0, srcTex, P.warp, 'uSrc');
@@ -515,10 +552,14 @@ function render(livePts, freshFrame) {
     if (state.holes) {
       gl.useProgram(P.hole.p); gl.bindVertexArray(holeVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, holeBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, holeData);
+      // alpha = min(0.3, alpha): a hole only marks pixels the band was actually drawn on, so where the face
+      // hides the band (and outside it) the live image stays
+      gl.disable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendEquationSeparate(gl.FUNC_ADD, gl.MIN);
       gl.colorMask(false, false, false, true);
       gl.drawArrays(gl.TRIANGLES, 0, holeData.length / 2);
-      gl.colorMask(true, true, true, true);
+      gl.colorMask(true, true, true, true); gl.disable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD);
     }
+    gl.disable(gl.DEPTH_TEST); gl.depthMask(true);
     maskedBlur(warpFbo.tex, srcBlur);
     maskedBlur(camTex, dstBlur);
   }
@@ -603,7 +644,10 @@ const filters = STABLE.map(() => [new OneEuro(), new OneEuro()]);
 const livePts = new Float32Array(STABLE.length * 2);
 // Tracked: the eye band (drawn) + head anchors (hold the head pose under a hand). The rigid head model also
 // carries the eye contours, untracked, so the eye holes can follow the head while the detector is unreliable.
-const TRACK = [...STABLE, ...HEAD], REF = [...TRACK, ...EYE_R, ...EYE_L];
+const TRACK = [...STABLE, ...HEAD], REF0 = [...TRACK, ...EYE_R, ...EYE_L];
+// ...and the rest of the face mesh, projection only, so the face can occlude the band while tracking rigidly
+const REF = [...REF0, ...Array.from({ length: 468 }, (_, i) => i).filter((i) => !REF0.includes(i))];
+const REF_POS = new Int32Array(468); for (let i = 0; i < 468; i++) REF_POS[i] = REF.indexOf(i);
 const detPx = new Float32Array(TRACK.length * 2);
 const ref3d = { xy: new Float32Array(REF.length * 2), z: new Float32Array(REF.length) };
 const tracker = new FusedTracker(TRACK.length, STABLE.length, REF.length);
@@ -660,7 +704,7 @@ function trackLive(lm, t) {
   // nothing can say where the eyes are right now (head moving, almost all of it covered, detector gone): hide
   // the overlay rather than show a guess; tracking carries on and it comes back with the next confident fit
   state.unsure = tracker.rigid && tracker.unsure;
-  if (!px) return null;
+  if (!px) { depth.on = false; return null; }
   for (let i = 0; i < STABLE.length; i++) {
     if (tracker.rigid && GH_A < 1) {
       const k = 2 * i, rx = px[k] - (ghX[k] + ghV[k]), ry = px[k + 1] - (ghX[k + 1] + ghV[k + 1]);
@@ -672,7 +716,38 @@ function trackLive(lm, t) {
     livePts[i * 2] = filters[i][0].filter(ghX[i * 2], t) / W;
     livePts[i * 2 + 1] = filters[i][1].filter(ghX[i * 2 + 1], t) / H;
   }
+  updateDepth(lm);
   return livePts;
+}
+
+// Live 3D of the whole face mesh, for self-occlusion: from the detector (its depth is per landmark, like x and y),
+// or from the head pose while tracking rigidly. The 2D output points are filtered/fused, so the mesh is shifted to
+// agree with them on the eye band. It is pushed back by DEPTH_BIAS inter-ocular distances: the band's triangles
+// are flat chords across a curved face, so only something clearly in front of them (the nose) hides them.
+const depth = {
+  on: false, off: params.get('selfocc') === '0', bias: +(params.get('depthbias') ?? 0.06), tri: null,
+  xyz: new Float32Array(468 * 3), warpZ: new Float32Array(STABLE.length), src: new Float32Array(468 * 3),
+};
+faceTriangles().then((t) => { depth.tri = t; }, (e) => console.warn('face mesh unavailable', e));
+function updateDepth(lm) {
+  const pose = tracker.rigid && tracker.head.valid, S = depth.src;
+  depth.on = false;
+  if (!pose && !lm) return;
+  for (let j = 0; j < 468; j++) {
+    if (pose) { const r = REF_POS[j]; S[3 * j] = tracker.refPts[2 * r]; S[3 * j + 1] = tracker.refPts[2 * r + 1]; S[3 * j + 2] = tracker.head.depth(r) / W; }
+    else { S[3 * j] = lm[j].x * W; S[3 * j + 1] = lm[j].y * H; S[3 * j + 2] = lm[j].z; }
+  }
+  let ox = 0, oy = 0;
+  for (let i = 0; i < STABLE.length; i++) {
+    const j = STABLE[i]; ox += livePts[2 * i] * W - S[3 * j]; oy += livePts[2 * i + 1] * H - S[3 * j + 1];
+    depth.warpZ[i] = S[3 * j + 2];
+  }
+  ox /= STABLE.length; oy /= STABLE.length;
+  const bias = depth.bias * Math.hypot(S[3 * 33] - S[3 * 263], S[3 * 33 + 1] - S[3 * 263 + 1]) / W;
+  for (let j = 0; j < 468; j++) {
+    depth.xyz[3 * j] = (S[3 * j] + ox) / W; depth.xyz[3 * j + 1] = (S[3 * j + 1] + oy) / H; depth.xyz[3 * j + 2] = S[3 * j + 2] + bias;
+  }
+  depth.on = true;
 }
 const resetFilters = () => { filters.forEach((f) => { f[0].x = null; f[1].x = null; }); tracker.reset(); };
 
@@ -892,6 +967,28 @@ function update(result, t) {
   }
   updateHoles(lm); state.holes = true;
   return trackLive(lm, t);
+}
+
+// Debug: what self-occlusion removes from the band in the current frame. Renders the band with and without it and
+// returns the frame with removed pixels in red, plus pixel counts.
+function selfOccDiff() {
+  const read = () => { const b = new Uint8Array(W * H * 4); gl.bindFramebuffer(gl.FRAMEBUFFER, warpFbo.fb); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, b); return b; };
+  const was = depth.off;
+  depth.off = true; render(livePts, false); const a = read();
+  depth.off = false; render(livePts, false); const b = read();
+  depth.off = was;
+  const c = Object.assign(document.createElement('canvas'), { width: W, height: H }), x = c.getContext('2d');
+  x.drawImage(frameSource, 0, 0); const img = x.getImageData(0, 0, W, H);
+  let band = 0, removed = 0, wRemoved = 0;
+  const wt = (al) => al < 115 ? 1 : Math.min(1, Math.max(0, (al / 255 - 0.5) * 2)); // eye hole or blend weight
+  for (let y = 0; y < H; y++) for (let i = 0; i < W; i++) {
+    const k = (y * W + i) * 4, o = k; // the warp target is stored top-down (image y -> GL row)
+    if (a[k + 3] > 60) band++;
+    if (a[k + 3] > 60 && b[k + 3] < 60) { removed++; wRemoved += wt(a[k + 3]); img.data[o] = 255; img.data[o + 1] = 0; img.data[o + 2] = 0; }
+    else if (a[k + 3] > 60) { img.data[o] = img.data[o] * 0.6 + 100; img.data[o + 1] *= 0.6; img.data[o + 2] = img.data[o + 2] * 0.6 + 100; }
+  }
+  x.putImageData(img, 0, 0);
+  return { band, removed, wRemoved: Math.round(wRemoved), url: c.toDataURL('image/png') };
 }
 
 // Frosted until the first eyes-closed frame is on screen, or until it's clear none is coming soon
@@ -1146,10 +1243,10 @@ function showError(msg) {
       demoEyes = { r: [(P(33)[0] + P(133)[0]) / 2, (P(33)[1] + P(133)[1]) / 2], iod: Math.hypot(P(33)[0] - P(263)[0], P(33)[1] - P(263)[1]) };
       if (bench) {
         bench.L0 = STABLE.map((i) => P(i));
-        if (demoHand) { capture({ faceLandmarks: [r] }); await loadOcclusion(); }
+        if (demoHand || params.has('cap')) { capture({ faceLandmarks: [r] }); await loadOcclusion(); }
       }
     }
-    window.__ecm = { state, settings, tracker, occ }; // for debugging / automated screenshots
+    window.__ecm = { state, settings, tracker, occ, depth, selfOccDiff }; // for debugging / automated screenshots
   } catch (e) {
     console.error(e);
     showError(e.name === 'NotAllowedError' ? 'This mirror needs your camera. Allow camera access and reload.'

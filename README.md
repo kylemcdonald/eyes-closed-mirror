@@ -60,6 +60,18 @@ under real head rotation; there the in-plane-only variant of the model (`&rigid=
 The optical flow itself got 2-2.5x faster (gradients computed once per pyramid level, window sampling with shared
 bilinear weights), so tracking the extra points still costs less per frame than the eye band alone did before.
 
+### Self-occlusion (the nose in front of the far eye)
+
+The eye band is a flat 2D warp of the generated (frontal) image, so on its own it paints the far eye over the side of
+the nose when the head turns. Before the band is drawn, the whole 468-point face mesh (MediaPipe's tessellation, from
+the detector's per-landmark depth, or from the head pose under head lock) goes into a depth buffer, shifted to agree
+with the tracked band. The band is then drawn with its own live depth and only where nothing of the face is in front
+of it, so the live nose stays on top. The mesh is pushed back by 0.06 inter-ocular distances first: the band's
+triangles are flat chords across a curved face, and a chord across the brow or nose bridge lies slightly behind the
+skin. Frontal faces lose ~0.3% of the band's blend weight, all at its outer, weight ~0 edge. It costs one ~850-triangle
+depth-only draw per frame. `&selfocc=0` turns it off, `&depthbias=0.03` changes the push-back; in the demo,
+`&motion=turn&turnyaw=0.5&demoz=1.8` turns a face that is deeper than the detector assumes, so the nose covers the far eye.
+
 ## Run locally
 
 ```sh
