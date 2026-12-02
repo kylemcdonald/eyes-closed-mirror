@@ -38,6 +38,30 @@
   .row { display: flex; gap: 6px; }
   .keys { color: var(--dim); font-size: 11px; }
   a { color: var(--fg); }
+  /* about: a credits card in the manner of Exhausting a Crowd (2015) */
+  #info { position: fixed; right: max(16px, env(safe-area-inset-right)); top: max(16px, env(safe-area-inset-top)); z-index: 20;
+    width: 32px; height: 32px; padding: 0; border-radius: 50%; display: grid; place-items: center;
+    background: rgba(12,12,14,.35); border: 1px solid rgba(244,241,234,.35); color: var(--fg);
+    font: 300 17px/1 ui-sans-serif, system-ui, -apple-system, sans-serif; opacity: .6; transition: opacity .3s;
+    -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+  #info:hover, #info:focus-visible { opacity: 1; }
+  #about { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; overflow-y: auto;
+    padding: max(24px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom)); box-sizing: border-box;
+    background: rgba(0,0,0,.72); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+    text-align: center; cursor: default; -webkit-user-select: text; user-select: text; animation: fade .5s ease; }
+  @keyframes fade { from { opacity: 0; } }
+  #about .card { max-width: 40em; letter-spacing: .14em; text-transform: uppercase; font-weight: 400; font-size: 12px; line-height: 1.9; }
+  #about h1 { font-weight: 200; font-size: clamp(22px, 6vw, 34px); letter-spacing: .2em; line-height: 1.25; margin: 0 0 .6em; }
+  #about .rule { display: flex; align-items: center; gap: 12px; justify-content: center; margin: 1.6em 0 1.2em; font-weight: 300; }
+  #about .rule::before, #about .rule::after { content: ''; width: 72px; border-bottom: 1px solid var(--fg); }
+  #about .for { font-weight: 200; margin: 0 .3em; text-transform: lowercase; }
+  #about .prose { text-transform: none; letter-spacing: .02em; font-size: 14px; line-height: 1.6; font-weight: 300; color: rgba(244,241,234,.85); margin: 0 auto 1em; max-width: 26em; }
+  #about .prose em { font-style: normal; color: var(--fg); }
+  #about a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(244,241,234,.35); }
+  #about a:hover { border-bottom-color: var(--fg); }
+  #about p { margin: 0 0 .4em; }
+  #about .close { position: fixed; right: max(16px, env(safe-area-inset-right)); top: max(16px, env(safe-area-inset-top));
+    width: 32px; height: 32px; padding: 0; border-radius: 50%; background: none; border: 1px solid rgba(244,241,234,.35); font-size: 18px; line-height: 1; }
   #thumb { position: fixed; left: 16px; top: 16px; width: 180px; border-radius: 6px; border: 1px solid rgba(255,255,255,.3); }
 </style>
 </head>
@@ -51,6 +75,24 @@
 <div id="spinner" role="progressbar" aria-label="Loading"></div>
 <div id="error" hidden></div>
 <div id="hud" hidden></div>
+<button id="info" aria-label="About this work" aria-haspopup="dialog" aria-controls="about">?</button>
+<div id="about" role="dialog" aria-modal="true" aria-labelledby="about-title" hidden>
+  <button class="close" aria-label="Close">&times;</button>
+  <div class="card">
+    <h1 id="about-title">Eyes Closed Mirror</h1>
+    <div class="rule">2026</div>
+    <p><span class="for">by</span> <a href="https://kylemcdonald.net/" target="_blank" rel="noopener">Kyle McDonald</a></p>
+    <p class="prose" style="margin-top: 1.4em">A mirror that shows you what no mirror can: <em>your own face, with your eyes closed.</em></p>
+    <p class="prose">Kyle McDonald is an artist working with code, making installations, interventions and online works
+      about how we see ourselves and each other through machines.</p>
+    <p><a href="https://www.instagram.com/kcimc/" target="_blank" rel="noopener">@kcimc</a></p>
+    <div class="rule">about your photo</div>
+    <p class="prose">While this work is in development, I keep the photos the mirror takes, to test how well it works for
+      different people. They are part of an internal, testing-only dataset and are never published. To be removed,
+      write to <a href="mailto:studio@kylemcdonald.net">studio@kylemcdonald.net</a>.</p>
+    <p><span class="for">made with</span> OpenAI GPT Image <span class="for">and</span> MediaPipe</p>
+  </div>
+</div>
 <div id="panel" hidden>
   <label>Camera <select id="camera"></select></label>
   <label>Model <select id="model"></select></label>

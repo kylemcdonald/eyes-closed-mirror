@@ -86,6 +86,9 @@ python3 bench/make-hands.py left_hands.jpg   # hand cutouts from MediaPipe's tes
 node bench/bench.mjs 3 [re]  # latency benchmark, optional model-id regex
 ```
 
+The **?** button (top right) opens the credits card: title, artist, a note on the testing-only photo archive with a
+removal contact.
+
 Mirror controls are hidden by default: **double-tap** (or press `h`) to show them, `?ui=1` to start with them shown.
 Keys: space = capture now, r = reset, d = cycle debug view (`?view=occlusion` shows the hand mask), f = fullscreen.
 Demo params: `&lat=4800` simulated edit latency, `&motion=still|fast|turn`, `&occlusion=0`, `&early=0`.

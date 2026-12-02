@@ -1046,11 +1046,19 @@ function drawHud(fps) {
 }
 
 // ---------------------------------------------------------------- UI
+// About this work: the credits card behind the ? button. Closes on Escape, the x, or a tap outside the text.
+function showAbout(show) {
+  $('#about').hidden = !show;
+  if (show) $('#about .close').focus(); else $('#info').focus({ preventScroll: true });
+}
+$('#info').onclick = () => showAbout(true);
+$('#about .close').onclick = () => showAbout(false);
+$('#about').onclick = (e) => { if (!e.target.closest('.card')) showAbout(false); };
 function toggleUI(show = !settings.hud) { settings.hud = show; $('#panel').hidden = !show; }
 // double-tap anywhere (touch or mouse) toggles the settings
 let lastTap = 0;
 function onTap(e) {
-  if (e.target.closest('#panel')) return;
+  if (e.target.closest('#panel, #info, #about')) return;
   const now = performance.now();
   if (now - lastTap < 350) { toggleUI(); lastTap = 0; } else lastTap = now;
 }
@@ -1095,6 +1103,7 @@ async function setupUI() {
   $('#capture').onclick = () => { if (lastResult?.faceLandmarks?.length) capture(lastResult); };
   $('#reset').onclick = reset;
   addEventListener('keydown', (e) => {
+    if (!$('#about').hidden) { if (e.key === 'Escape') showAbout(false); return; }
     if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
     if (e.key === ' ') { e.preventDefault(); $('#capture').click(); }
     else if (e.key === 'r') reset();
