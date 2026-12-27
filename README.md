@@ -225,6 +225,25 @@ The maximum width change includes hidden eyes. For known motion, use
 The benchmark waits for the cached edit and mask, uses repeatable sensor
 noise and measures the requested number of frames after warmup.
 
+## Profile a phone
+
+Time every stage of the mirror on the device that runs it:
+
+```sh
+node bench/profile.mjs                      # https on port 8443: open this computer's address on the phone, tap BEGIN
+npx playwright install webkit               # once, for the next line
+node bench/profile.mjs --browser webkit     # the same on this computer, with a synthetic face (or chromium)
+```
+
+The page is the real app with `bench/profile-browser.js` appended to `mirror.js`. It times the loop as it is, then the
+same loop with parts swapped (landmarks from a face crop, models in workers, the hand mask on WebGPU), then single
+stages done other ways on one saved frame. Hold the phone up for a little over a minute, until the page says to put it
+down. The "edit" is the visitor's own photo, unedited, so the eyes stay open, nothing goes to an image model and no
+picture leaves the phone. Timings are printed and saved in `data/profile/`, which is ignored.
+
+Heat and other apps change the speed from run to run, so compare versions within one run. Add
+`--query "trials=0"` to skip the single-frame tests, or `--src <folder>` to profile another copy of `public/`.
+
 ## Deploy (Cloudflare Workers)
 
 ```sh
@@ -294,4 +313,4 @@ images, face coordinates, free-form exception messages or persistent browser ide
 - `public/debug.js`: the debug page
 - `public/flow.js`: pyramidal Lucas-Kanade + fused optical-flow/detector tracker
 - `public/face.js`: MediaPipe loaders (face landmarker, occlusion segmenter) and the "stable" landmark sets (eyelids excluded)
-- `bench/`: latency benchmark + results, synthetic test faces, hand cutouts, occlusion comparison page
+- `bench/`: latency benchmark + results, synthetic test faces, hand cutouts, occlusion comparison page, phone profiler
