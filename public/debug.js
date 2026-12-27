@@ -198,7 +198,7 @@ export function createDebug(c) {
     if (tick % 3 === 0 || shot) drawLayers(active);
     if (tick % 3 === 1 || shot) { drawSeg(); drawFlow(pts); }
     if (tick % 6 === 2 || shot) { drawEdit(); drawStrips(); drawTables(active); }
-    drawOver(pts);
+    drawOver(pts, active);
     events();
     if (shot) { shot = false; snapshot(); }
     cost += (performance.now() - t0 - cost) * 0.05;
@@ -246,7 +246,7 @@ export function createDebug(c) {
   }
 
   // ---------------------------------------------------------------- over the live picture
-  function drawOver(pts) {
+  function drawOver(pts, active) {
     const { W, H } = L, x = c.overlay.getContext('2d');
     x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, W, H);
     if (settings.mirror) x.setTransform(-1, 0, 0, 1, W, 0);
@@ -268,7 +268,13 @@ export function createDebug(c) {
       for (let i = 0; i < state.triangles.length; i += 3) { const p = [0, 1, 2].map((k) => state.triangles[i + k] * 2); x.moveTo(pts[p[0]] * W, pts[p[0] + 1] * H); x.lineTo(pts[p[1]] * W, pts[p[1] + 1] * H); x.lineTo(pts[p[2]] * W, pts[p[2] + 1] * H); x.closePath(); }
       x.stroke(); x.globalAlpha = 1;
     }
-    if (on('holes') && state.holes) { x.strokeStyle = COL.holes; x.lineWidth = 1.5 * u; x.beginPath(); for (let i = 0; i < c.holeData.length; i += 6) { x.moveTo(c.holeData[i + 2] * W, c.holeData[i + 3] * H); x.lineTo(c.holeData[i + 4] * W, c.holeData[i + 5] * H); } x.stroke(); }
+    if (on('holes') && active) {
+      x.strokeStyle = COL.holes; x.lineWidth = 1.5 * u;
+      for (const [cx, cy, ax, ay] of c.holeData) {
+        const width = 1 / Math.max(1e-6, Math.hypot(ax, ay));
+        x.beginPath(); x.ellipse(cx, cy, width * 0.61, width * 0.28, Math.atan2(ay, ax), 0, 2 * Math.PI); x.stroke();
+      }
+    }
     if (on('points')) {
       x.fillStyle = x.strokeStyle = COL.points; x.lineWidth = u;
       x.beginPath(); STABLE.forEach((_, i) => { if (WEIGHTS[i]) dot(pts[2 * i] * W, pts[2 * i + 1] * H, 2.2 * u); }); x.fill();
@@ -445,7 +451,7 @@ export function createDebug(c) {
       Tracking: {
         mode: tracker.rigid ? 'head lock' : settings.flow ? 'flow + detector' : 'detector only', 'eyes drawn': active ? `yes, ${f(state.amount * 100, 0)}%` : state.unsure ? 'no: unsure' : L.warpCount ? 'no' : 'no: no photo yet',
         'points covered': `${tracker.ignore.reduce((p, q) => p + q, 0)} of ${TRACK.length}`, 'flow outliers': tracker.rigid ? '–' : String(s.outliers ?? '–'), 'detector weight': tracker.rigid ? '–' : f(s.alpha, 2),
-        'position from': tracker.rigid ? s.source || '–' : 'flow + detector', 'patches seen / not': tracker.rigid ? `${tracker.visible.filter((v) => v > 0).length} / ${tracker.visible.filter((v) => v < 0).length}` : '–', 'fit measurements': tracker.rigid ? String(s.measurements ?? '–') : '–', 'coasting frames': String(tracker.coast), 'clean references': `${tracker.refs.length} of 8`,
+        'position from': tracker.rigid ? s.source || '–' : 'flow + detector', 'patches seen / not': tracker.rigid ? `${tracker.visible.filter((v) => v > 0).length} / ${tracker.visible.filter((v) => v < 0).length}` : '–', 'fit measurements': tracker.rigid ? String(s.measurements ?? '–') : '–', 'coasting frames': String(tracker.coast), 'clean reference': tracker.reference ? 'ready' : 'none',
         'keyframe refreshes': String(s.refreshes || 0), 're-anchors': String(s.reanchors || 0), 'flow area': s.roi || '–',
       },
       Face: {

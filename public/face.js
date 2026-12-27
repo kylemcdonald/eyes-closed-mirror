@@ -79,13 +79,18 @@ export const OUTER = [...R.browUpper, ...R.ring4, ...L.browUpper, ...L.ring4, 9,
 export const STABLE = [...CORE, ...OUTER];
 export const WEIGHTS = STABLE.map((_, i) => (i < CORE.length ? 1 : 0));
 
-// Head anchors: points that move rigidly with the skull, tracked only to hold the head pose while a hand covers
-// part of the eye band. Forehead, nose and cheekbones. Left out: mouth and jaw (move when talking) and the face
-// outline (a silhouette, not a fixed point on the skin, so it slides when the head turns).
+// Extra patches for fitting head pose when a hand covers the eye band.
+// Lower cheeks and parts of the jaw can still be visible below a palm.
+// Their appearance can change during speech or a turn, so require texture
+// agreement and a fit consistent with the other patches. Avoid the lips.
 export const HEAD = [
   10, 151, 108, 337, 67, 297, 109, 338, 69, 299, 104, 333, 103, 332, // forehead
   1, 4, 5, 195, 45, 275, 48, 278, 64, 294, 129, 358, 98, 327,       // nose
   116, 345, 123, 352, 50, 280, 101, 330, 36, 266,                   // cheekbones
+  68, 298, 71, 301, 156, 383, 35, 265, 227, 447,                   // temples
+  // Widely separated patches below a palm over both eyes. Stay off the lips.
+  147, 376, 187, 411, 205, 425, 207, 427, 192, 416, 212, 432, 2, 97, 326,
+  137, 366, 177, 401, 93, 323, 132, 361, 58, 288, 172, 397, 150, 379, 149, 378, 169, 394,
 ].filter((i) => !STABLE.includes(i));
 
 export const EYE_R = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246];

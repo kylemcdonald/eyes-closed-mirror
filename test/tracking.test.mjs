@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { EyeTemplate, FusedTracker, buildPyramid } from '../public/flow.js';
+
+// A reproducible surface with two-dimensional detail, optionally lit by
+// a single colour. The occluder has different motion from the surface.
+const size = 192;
+function frame(shift = 0, cover = 0, red = false) {
+  return {
+    getImageData(x0, y0, w, h) {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let v = 0; v < h; v++) for (let u = 0; u < w; u++) {
+        const x = u + x0 - shift, y = v + y0, i = (v * w + u) * 4;
+        const value = u + x0 < cover ? 241 :
+          108 + 40 * Math.sin(x / 4) + 30 * Math.cos(y / 3) + 26 * Math.sin((x + y) / 2);
+        data[i] = value;
+        if (!red) data[i + 1] = data[i + 2] = value;
+        data[i + 3] = 255;
+      }
+      return { data };
+    },
+  };
+}
+const points = new Float32Array(Array.from({ length: 64 }, (_, i) =>
+  [48 + 12 * (i % 8), 60 + 9 * Math.floor(i / 8)]).flat());
+const ref = { xy: points, z: new Float32Array(64) };
+
+test('both sides follow the visible texture during a detector dropout', () => {
+  const tracker = new FusedTracker(64);
+  tracker.update(frame(0, 0, true), size, size, points);
+  tracker.remember(ref);
+  const original = tracker.reference.pyr.levels[0].data.slice();
+  tracker.wantRigid = true;
+  for (let i = 0; i < 64; i++) tracker.ignore[i] = i % 8 < 5;
+  for (let t = 1; t <= 9; t++) {
+    const result = tracker.update(frame(t, 95 + (t % 3) * 3, true), size, size, null);
+    assert.ok(tracker.rigidOk);
+    for (const i of [0, 7, 56, 63]) {
+      assert.ok(Math.abs(result[2 * i] - points[2 * i] - t) < 1.5);
+      assert.ok(Math.abs(result[2 * i + 1] - points[2 * i + 1]) < 1.5);
+    }
+    tracker.remember(ref);
+  }
+  assert.deepEqual(tracker.reference.pyr.levels[0].data, original);
+  tracker.reset();
+  assert.equal(tracker.reference, null);
+  assert.equal(tracker.key, null);
+  assert.equal(tracker.update(frame(), size, size, null), null);
+});
+
+test('one frame of coherent but implausible scale cannot be saved as the next reference', () => {
+  const tracker = new FusedTracker(64);
+  tracker.update(frame(), size, size, points);
+  tracker.q.fill(30);
+  tracker.flow.set(points.map(x => 96 + 1.35 * (x - 96)));
+  tracker.trackNormal(points, 84);
+  assert.deepEqual(tracker.pts, points);
+  tracker.remember(ref);
+  assert.equal(tracker.reference, null);
+});
+
+test('a false hand label can clear locally without learning a real occluder', () => {
+  const template = new EyeTemplate();
+  const refine = (image, covered) => {
+    const pixels = image.getImageData(0, 0, size, size).data;
+    const pyramid = buildPyramid(pixels, size, size, 0, 0);
+    const mask = new Uint8Array(size * size).fill(covered ? 255 : 0);
+    const body = mask.slice();
+    template.refine(pyramid, 80, 96, 112, 96, mask, body, 0, 0, 1, size, true);
+    assert.equal(body[96 * size + 96], covered ? 255 : 0);
+    return mask;
+  };
+  refine(frame(), false);
+  const clean = template.ref.slice();
+  const partial = refine(frame(0, 96), true);
+  assert.ok(partial[96 * size + 87] > 200);
+  assert.ok(partial[96 * size + 105] < 40);
+  for (let i = 0; i < 4; i++) refine(frame(0, size), true);
+  assert.deepEqual(template.ref, clean);
+  template.reset();
+  assert.equal(refine(frame(), true)[96 * size + 96], 255);
+});

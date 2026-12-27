@@ -40,26 +40,41 @@ known hand, inside the eye region: multiclass segmenter (body skin + clothes) Io
 positives on clean faces, vs 0.41 for a polygon built from the hand landmarker. The mask takes ~5 ms/frame. A hand over the
 face keeps the generated image for 10 s instead of 2 s so covering your eyes doesn't trigger a new (paid) edit.
 
-**Head lock.** The eye region is rigidly attached to the skull, so while anything covers part of the face the eye
-band is placed from the pose of the whole head instead of from the landmarks near the hand (`public/flow.js`):
+### Tracking during hand movement
 
-- Besides the eye band, ~40 head anchors are tracked: forehead, nose and cheekbones (not the mouth or jaw, which move
-  when talking, and not the face outline, which slides when the head turns).
-- A 3D reference shape (the person's own landmarks with the detector's depth, from a recent frame with nothing in
-  front of the face) is fitted under weak perspective: rotation, scale and translation, so turning and nodding are
-  modelled, not approximated.
-- Every point is matched against its patch in a keyframe (the last clean frame), warped by the head's rotation and scale
-  since then, so errors can't build up and fingers moving past can't drag it. The keyframe is refreshed from confident
-  fits as the head turns; the first one is kept as a second opinion, and the previous frame as a third.
-- **The detector is not trusted while more than 20% of the points are covered.** Of a half-covered face it squeezes a whole
-  one into the part it sees, 8-13 px off and jumping. The patches alone are ~1 px off. It only has a veto then, if the
-  pose is far (0.2 eye distances) from it for 6 frames, i.e. has latched onto something else.
-- As long as the patches match, the lock holds, with or without the detector. Without any match the pose
-  coasts for a moment, then holds still.
-- **A face that was just there is still there.** The eyes fade out only after 1.5 s (`&hold=` ms) without a detection or a
-  matching patch, and every sighting starts the clock again, so a flickering detector can't make the eyes flicker.
-- With much of the face covered the segmenter sometimes calls the uncovered eye "hand" too. Where the patches around an eye
-  still match the keyframe, it is face, and the mask is cleared.
+The two eyes share one 3D head pose during occlusion. Each eye also has its own
+appearance model. The pose determines where the lid goes. Appearance helps
+decide how much of the lid should be visible through gaps between fingers.
+
+- On clear frames, robust affine optical flow carries the motion and landmarks
+  correct drift. A sudden shear or scale change gets checked against the median
+  landmark translation before that frame can become a reference.
+- After checking the current hand mask, the tracker saves the face shape, depth
+  and image pyramid together. It matches patches from this clean frame to the
+  moving face with pyramidal Lucas–Kanade flow. Correlation checks reject
+  low-residual matches to featureless skin. The original patches remain
+  available when a newer keyframe could only see part of the face.
+- Under occlusion, 81 extra points around the forehead, temples, nose, cheeks
+  and lower face help fit the head. When support is sparse or comes from
+  consecutive frames, the median translation limits changes in inferred
+  scale and rotation on the hidden side. The detector corrects accumulated
+  drift gradually, with less influence on the covered side. With no useful
+  measurements the pose coasts briefly, then holds.
+- The renderer retains the fused pose on display refreshes between camera
+  frames. The overlay fades after 1.5 seconds without a detection or a
+  reliable lock (adjust with `&hold=` in milliseconds).
+- Each eye learns a small grayscale template in coordinates aligned to its
+  corners. Learning pauses when a hand enters that eye's patch. Local
+  normalized correlation and mask history soften false positives without
+  modifying the hand mask used for pose estimation.
+- A separate WebGL mask excludes the iris from colour estimation. The
+  feather follows the eye corners and the mesh boundary. For a face moving
+  into shadow, the renderer scales local contrast using surrounding skin.
+
+The tracker can still drift when the whole face is hidden during fast motion.
+Speech, strong side lighting and fingers crossing a lid are useful cases to check.
+
+### Earlier occlusion benchmarks
 
 A hand held over half the face or more, trembling slightly (`&hand=half|most`, cut from generated photos of the test
 people; `&detdrop=1` makes the detector come and go, `&detdrop=fast` see the face for only 0.15 s of every second, `&maxrms=0` breaks the patch matching), before and after:
@@ -126,6 +141,46 @@ Mirror controls are hidden by default: **double-tap** (or press `h`) to show the
 Keys: space = capture now, r = reset, d = cycle debug view (`?view=occlusion` shows the hand mask), f = fullscreen.
 Demo params: `&lat=4800` simulated edit latency, `&motion=still|fast|turn`, `&occlusion=0`, `&early=0`.
 Tracking benchmark: `/?demo=synthetic-3&bench=300&motion=fast` (results in the console, and `window.__bench`).
+
+## Replay a local recording
+
+Use Node 20+, Playwright Chromium, FFmpeg and ffprobe. The HLG conversion
+also uses the FFmpeg zscale and tonemap filters. Run from the project root.
+Keep `data` on a volume with space for decoded RGBA frames (about 211 MiB
+per second at 1280 × 720 and 60 fps). Both `data` and `test-videos` are ignored.
+
+```sh
+npm ci
+npx playwright install chromium
+npm test
+node bench/replay.mjs test-videos/example.mov --edit --at 0.5 --run before
+# After changing the tracker, reuse the same video frames and reference.
+node bench/replay.mjs test-videos/example.mov --run after
+uv run bench/compare.py data/replay/example.mov before after
+```
+
+Choose a clear reference frame with open eyes. On the first run `--edit`
+sends only the cropped face to the configured image editor using the
+app's default model and fallback. Later runs reuse the edit. Use distinct
+clip filenames and run labels. Add `--phone` on **both** runs for the
+touchscreen flow window. Set `REPLAY_VULKAN=1` to use Vulkan on supported
+machines. The browser loads the same model assets as the app.
+
+Each run processes every decoded frame using its original timestamp,
+with the edit installed from the start and one simulated extra redraw per
+camera frame. Output under `data/replay/<filename>/` includes the still,
+sent crop, returned edit, cached frames, a silent unmirrored MP4 at the
+average frame rate and a JSON trace per run. The long side is capped at
+1280 pixels. The MP4 contains camera frames only. See `refreshDrop` in
+the trace for between-frame losses.
+
+The comparison uses local optical flow around each eye and reports motion
+relative to nearby texture. It requires a visible lid in both runs on both
+frames. A fast hand can dominate the estimate, so review the timestamps.
+The maximum width change includes hidden eyes. For known motion, use
+`?demo=synthetic-1&hand=down&motion=slow&bench=312` in the app.
+The benchmark waits for the cached edit and mask, uses repeatable sensor
+noise and measures the requested number of frames after warmup.
 
 ## Deploy (Cloudflare Workers)
 
