@@ -10,9 +10,9 @@ import { DEFAULT_MODEL, editWithFallback } from '../providers.mjs';
 
 const { values, positionals: [file] } = parseArgs({ allowPositionals: true, options: {
   phone: { type: 'boolean' }, edit: { type: 'boolean' }, at: { type: 'string' }, run: { type: 'string', default: 'output' },
-  throttle: { type: 'string' },
+  throttle: { type: 'string' }, model: { type: 'string' }, geometry: { type: 'boolean' },
 } });
-if (!file || ['reference', 'video'].includes(values.run) || !/^[\w-]+$/.test(values.run)) throw new Error('node bench/replay.mjs VIDEO [--edit] [--phone] [--at SECONDS] [--run NAME] [--throttle RATE]');
+if (!file || ['reference', 'video'].includes(values.run) || !/^[\w-]+$/.test(values.run)) throw new Error('node bench/replay.mjs VIDEO [--edit] [--model ID] [--geometry] [--phone] [--at SECONDS] [--run NAME] [--throttle RATE]');
 if (values.at != null && !(Number(values.at) >= 0 && Number.isFinite(+values.at))) throw new Error('Invalid --at time');
 const profile = values.throttle != null;
 if (profile && !(+values.throttle >= 1 && Number.isFinite(+values.throttle))) throw new Error('Expected --throttle >= 1');
@@ -76,13 +76,19 @@ try {
   const jpeg = await page.evaluate(url => window.replay.start(url), dataUrl('png', fs.readFileSync(photo)));
   if (!fs.existsSync(edit)) {
     fs.writeFileSync(crop, Buffer.from(jpeg, 'base64'));
-    const { data, model, ms, mime } = await editWithFallback(DEFAULT_MODEL, fs.readFileSync(crop));
+    const { data, model, ms, mime } = await editWithFallback(values.model ?? DEFAULT_MODEL, fs.readFileSync(crop));
     fs.writeFileSync(metaPath, JSON.stringify({ at: Number(values.at ?? 0.5), model, ms, mime }));
     fs.writeFileSync(edit, data);
   }
   const meta = JSON.parse(fs.readFileSync(metaPath));
+  if (values.model && meta.model !== values.model) throw new Error('Cached edit uses a different model');
   const info = await page.evaluate(([url, model]) => window.replay.install(url, model),
     [dataUrl(meta.mime?.split('/')[1] || 'jpeg', fs.readFileSync(edit)), meta.model]);
+  if (values.geometry) {
+    const mapping = await page.evaluate(() => window.replay.mapping());
+    fs.writeFileSync(out + '.mapping.json', JSON.stringify(mapping));
+    fs.mkdirSync(out + '-alpha', { recursive: true });
+  }
   console.log(file, meta, info, pts.length, 'frames');
   // Stage decoded pixels locally. File slices avoid a round trip through
   // Playwright for every full-resolution input and keep browser RAM bounded.
@@ -107,9 +113,10 @@ try {
   const rows = [];
   try {
     for (let n = 0; n < time.length; n++) {
-      const { row, jpeg } = await page.evaluate(args => replay.frame(args),
-        { n, t: time[n], profile, dt: (time[n + 1] ?? time[n] + 1000 / fps) - time[n] });
+      const { row, jpeg, alpha } = await page.evaluate(args => replay.frame(args),
+        { n, t: time[n], profile, geometry: values.geometry, dt: (time[n + 1] ?? time[n] + 1000 / fps) - time[n] });
       rows.push(row);
+      if (alpha) fs.writeFileSync(path.join(out + '-alpha', n + '.png'), Buffer.from(alpha, 'base64'));
       if (!encoder.stdin.write(Buffer.from(jpeg, 'base64'))) await once(encoder.stdin, 'drain');
       if ((n + 1) % 100 === 0) console.log(n + 1, '/', time.length);
     }

@@ -11,3 +11,5 @@ data
 
 # Local recordings for the replay benchmark
 test-videos
+
+__pycache__/

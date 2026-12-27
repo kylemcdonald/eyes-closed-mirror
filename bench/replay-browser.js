@@ -15,12 +15,16 @@ window.replay = {
     const lm = imageLM.detect(frameSource).faceLandmarks[0];
     if (!lm) throw new Error('No face in reference photo. Pick a different --at time.');
     const crop = faceCrop(lm);
+    this.crop = crop;
+    this.landmarks = lm;
     this.reference = cropPts(lm, crop);
-    return cropCanvas(frameSource, crop).toDataURL('image/jpeg', 0.9).split(',')[1];
+    this.original = cropCanvas(frameSource, crop);
+    return this.original.toDataURL('image/jpeg', 0.9).split(',')[1];
   },
 
   async install(url, model) {
-    await applyEdit(await (await fetch(url)).blob(), this.reference, performance.now(), null, model);
+    this.url = url;
+    await applyEdit(await (await fetch(url)).blob(), this.reference, performance.now(), null, model, this.original);
     settings.auto = settings.mirror = false;
     state.revealed = true;
     lastT = 0;
@@ -28,7 +32,22 @@ window.replay = {
     return state.last;
   },
 
-  async frame({ n, t, dt, profile }) {
+  // Capture the static projection separately from the per-frame trace. The
+  // 3D benchmark registers its texture using points outside the eye band.
+  async mapping() {
+    const image = await createImageBitmap(await (await fetch(this.url)).blob());
+    const edited = imageLM.detect(image).faceLandmarks[0];
+    image.close();
+    if (!edited) throw new Error('No face found in the edited texture');
+    const coords = lm => lm.map(p => [p.x, p.y]);
+    const src = new Float32Array(STABLE.length * 2);
+    gl.bindBuffer(gl.ARRAY_BUFFER, warpTexBuf);
+    gl.getBufferSubData(gl.ARRAY_BUFFER, 0, src);
+    return { crop: this.crop, input: coords(this.landmarks), edited: coords(edited),
+      stable: STABLE, src: Array.from(src), triangles: state.triangles };
+  },
+
+  async frame({ n, t, dt, profile, geometry }) {
     const size = W * H * 4;
     const bytes = await document.querySelector('#decoded').files[0].slice(n * size, (n + 1) * size).arrayBuffer();
     video.getContext('2d', { alpha: false }).putImageData(new ImageData(new Uint8ClampedArray(bytes), W, H), 0, 0);
@@ -45,9 +64,11 @@ window.replay = {
     const lm = lastResult?.faceLandmarks?.[0];
     const xy = pts && Array.from(pts, (v, i) => +(v * (i % 2 ? H : W)).toFixed(2));
     const eyes = [];
+    let alpha;
     if (xy) {
       // Sample the final alpha including the warp boundary, holes, mask and fade.
       composite(9, active);
+      if (geometry) alpha = canvas.toDataURL('image/png').split(',')[1];
       for (const [a, b] of [[33, 133], [263, 362]]) {
         const i = STABLE.indexOf(a) * 2, j = STABLE.indexOf(b) * 2;
         const x = (xy[i] + xy[j]) / 2, y = (xy[i + 1] + xy[j + 1]) / 2;
@@ -64,10 +85,16 @@ window.replay = {
       source: tracker.rigid ? tracker.source : 'normal', inliers: tracker.rigid ? tracker.stats.inliers : null,
       rms: tracker.rigid ? tracker.stats.rms : null, trackMs: trackLast,
       detector: lm && STABLE.flatMap(i => [+(lm[i].x * W).toFixed(2), +(lm[i].y * H).toFixed(2)]) };
+    if (geometry) {
+      row.bridge = Array.from(depth.bridge);
+      row.turn = depth.turn;
+      row.depth = STABLE.map((_, i) => ref3d.z[i]);
+      row.irises = lm && [468, 473].map(i => [lm[i].x * W, lm[i].y * H]);
+    }
     loop(t + dt / 2);
     if (this.last.fresh || gl.getError() !== gl.NO_ERROR) throw new Error(`Invalid redraw at frame ${n}`);
     row.refreshDrop = !!active && !this.last.active;
     row.refreshRedraw = this.last.redraw;
-    return { jpeg, row };
+    return { jpeg, row, alpha };
   },
 };
