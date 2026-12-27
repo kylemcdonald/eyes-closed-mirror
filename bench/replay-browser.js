@@ -1,0 +1,68 @@
+// Loaded only by replay.mjs, in the mirror module's scope. Simulate a camera with
+// one decoded frame per step and a faster screen, using the actual animation loop.
+window.replay = {
+  async start(photo) {
+    const image = await createImageBitmap(await (await fetch(photo)).blob());
+    this.width = W = image.width; this.height = H = image.height;
+    video = Object.assign(document.createElement('canvas'), { width: W, height: H });
+    frameSource = document.createElement('canvas');
+    frameCtx = frameSource.getContext('2d', { alpha: false, willReadFrequently: true });
+    setupGL();
+    markSent();
+    await Promise.all([trackerReady, loadOcclusion()]);
+    if (!occ.seg) throw new Error('Segmenter failed to load');
+    frameCtx.drawImage(image, 0, 0);
+    image.close();
+    const lm = imageLM.detect(frameSource).faceLandmarks[0];
+    if (!lm) throw new Error('No face in reference photo. Pick a different --at time.');
+    const crop = faceCrop(lm);
+    this.reference = cropPts(lm, crop);
+    return cropCanvas(frameSource, crop).toDataURL('image/jpeg', 0.9).split(',')[1];
+  },
+
+  async install(url, model) {
+    await applyEdit(await (await fetch(url)).blob(), this.reference, performance.now(), null, model);
+    settings.auto = settings.mirror = false;
+    state.revealed = true;
+    lastT = 0;
+    dbg = { frame: (f) => { this.last = f; }, retune: () => false };
+    return state.last;
+  },
+
+  async frame({ n, t, dt }) {
+    const size = W * H * 4;
+    const bytes = await document.querySelector('#decoded').files[0].slice(n * size, (n + 1) * size).arrayBuffer();
+    video.getContext('2d', { alpha: false }).putImageData(new ImageData(new Uint8ClampedArray(bytes), W, H), 0, 0);
+    video.currentTime = t / 1000;
+    loop(t);
+    const { active, pts } = this.last;
+    if (!this.last.fresh) throw new Error(`Skipped camera frame ${n}`);
+    const jpeg = canvas.toDataURL('image/jpeg', 0.96).split(',')[1];
+    const lm = lastResult?.faceLandmarks?.[0];
+    const xy = pts && Array.from(pts, (v, i) => +(v * (i % 2 ? H : W)).toFixed(2));
+    const eyes = [];
+    if (xy) {
+      // Sample the final alpha including the warp boundary, holes, mask and fade.
+      composite(9, active);
+      for (const [a, b] of [[33, 133], [263, 362]]) {
+        const i = STABLE.indexOf(a) * 2, j = STABLE.indexOf(b) * 2;
+        const x = (xy[i] + xy[j]) / 2, y = (xy[i + 1] + xy[j + 1]) / 2;
+        const size = Math.hypot(xy[i] - xy[j], xy[i + 1] - xy[j + 1]);
+        const w = Math.max(1, Math.round(size * 0.55)), h = Math.max(1, Math.round(size * 0.18));
+        const data = new Uint8Array(w * h * 4);
+        gl.readPixels(Math.round(x - w / 2), Math.round(H - y - h / 2), w, h, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        let opacity = 0;
+        for (let k = 0; k < data.length; k += 4) opacity += data[k] / 255;
+        eyes.push({ x, y, size, opacity: opacity / (w * h) });
+      }
+    }
+    const row = { t, detected: !!lm, active: !!active, eyes, xy, covered: occ.on ? occ.frac : 0,
+      source: tracker.rigid ? tracker.source : 'normal', inliers: tracker.rigid ? tracker.stats.inliers : null,
+      rms: tracker.rigid ? tracker.stats.rms : null, trackMs: trackLast,
+      detector: lm && STABLE.flatMap(i => [+(lm[i].x * W).toFixed(2), +(lm[i].y * H).toFixed(2)]) };
+    loop(t + dt / 2);
+    if (this.last.fresh || gl.getError() !== gl.NO_ERROR) throw new Error(`Invalid redraw at frame ${n}`);
+    row.refreshDrop = !!active && !this.last.active;
+    return { jpeg, row };
+  },
+};

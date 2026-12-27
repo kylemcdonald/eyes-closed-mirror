@@ -8,3 +8,6 @@ dist/
 bench/*.log
 reports/
 data
+
+# Local recordings for the replay benchmark
+test-videos

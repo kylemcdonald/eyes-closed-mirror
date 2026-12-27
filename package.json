@@ -9,5 +9,8 @@
     "dev:worker": "node scripts/build.mjs && wrangler dev",
     "deploy": "node scripts/build.mjs && wrangler deploy",
     "console": "node console/server.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.2"
   }
 }
