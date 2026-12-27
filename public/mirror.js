@@ -5,9 +5,9 @@
 // 4. Every frame: warp the closed-eye image onto the live face with that mesh, then blend it with the
 //    FaceSubstitution clone trick: out = src + blur(live) - blur(src), with both blurs masked to the mesh.
 // 5. Occlusion: a segmenter labels the face skin; the eyes are drawn only there, so anything in front stays on top.
-import { createLandmarker, createSegmenter, capturePose, captureHint, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, eyesClosedScore, stableDrift, faceTriangles, bridgePlane } from './face.js';
+import { createLandmarker, createSegmenter, capturePose, captureHint, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, eyesClosedScore, stableDrift, faceTriangles, bridgePlane, faceNormal, projectLids, EYE_BANDS } from './face.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
-import { EyeTemplate, FusedTracker, setWindow, setKeyEps } from './flow.js';
+import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
 const phone = matchMedia('(pointer: coarse)').matches;
 if (phone) setWindow(6);
@@ -363,15 +363,16 @@ void main() { vTex = aTex; vW = aW; gl_Position = vec4(aPos * 2.0 - 1.0, 0.0, 1.
 const FS_WARP = `#version 300 es
 precision highp float; in vec2 vTex; in float vW;
 uniform sampler2D uSrc; uniform vec4 uLeft, uRight, uBridge; uniform float uTurn;
+uniform vec2 uAspect;
 layout(location = 0) out vec4 o;
 layout(location = 1) out float skin;
-float eyeRadiusSquared(vec4 eye) {
+float eyeRadiusSquared(vec4 eye, float aspect) {
   vec2 p = gl_FragCoord.xy - eye.xy;
-  vec2 q = vec2(dot(p, eye.zw), dot(p, vec2(-eye.w, eye.z))) / vec2(0.61, 0.28);
+  vec2 q = vec2(dot(p, eye.zw), dot(p, vec2(-eye.w, eye.z)) * aspect) / vec2(0.61, 0.28);
   return dot(q, q);
 }
 void main() {
-  float left = eyeRadiusSquared(uLeft), right = eyeRadiusSquared(uRight);
+  float left = eyeRadiusSquared(uLeft, uAspect.y), right = eyeRadiusSquared(uRight, uAspect.x);
   // Clip only the far eye. Positive distance points away from the bridge.
   float visible = 1.0;
   if ((uTurn > 0.0 && left < right) || (uTurn < 0.0 && right < left)) {
@@ -382,6 +383,10 @@ void main() {
   // compresses the outer strip to a few pixels.
   float radius2 = min(left, right);
   float feather = min(vW, 1.0 - smoothstep(0.85, 2.7, radius2));
+  // End the fade sooner on the nose-facing side of each inner corner.
+  float medial = left < right ? dot(uLeft.xy - gl_FragCoord.xy, uLeft.zw)
+                             : dot(gl_FragCoord.xy - uRight.xy, uRight.zw);
+  feather = min(feather, 1.0 - smoothstep(0.48, 0.76, medial));
   o = vec4(texture(uSrc, vTex).rgb, visible > 0.0 ? 0.5 + 0.5 * feather * visible : 0.0);
   skin = visible * smoothstep(0.8, 1.2, radius2);
 }`;
@@ -489,6 +494,7 @@ function pairedTarget(w, h, mask = false) {
 }
 
 const holeData = [new Float32Array(4), new Float32Array(4)];
+const eyeAspect = new Float32Array(2);
 let P, quadVao, warpVao, warpPosBuf, warpTexBuf, warpIdxBuf, warpCount = 0;
 let camTex, srcTex, warpFbo, blurA, blurB, occTex;
 function setupGL() {
@@ -571,10 +577,14 @@ const SHADER_VIEW = { final: 0, warp: 1, mask: 2, feather: 3, mesh: 0, occlusion
 // Reuse the rendered corners so the colour correction stays registered
 // with the actual lid through a blink, a roll, or a change of tracker.
 function updateHoles(pts) {
-  EYE_POINTS.forEach(([a, b], side) => {
+  EYE_BANDS.forEach(([a, b], side) => {
     const x = pts[2 * a] * W, y = pts[2 * a + 1] * H;
     const dx = pts[2 * b] * W - x, dy = pts[2 * b + 1] * H - y;
     const sign = side ? -1 : 1, scale = sign / Math.max(1, dx * dx + dy * dy);
+    // A head turn foreshortens the corner span but leaves the vertical
+    // aperture largely intact. Use the 3D span for the vertical feather.
+    const span = Math.max(1, Math.hypot(dx, dy));
+    eyeAspect[side] = Math.max(0.35, span / Math.hypot(span, depth.eyeZ[side]));
     // Move a little towards the brow to include the upper lid crease.
     holeData[side].set([x + dx / 2 + 0.05 * dy * sign, y + dy / 2 - 0.05 * dx * sign, dx * scale, dy * scale]);
   });
@@ -594,10 +604,17 @@ function render(livePts, freshFrame) {
     gl.bindBuffer(gl.ARRAY_BUFFER, warpPosBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, livePts);
     bindTex(0, srcTex, P.warp, 'uSrc');
     updateHoles(livePts);
+    gl.uniform2fv(P.warp.u.uAspect, eyeAspect);
     gl.uniform4fv(P.warp.u.uBridge, depth.bridge);
     gl.uniform1f(P.warp.u.uTurn, depth.off ? 0 : depth.turn);
     gl.uniform4fv(P.warp.u.uRight, holeData[0]); gl.uniform4fv(P.warp.u.uLeft, holeData[1]);
+    // Delaunator emits clockwise triangles in the offscreen coordinate
+    // system. Reject the back of the mesh as it turns past the silhouette.
+    gl.enable(gl.CULL_FACE);
+    gl.frontFace(gl.CW);
     gl.drawElements(gl.TRIANGLES, warpCount, gl.UNSIGNED_SHORT, 0);
+    gl.disable(gl.CULL_FACE);
+    gl.frontFace(gl.CCW);
     maskedBlur(livePts);
   }
 
@@ -683,11 +700,6 @@ function mergeLayers(x, y, s) {
   }
 }
 const eyeTemplates = [new EyeTemplate(), new EyeTemplate()];
-const EYE_POINTS = [0, 1].map((side) => {
-  const n = STABLE.length, half = side ? [263, 362, 359, 339, 254, 253, 252, 256, 341, 463, 446, 261, 448, 449, 450, 451, 452, 453, 464, 413, 441, 442, 443, 444, 445, 342]
-    : [33, 133, 130, 110, 24, 23, 22, 26, 112, 243, 226, 31, 228, 229, 230, 231, 232, 233, 244, 189, 221, 222, 223, 224, 225, 113];
-  return half.map((j) => STABLE.indexOf(j)).filter((i) => i >= 0 && i < n);
-});
 function updateOcclusion(pts, both = OCC_BOTH) {
   if (!settings.occlusion || !occ.seg || !pts) {
     occ.on = false; occ.layers = {};
@@ -717,7 +729,7 @@ function updateOcclusion(pts, both = OCC_BOTH) {
   const bx0 = toM(x0 * W, x), bx1 = toM(x1 * W, x), by0 = toM(y0 * H, y), by1 = toM(y1 * H, y);
   let n = 0, tot = 0;
   for (let j = by0; j <= by1; j += 2) for (let i = bx0; i <= bx1; i += 2) { tot++; if (occ.buf[j * OCC_N + i] > 127) n++; }
-  if (tracker.pyr) EYE_POINTS.forEach(([a, b], side) => {
+  if (tracker.pyr) EYE_BANDS.forEach(([a, b], side) => {
     eyeTemplates[side].refine(tracker.pyr, pts[2 * a] * W, pts[2 * a + 1] * H, pts[2 * b] * W, pts[2 * b + 1] * H,
       occ.mask, occ.buf, x, y, s / OCC_N, OCC_N, !tracker.rigid || tracker.rigidOk);
   });
@@ -747,6 +759,7 @@ class OneEuro {
 }
 const filters = STABLE.map(() => [new OneEuro(), new OneEuro()]);
 const livePts = new Float32Array(STABLE.length * 2);
+const projected = new Float32Array(livePts.length);
 // Only the eye band and head anchors are tracked. Project the rest of the
 // mesh as well so the nose can occlude a turned face.
 const TRACK = [...STABLE, ...HEAD];
@@ -823,7 +836,7 @@ function trackLive(lm, t) {
 // The fitted eye band already includes the ridge. Use its filtered position
 // so the silhouette stays registered through detector dropouts and hand motion.
 // Estimate bridge width and head turn from the same 3D pose as the eyes.
-const depth = { off: params.get('selfocc') === '0', turn: 0, bridge: new Float32Array(4), tri: null };
+const depth = { off: params.get('selfocc') === '0', turn: 0, bridge: new Float32Array(4), eyeZ: new Float32Array(2), normal: [0, 0], tri: null };
 if (debugOn) faceTriangles().then((t) => { depth.tri = t; }, (e) => console.warn('face mesh unavailable', e));
 const BRIDGE_R = REF_POS[193], BRIDGE_L = REF_POS[417];
 function updateDepth(t) {
@@ -831,10 +844,21 @@ function updateDepth(t) {
   // depth while the ridge itself continues to move with optical flow.
   const pose = tracker.rigid && tracker.head.valid;
   const z = i => pose ? tracker.head.depth(i) : ref3d.z[i];
+  EYE_BANDS.forEach(([a, b], side) => { depth.eyeZ[side] = z(a) - z(b); });
   const points = pose ? tracker.refPts : ref3d.xy;
   const width = Math.hypot(points[2 * BRIDGE_R] - points[2 * BRIDGE_L],
     points[2 * BRIDGE_R + 1] - points[2 * BRIDGE_L + 1], z(BRIDGE_R) - z(BRIDGE_L));
-  depth.turn = bridgePlane(depth, livePts, W, H, z(REF_POS[263]) - z(REF_POS[33]), width, t);
+  const r = REF_POS[33], l = REF_POS[263], a = REF_POS[10], b = REF_POS[152];
+  const dz = z(l) - z(r);
+  // A hand can compress the detector's corners too. Keep its independent
+  // occlusion mask in charge whenever it covers the eye band.
+  const observed = pose && (!occ.on || occ.frac < 0.02) ? ref3d.xy : null;
+  depth.turn = bridgePlane(depth, livePts, W, H, dz, width, t, observed, t - state.lastSeen);
+  const dx = (livePts[2 * l] - livePts[2 * r]) * W;
+  const dy = (livePts[2 * l + 1] - livePts[2 * r + 1]) * H;
+  const normal = faceNormal(dx, dy, dz, points[2 * b] - points[2 * a],
+    points[2 * b + 1] - points[2 * a + 1], z(b) - z(a));
+  projectLids(projected, livePts, W, H, Math.hypot(dx, dy, dz), dz, normal, depth.normal);
 }
 const resetFilters = () => {
   filters.forEach((f) => { f[0].x = null; f[1].x = null; });
@@ -958,24 +982,47 @@ async function capture(result) {
   try {
     const edit = await requestEdit(c, id);
     if (id !== state.genId) return; // person left while we were waiting
-    await applyEdit(edit.blob, capturePts || demoCapturePts(), t0, edit.apiMs, edit.model);
+    await applyEdit(edit.blob, capturePts || demoCapturePts(), t0, edit.apiMs, edit.model, demo ? demoImg : c);
   } catch (e) { failed(id, e); }
 }
 
+function editPyramid(image) {
+  const size = 384;
+  const c = Object.assign(document.createElement('canvas'), { width: size, height: size });
+  const ctx = c.getContext('2d', { alpha: false });
+  ctx.drawImage(image, 0, 0, size, size);
+  return buildPyramid(ctx.getImageData(0, 0, size, size).data, size, size, 0, 0);
+}
+
 // Install a generated image: landmarks in it, mesh, texture.
-async function applyEdit(blob, capturePts, t0, apiMs, model = settings.model) {
+async function applyEdit(blob, capturePts, t0, apiMs, model = settings.model, original) {
   state.failures = 0;
   const bmp = await createImageBitmap(blob);
   const det = imageLM.detect(bmp);
   const genLm = det.faceLandmarks?.[0];
-  // Prefer landmarks found in the generated image; fall back to the capture landmarks (same framing).
-  const srcPts = genLm ? STABLE.map((i) => [genLm[i].x, genLm[i].y]) : capturePts;
+  depth.normal = [0, 0];
+  let srcPts = genLm ? STABLE.map((i) => [genLm[i].x, genLm[i].y]) : capturePts;
   const closed = eyesClosedScore(det);
   let drift = null;
   if (genLm) {
+    const a = genLm[33], b = genLm[263], top = genLm[10], chin = genLm[152];
+    depth.normal = faceNormal(b.x - a.x, b.y - a.y, b.z - a.z, chin.x - top.x, chin.y - top.y, chin.z - top.z);
     const fake = []; STABLE.forEach((idx, i) => { fake[idx] = { x: capturePts[i][0], y: capturePts[i][1] }; });
     const g = []; STABLE.forEach((idx) => { g[idx] = genLm[idx]; });
     drift = stableDrift(fake, g);
+    // A mild edit should preserve the skin surrounding the eyes. Keep
+    // some local landmark influence for small changes in expression.
+    if (original && drift < 0.08) {
+      const corners = EYE_BANDS.map(([i]) => capturePts[i]);
+      const map = registerEdit(editPyramid(original), editPyramid(bmp), corners);
+      if (map) {
+        const aligned = capturePts.map(map);
+        const span = Math.hypot(corners[0][0] - corners[1][0], corners[0][1] - corners[1][1]);
+        if (aligned.every(([x, y], i) => Math.hypot(x - srcPts[i][0], y - srcPts[i][1]) < 0.12 * span)) {
+          srcPts = aligned.map((p, i) => p.map((v, j) => 0.75 * v + 0.25 * srcPts[i][j]));
+        }
+      }
+    }
   }
 
   gl.bindTexture(gl.TEXTURE_2D, srcTex);
@@ -1070,8 +1117,8 @@ function update(result, t) {
 function selfOccDiff() {
   const read = () => { const b = new Uint8Array(W * H * 4); gl.bindFramebuffer(gl.FRAMEBUFFER, warpFbo.fb); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, b); return b; };
   const was = depth.off;
-  depth.off = true; render(livePts, false); const a = read();
-  depth.off = false; render(livePts, false); const b = read();
+  depth.off = true; render(projected, false); const a = read();
+  depth.off = false; render(projected, false); const b = read();
   depth.off = was;
   const c = Object.assign(document.createElement('canvas'), { width: W, height: H }), x = c.getContext('2d');
   x.drawImage(frameSource, 0, 0); const img = x.getImageData(0, 0, W, H);
@@ -1253,7 +1300,7 @@ function benchStep(lm, t) {
     }
     const shown = est.output ? state.amount * state.sure : 0;
     (bench.lid ??= []).push([+(shown * (1 - m / n)).toFixed(2), +shown.toFixed(2), +(m / n).toFixed(2), lm ? 1 : 0, tracker.rigid ? 1 : 0, tracker.rigidOk ? 1 : 0, state.unsure ? 1 : 0, tracker.stats.inliers ?? 0, est.output ? bench.timeline.at(-1)?.[1] ?? -1 : -1,
-      ...EYE_POINTS.slice(1).flatMap((e) => [e.filter((i) => tracker.visible[i] > 0).length, e.filter((i) => tracker.visible[i] < 0).length])]);
+      ...EYE_BANDS.slice(1).flatMap((e) => [e.filter((i) => tracker.visible[i] > 0).length, e.filter((i) => tracker.visible[i] < 0).length])]);
   }
   bench.prevTruth = truth;
   if (++bench.k === bench.warm + bench.N) {
@@ -1322,13 +1369,13 @@ function loop(t) {
   const redraw = fresh || debugOn || displayed.pts !== pts || displayed.mix !== mix || displayed.edit !== state.thumb ||
     displayed.view !== settings.view || displayed.mirror !== settings.mirror || displayed.blur !== settings.blur;
   if (redraw) {
-    displayed.active = render(pts, fresh);
+    displayed.active = render(pts && projected, fresh);
     displayed.pts = pts; displayed.mix = mix; displayed.edit = state.thumb;
     displayed.view = settings.view; displayed.mirror = settings.mirror; displayed.blur = settings.blur;
   }
   const active = displayed.active;
   maybeReveal(active);
-  if (dbg) dbg.frame({ pts, fresh, active, t, redraw });
+  if (dbg) dbg.frame({ pts: pts && projected, fresh, active, t, redraw });
   else { drawOverlay(pts); drawHud(fps); }
   requestAnimationFrame(loop);
 }
@@ -1379,7 +1426,7 @@ function showError(msg) {
       const { createDebug } = await import('./debug.js');
       dbg = createDebug({
         gl, canvas, overlay, settings, state, tracker, occ, depth, exposure, params, demo, phone, video, OCC_N,
-        STABLE, HEAD, TRACK, WEIGHTS, detPx, livePts, holeData, composite, faceMetrics, faceCrop, eyesClosedScore, reset,
+        STABLE, HEAD, TRACK, WEIGHTS, detPx, livePts: projected, holeData, eyeAspect, composite, faceMetrics, faceCrop, eyesClosedScore, reset,
         capture: () => $('#capture').click(),
         live: () => ({ W, H, fps, trackMs, trackLast, lastResult, frameSource, warpCount }),
       });

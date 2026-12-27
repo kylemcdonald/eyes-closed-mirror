@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { EyeTemplate, FusedTracker, HW, buildPyramid, lucasKanade, setWindow } from '../public/flow.js';
+import { EyeTemplate, FusedTracker, HW, buildPyramid, lucasKanade, registerEdit, setWindow } from '../public/flow.js';
 
 // A reproducible surface with two-dimensional detail, optionally lit by
 // a single colour. The occluder has different motion from the surface.
@@ -135,4 +135,23 @@ test('a false hand label can clear locally without learning a real occluder', ()
   assert.deepEqual(template.ref, clean);
   template.reset();
   assert.equal(refine(frame(), true)[96 * size + 96], 255);
+});
+
+test('edit alignment follows skin through an eyelid change and rejects an untextured edit', () => {
+  const corners = [[0.27, 0.45], [0.73, 0.45]];
+  const surface = (shift, shut) => {
+    const pixels = frame(shift).getImageData(0, 0, size, size).data;
+    if (shut) pixels.fill(75, 80 * size * 4, 94 * size * 4);
+    return buildPyramid(pixels, size, size, 0, 0);
+  };
+  const before = surface(0, false);
+  const map = registerEdit(before, surface(2, true), corners);
+  assert.ok(map);
+  for (const p of corners) {
+    const [x, y] = map(p);
+    assert.ok(Math.abs((x - p[0]) * size - 2) < 0.2);
+    assert.ok(Math.abs((y - p[1]) * size) < 0.2);
+  }
+  const blank = buildPyramid(new Uint8ClampedArray(size * size * 4), size, size, 0, 0);
+  assert.equal(registerEdit(before, blank, corners), null);
 });

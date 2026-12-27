@@ -270,9 +270,9 @@ export function createDebug(c) {
     }
     if (on('holes') && active) {
       x.strokeStyle = COL.holes; x.lineWidth = 1.5 * u;
-      for (const [cx, cy, ax, ay] of c.holeData) {
+      for (const [side, [cx, cy, ax, ay]] of c.holeData.entries()) {
         const width = 1 / Math.max(1e-6, Math.hypot(ax, ay));
-        x.beginPath(); x.ellipse(cx, cy, width * 0.61, width * 0.28, Math.atan2(ay, ax), 0, 2 * Math.PI); x.stroke();
+        x.beginPath(); x.ellipse(cx, cy, width * 0.61, width * 0.28 / c.eyeAspect[side], Math.atan2(ay, ax), 0, 2 * Math.PI); x.stroke();
       }
     }
     if (on('points')) {

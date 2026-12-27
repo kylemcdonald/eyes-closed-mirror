@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { STABLE, EYE_L, EYE_R, bridgePlane, capturePose, captureHint } from '../public/face.js';
+import { STABLE, EYE_L, EYE_R, EYE_BANDS, faceNormal, projectLids, bridgePlane, capturePose, captureHint } from '../public/face.js';
 
 // A level face in a 1000 × 500 camera image. As in the detector, z uses
 // units of image width even for a non-square input.
@@ -72,4 +72,56 @@ test('nose clipping switches sides, moves with the head and ignores collapsed ri
   assert.ok(Math.abs(distance(650, 200) - prev) < 1e-4);
   lm[197] = lm[168];
   assert.equal(project(150, 566), 0);
+});
+
+test('lid parallax follows head rotation without moving the tracker, bridge or brow', () => {
+  const normal = faceNormal(4, 0, 3, 0, 8, 0);
+  const rolled = faceNormal(0, 4, 3, -8, 0, 0);
+  assert.deepEqual(normal, [0.6, 0]);
+  assert.deepEqual(rolled, [0, 0.6]);
+  assert.deepEqual(faceNormal(0, 0, 0, 0, 0, 0), [0, 0]);
+  const src = new Float32Array(STABLE.length * 2).fill(0.5);
+  const out = new Float32Array(src.length);
+  const left = EYE_BANDS[0][0] * 2, right = EYE_BANDS[1][0] * 2;
+  projectLids(out, src, 800, 400, 150, 90, normal, normal);
+  assert.deepEqual(out, src);
+  projectLids(out, src, 800, 400, 150, 90, normal, [0, 0]);
+  assert.ok(out[left] > out[right] && out[right] > 0.5);
+  const pixels = (out[left] - 0.5) * 800;
+  assert.equal(out[left + 1], 0.5);
+  assert.equal(out[STABLE.indexOf(168) * 2], 0.5);
+  assert.equal(out[STABLE.indexOf(46) * 2], 0.5);
+  projectLids(out, src, 800, 400, 150, 90, rolled, [0, 0]);
+  assert.equal(out[left], 0.5);
+  assert.ok(Math.abs((out[left + 1] - 0.5) * 400 - pixels) < 0.001);
+  assert.ok(src.every(v => v === 0.5));
+});
+
+test('a turned ridge uses less than the full projected nose radius', () => {
+  const pts = STABLE.flatMap(i => [frontal()[i].x, frontal()[i].y]);
+  const state = { bridge: new Float32Array(4) };
+  bridgePlane(state, pts, 1000, 500, 150, 40, 0);
+  const extent = state.bridge[2] - 500;
+  assert.ok(extent > 0 && extent < state.radius * 250 * 0.6);
+});
+
+test('only a narrowing far eye widens the bridge during a detector dropout', () => {
+  const lm = frontal();
+  const pts = STABLE.flatMap(i => [lm[i].x, lm[i].y]);
+  const seen = Float32Array.from(pts, (v, i) => v * (i % 2 ? 500 : 1000));
+  const d = { bridge: new Float32Array(4) };
+  const clip = (t, lost) => {
+    bridgePlane(d, pts, 1000, 500, 150, 40, t, seen, lost);
+    return d.bridge[2];
+  };
+  const initial = clip(0, 0);
+  assert.equal(clip(33, 200), initial);
+  seen[2 * STABLE.indexOf(263)] -= 25;
+  const tight = clip(66, 0);
+  assert.ok(tight > initial);
+  const lost = clip(99, 200);
+  assert.ok(lost > tight);
+  seen[2 * STABLE.indexOf(263)] += 25;
+  assert.ok(clip(132, 0) < lost);
+  assert.equal(clip(700, 0), initial);
 });

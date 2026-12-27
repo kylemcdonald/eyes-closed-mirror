@@ -253,6 +253,47 @@ export function fitAffine(src, dst, w, n) {
   return [a, b, c, d, mu - a * mx - b * my, mv - c * mx - d * my];
 }
 
+// Closing the eyes also moves the detector's "stable" corner landmarks.
+// Match the unchanged skin above and below the eyes once, at edit time.
+// Return null when the two photos don't support a shared transform.
+export function registerEdit(before, after, corners) {
+  const size = before.w;
+  const [left, right] = corners;
+  const dx = right[0] - left[0], dy = right[1] - left[1];
+  const span = Math.hypot(dx, dy) * size;
+  if (span < 5 * HW) return null;
+  const points = [];
+  for (let i = -6; i <= 6; i++) {
+    for (const v of [-0.35, -0.21, 0.19, 0.33, 0.47]) {
+      const u = 0.5 + i / 10;
+      const x = size * (left[0] + u * dx - v * dy);
+      const y = size * (left[1] + u * dy + v * dx);
+      if (Math.min(x, y, size - x, size - y) > HW) points.push(x, y);
+    }
+  }
+  const n = points.length / 2, dst = new Float32Array(points.length);
+  const quality = new Float32Array(n), err = new Float32Array(n), corr = new Float32Array(n);
+  lucasKanade(before, after, points, n, null, dst, quality, err, null, 1e-4, null, corr, 3);
+  const weights = corr.map((r, i) => r > 0.8 && quality[i] > 1 && err[i] < 14 ? 1 : 0);
+  let fit;
+  for (const tol of [0.06, 0.035, 0.025]) {
+    fit = fitAffine(points, dst, weights, n);
+    if (!fit) return null;
+    const [a, b, c, d, tx, ty] = fit;
+    let count = 0;
+    for (let i = 0; i < n; i++) if (weights[i]) {
+      const x = points[2 * i], y = points[2 * i + 1];
+      const dist = Math.hypot(a * x + b * y + tx - dst[2 * i], c * x + d * y + ty - dst[2 * i + 1]);
+      if (dist > tol * span) weights[i] = 0;
+      else count++;
+    }
+    if (count < 12) return null;
+  }
+  const [a, b, c, d, tx, ty] = fit;
+  if (Math.hypot(a - 1, b, c, d - 1) > 0.12) return null;
+  return ([x, y]) => [a * x + b * y + tx / size, c * x + d * y + ty / size];
+}
+
 export let KEY_EPS2 = 1e-3;
 export const setKeyEps = (e) => { KEY_EPS2 = e * e; };
 

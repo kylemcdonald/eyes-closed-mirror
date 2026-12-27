@@ -72,6 +72,8 @@ export const CORE = [...R.corners, ...R.ring2lower, ...R.ring3, ...R.browLower,
   ...L.corners, ...L.ring2lower, ...L.ring3, ...L.browLower, 168, 6];
 export const OUTER = [...R.browUpper, ...R.ring4, ...L.browUpper, ...L.ring4, 9, 197, 139, 368];
 export const STABLE = [...CORE, ...OUTER];
+export const EYE_BANDS = [R, L].map(({ corners, ring2lower, ring3 }) =>
+  [...corners, ...ring2lower, ...ring3].map(i => STABLE.indexOf(i)));
 export const WEIGHTS = STABLE.map((_, i) => (i < CORE.length ? 1 : 0));
 
 // Extra patches for fitting head pose when a hand covers the eye band.
@@ -142,6 +144,34 @@ export function stableDrift(a, b) {
   return s / STABLE.length / iod;
 }
 
+// Project the face normal onto the image. MediaPipe z increases away from
+// the camera. Cross the forehead-to-chin vector with the eye line so a
+// roll doesn't turn yaw correction into a horizontal slide.
+export function faceNormal(rx, ry, rz, dx, dy, dz) {
+  const x = dy * rz - dz * ry, y = dz * rx - dx * rz, z = dx * ry - dy * rx;
+  const norm = Math.hypot(x, y, z);
+  return norm > 1e-8 ? [x / norm, y / norm] : [0, 0];
+}
+
+// The lid stands forward of the chord between the corners. Approximate it
+// as a shallow cap, with the largest visible displacement on the nearer eye.
+// Use the person's own eye separation for scale. Taper towards the socket
+// and keep the nose and brow fixed. Tracking always uses the original points.
+export function projectLids(out, pts, w, h, span, dz, normal, reference) {
+  out.set(pts);
+  const dx = (normal[0] - reference[0]) / w, dy = (normal[1] - reference[1]) / h;
+  const yaw = dz / Math.max(span, 1);
+  EYE_BANDS.forEach((indices, side) => {
+    const height = span * (0.043 + (side ? -1 : 1) * 0.011 * yaw);
+    for (let j = 0; j < indices.length; j++) {
+      const k = indices[j] * 2;
+      const rise = height * (j < R.corners.length ? 1 : j < R.corners.length + R.ring2lower.length ? 0.85 : 0.6);
+      out[k] += dx * rise;
+      out[k + 1] += dy * rise;
+    }
+  });
+}
+
 // Project a rounded nose bridge in camera pixels. The face mesh often puts
 // the hidden eye corner on the visible side of the nose, so a depth test of
 // its triangles cannot recover this silhouette. 168 to 197 runs down the
@@ -149,7 +179,7 @@ export function stableDrift(a, b) {
 const OUTER_R = STABLE.indexOf(33) * 2, OUTER_L = STABLE.indexOf(263) * 2;
 const ROOT = STABLE.indexOf(168) * 2, RIDGE = STABLE.indexOf(197) * 2;
 const INNER_R = STABLE.indexOf(133) * 2, INNER_L = STABLE.indexOf(362) * 2;
-export function bridgePlane(depth, pts, w, h, dz, width, t) {
+export function bridgePlane(depth, pts, w, h, dz, width, t, observed, missingMs = 0) {
   const out = depth.bridge;
   const iod = Math.hypot((pts[OUTER_L] - pts[OUTER_R]) * w, (pts[OUTER_L + 1] - pts[OUTER_R + 1]) * h, dz);
   const x = pts[ROOT] * w, y = pts[ROOT + 1] * h;
@@ -170,7 +200,27 @@ export function bridgePlane(depth, pts, w, h, dz, width, t) {
   // Damp these changes in eye coordinates so translation has no lag.
   const a = side > 0 ? OUTER_L : OUTER_R, b = side > 0 ? INNER_L : INNER_R;
   const cx = (pts[a] + pts[b]) * w / 2, cy = (pts[a + 1] + pts[b + 1]) * h / 2;
-  const gap = (nx * (cx - x) + ny * (cy - y)) / iod - depth.radius;
+  // 168 is on the *front* of the ridge. For a round cross section, its
+  // projection already moves radius * sin(yaw) towards the silhouette.
+  // Leave a small margin for the flat top of the bridge and depth noise.
+  const remaining = depth.radius * (1 - 0.85 * Math.abs(dz) / iod);
+  // A rigid fit keeps projecting the full eye after part of it disappears.
+  // Let a persistently narrower detection clip the hidden part at the nose.
+  // If detection then stops, widen the margin only where the two disagreed.
+  let hidden = 0;
+  if (observed) {
+    const full = Math.hypot((pts[a] - pts[b]) * w, (pts[a + 1] - pts[b + 1]) * h);
+    const seen = Math.hypot(observed[a] - observed[b], observed[a + 1] - observed[b + 1]);
+    const uncertainty = Math.max(0, Math.min(1, missingMs / 180));
+    // With a detection, correct the distance from the centre to the
+    // inner corner (half the span). Reserve more room during a dropout.
+    hidden = Math.max(0, Math.min(full * 0.75, (full - seen) * (0.5 + 1.5 * uncertainty))) / iod;
+  }
+  // Release promptly as the eye comes back into view.
+  const lag = hidden < depth.hidden ? 20 : 75;
+  const follow = side === depth.side && dt >= 0 && dt < 150 ? dt / (lag + dt) : 1;
+  depth.hidden = follow * hidden + (1 - follow) * (depth.hidden || 0);
+  const gap = (nx * (cx - x) + ny * (cy - y)) / iod - remaining - depth.hidden;
   const keep = side === depth.side && dt >= 0 && dt < 150 ? 40 / (40 + dt) : 0;
   depth.gap = gap + (keep ? keep * Math.max(-0.02, Math.min(0.02, depth.gap - gap)) : 0);
   depth.side = side;
