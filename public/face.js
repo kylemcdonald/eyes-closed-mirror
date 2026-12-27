@@ -179,7 +179,7 @@ export function projectLids(out, pts, w, h, span, dz, normal, reference) {
 const OUTER_R = STABLE.indexOf(33) * 2, OUTER_L = STABLE.indexOf(263) * 2;
 const ROOT = STABLE.indexOf(168) * 2, RIDGE = STABLE.indexOf(197) * 2;
 const INNER_R = STABLE.indexOf(133) * 2, INNER_L = STABLE.indexOf(362) * 2;
-export function bridgePlane(depth, pts, w, h, dz, width, t, observed, missingMs = 0) {
+export function bridgePlane(depth, pts, w, h, dz, width, t, observed, missingMs = 0, drift = 0) {
   const out = depth.bridge;
   const iod = Math.hypot((pts[OUTER_L] - pts[OUTER_R]) * w, (pts[OUTER_L + 1] - pts[OUTER_R + 1]) * h, dz);
   const x = pts[ROOT] * w, y = pts[ROOT + 1] * h;
@@ -229,6 +229,12 @@ export function bridgePlane(depth, pts, w, h, dz, width, t, observed, missingMs 
   out[3] = Math.max(1.5, 0.035 * iod);
   // Blend in gradually between slight and moderate yaw. Positive means
   // the subject's left eye (right in the unmirrored image) is farther away.
-  const blend = Math.max(0, Math.min(1, (Math.abs(dz) / iod - 0.2) / 0.3));
-  return side * blend * blend * (3 - 2 * blend);
+  const yaw = Math.abs(dz) / iod;
+  const blend = Math.max(0, Math.min(1, (yaw - 0.2) / 0.3));
+  const turn = blend * blend * (3 - 2 * blend);
+  // Reserve more room for an uncertain, partly observed turn. At a full
+  // profile the projection already compresses the far eye against the nose.
+  const profile = Math.min(1, Math.max(0, (yaw - 0.55) / 0.2));
+  out[2] += iod * 0.15 * drift * turn * (1 - profile);
+  return side * turn;
 }

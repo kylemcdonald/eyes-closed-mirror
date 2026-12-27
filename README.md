@@ -32,8 +32,8 @@ can change pace without jumping. The first rendered edit completes the bar.
 
 The closed eyes are drawn, and colours sampled for the blend, only on pixels labelled face skin, so hands, hair, glasses
 frames and objects all stay in front. Body skin + clothes (a hand or sleeve) separately tells the tracker which points
-are covered. Two square crops around the eyes are segmented, taking turns frame by frame, and a pixel is kept live when
-either says it isn't face skin. The wide crop (3.2x the eye band's width) shows the model the whole hand and arm; without
+are covered. Two square crops around the eyes take turns each frame. Either can protect a hand or sleeve. The mirror
+averages other non-face predictions to reduce false positives from sharp shadows. The wide crop (3.2x the eye band's width) shows the model the whole hand and arm. Without
 that it calls a finger face skin, above all when motion blurs it. The tight one (1.6x) keeps the edges sharp. On generated
 photos of people holding a finger over one eye, degraded with blur, motion and dim light, the tight crop alone finds 70% of
 the finger, the wide one 77%, both 83%. In the live benchmark (`&hand=point`, a pointing hand in the face's own skin colour)
@@ -64,20 +64,30 @@ decide how much of the lid should be visible through gaps between fingers.
   consecutive frames, the median translation limits changes in inferred
   scale and rotation on the hidden side. The detector corrects accumulated
   drift gradually, with less influence on the covered side. With no useful
-  measurements the pose coasts briefly, then holds.
+  measurements the pose coasts briefly, then holds. A large relocation
+  requires two agreeing detections and clears the motion predictor.
+  The tracker refreshes both mask crops when it makes that correction.
 - The renderer retains the fused pose on display refreshes between camera
   frames. The overlay fades after 1.5 seconds without a detection or a
-  reliable lock (adjust with `&hold=` in milliseconds).
+  reliable lock (adjust with `&hold=` in milliseconds). While hands are
+  still visible the tracker keeps matching the clean reference through
+  the grace period, even if the overlay has faded out.
 - Each eye learns a small grayscale template in coordinates aligned to its
   corners. Learning pauses when a hand enters that eye's patch. Local
   normalized correlation and mask history soften false positives without
-  modifying the hand mask used for pose estimation.
+  modifying the hand mask used for pose estimation. When landmarks and
+  motion estimates are weak, a wider search for the eye's vertical
+  gradients can recover translation without changing scale or rotation.
 - A separate WebGL mask excludes the iris from colour estimation. The
   feather follows the eye corners and the mesh boundary. For a face moving
   into shadow, the renderer scales local contrast using surrounding skin.
+  When that skin brightens and loses saturation together, it reduces lash
+  contrast to follow the glare.
 
 The tracker can still drift when the whole face is hidden during fast motion.
 Speech, strong side lighting and fingers crossing a lid are useful cases to check.
+The [paired GNM replay](bench/gnm/README.md) measures these cases against
+animated 3D reference lids and depth-tested hand masks.
 
 ### Mobile performance
 

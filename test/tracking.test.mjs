@@ -104,6 +104,30 @@ test('both sides follow the visible texture during a detector dropout', () => {
   assert.equal(tracker.update(frame(), size, size, null), null);
 });
 
+test('a relock needs consistent detections and cannot launch the face on the next dropout', () => {
+  const tracker = new FusedTracker(64);
+  tracker.update(frame(), size, size, points);
+  tracker.remember(ref);
+  tracker.wantRigid = true;
+  tracker.ignore.fill(1);
+  const hidden = frame(0, size);
+  const move = x => points.map((p, i) => i % 2 ? p : p + x);
+  for (let i = 0; i < 6; i++) tracker.update(hidden, size, size, null);
+  for (const x of [-36, 42]) {
+    const xy = tracker.update(hidden, size, size, move(x));
+    assert.equal(tracker.source, 'holding');
+    assert.ok(Math.abs(xy[0] - points[0]) < 1);
+  }
+  const found = tracker.update(hidden, size, size, move(43)).slice();
+  assert.equal(tracker.source, 'detector');
+  assert.ok(Math.abs(found[0] - points[0] - 43) < 1);
+  assert.ok(tracker.vel.every(v => v === 0));
+  for (let i = 0; i < 5; i++) {
+    const next = tracker.update(hidden, size, size, null);
+    assert.ok(Math.abs(next[0] - found[0]) < 0.01);
+  }
+});
+
 test('one frame of coherent but implausible scale cannot be saved as the next reference', () => {
   const tracker = new FusedTracker(64);
   tracker.update(frame(), size, size, points);
@@ -115,14 +139,29 @@ test('one frame of coherent but implausible scale cannot be saved as the next re
   assert.equal(tracker.reference, null);
 });
 
+test('an eye can recover its translation under a brightness change but rejects blank skin', () => {
+  const template = new EyeTemplate();
+  const image = (shift, lift, cover = 0) => {
+    const pixels = frame(shift, cover).getImageData(0, 0, size, size).data;
+    for (let i = 0; i < pixels.length; i++) pixels[i] += lift;
+    return buildPyramid(pixels, size, size, 0, 0);
+  };
+  const mask = new Uint8Array(size * size);
+  const corners = [80, 96, 112, 96];
+  template.refine(image(0, 0), ...corners, mask, mask.slice(), 0, 0, 1, size, true);
+  const hit = template.locate(image(6, 30), ...corners);
+  assert.ok(hit && hit.dx > 4 && hit.dx <= 6 && Math.abs(hit.dy) < 1);
+  assert.equal(template.locate(image(0, 0, size), ...corners), null);
+});
+
 test('a false hand label can clear locally without learning a real occluder', () => {
   const template = new EyeTemplate();
-  const refine = (image, covered) => {
+  const refine = (image, covered, held = false) => {
     const pixels = image.getImageData(0, 0, size, size).data;
     const pyramid = buildPyramid(pixels, size, size, 0, 0);
     const mask = new Uint8Array(size * size).fill(covered ? 255 : 0);
     const body = mask.slice();
-    template.refine(pyramid, 80, 96, 112, 96, mask, body, 0, 0, 1, size, true);
+    template.refine(pyramid, 80, 96, 112, 96, mask, body, 0, 0, 1, size, !held, held);
     assert.equal(body[96 * size + 96], covered ? 255 : 0);
     return mask;
   };
@@ -132,6 +171,9 @@ test('a false hand label can clear locally without learning a real occluder', ()
   assert.ok(partial[96 * size + 87] > 200);
   assert.ok(partial[96 * size + 105] < 40);
   for (let i = 0; i < 4; i++) refine(frame(0, size), true);
+  assert.ok(refine(frame(0, size), false, true)[96 * size + 96] > 200);
+  for (let i = 0; i < 4; i++) refine(frame(), false, true);
+  assert.ok(refine(frame(), false, true)[96 * size + 96] < 40);
   assert.deepEqual(template.ref, clean);
   template.reset();
   assert.equal(refine(frame(), true)[96 * size + 96], 255);

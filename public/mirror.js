@@ -432,7 +432,13 @@ void main() {
   // and crushes dark lashes when a hand casts a shadow. Scale detail
   // with local illumination when darkening, without amplifying noise.
   vec3 gain = min(vec3(1.0), (db.rgb + 0.04) / (sb.rgb + 0.04));
-  vec3 relit = db.rgb + (w.rgb - sb.rgb) * gain;
+  // A brighter, less saturated skin sample also indicates veiling glare.
+  // Compress the contrast of the lashes along with the surrounding face.
+  float lift = dot(db.rgb - sb.rgb, vec3(0.299, 0.587, 0.114));
+  float chroma = length(sb.rg - sb.gb);
+  float veil = smoothstep(0.03, 0.21, lift)
+    * clamp((chroma - length(db.rg - db.gb)) / max(chroma, 0.065), 0.0, 1.0);
+  vec3 relit = db.rgb + (w.rgb - sb.rgb) * gain * (1.0 - 0.5 * veil);
   vec3 offset = (relit - w.rgb) * smoothstep(0.0, 0.035, min(sb.a, db.a));
   vec3 cloned = clamp(w.rgb + offset, 0.0, 1.0);
   if (uView == 1) { o = vec4(mix(cam, w.rgb, covered), 1.0); return; }           // raw warp, no blending
@@ -636,7 +642,7 @@ function composite(view, active) {
 
 // ---------------------------------------------------------------- occlusion (anything in front of the eyes)
 // Each tracked frame, two square crops around the eye band are segmented at the model's native 256x256, and a pixel
-// counts as covered when either says so. The wide crop (3.2x the band's width) shows the model the whole hand and
+// counts as hand or sleeve when either says so. The wide crop (3.2x the band's width) shows the model the whole hand and
 // arm, without which it calls a finger face skin, above all when it is blurred by motion. The tight one (1.6x) keeps
 // the detail: ~2-3 camera px per mask px. On photos of a finger over an eye with blur, motion and dim light, the tight
 // crop alone finds 70% of the finger, the wide one 77%, both together 83%. They take turns, one per frame (~11 ms each
@@ -673,7 +679,7 @@ function segmentCrop(name, x, y, s) {
   r.close?.();
   Object.assign(L, { x, y, s });
 }
-// out = max over the crops, on the tight crop's grid (x, y, s)
+// Fuse both crops on the tight grid. Keep the stronger hand prediction.
 const resampleRow = { i: new Int32Array(OCC_N), f: new Float32Array(OCC_N) };
 function mergeLayers(x, y, s) {
   occ.buf.fill(0); occ.mask.fill(0);
@@ -693,7 +699,12 @@ function mergeLayers(x, y, s) {
         const a = r + xi[u], fx = xf[u], w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
         const m = (live[a] * w00 + live[a + 1] * w10 + live[a + OCC_N] * w01 + live[a + OCC_N + 1] * w11) * 255;
         const b = (body[a] * w00 + body[a + 1] * w10 + body[a + OCC_N] * w01 + body[a + OCC_N + 1] * w11) * 255;
-        if (m > occ.mask[o]) occ.mask[o] = m;
+        // Hair-like shadows often affect only one crop. Require agreement
+        // for those, keeping either crop's evidence of a finger or sleeve.
+        // Give ambiguous hand boundaries a soft safety margin. Keep the
+        // original probabilities in buf for pose fitting and capture.
+        const tight = occ.mask[o], hand = 1.4 * Math.max(occ.buf[o], b);
+        occ.mask[o] = name === 'wide' ? Math.min(255, Math.max(hand, (tight + m) * 0.5)) : m;
         if (b > occ.buf[o]) occ.buf[o] = b;
       }
     }
@@ -705,6 +716,12 @@ function updateOcclusion(pts, both = OCC_BOTH) {
     occ.on = false; occ.layers = {};
     for (const eye of eyeTemplates) eye.reset();
     return;
+  }
+  // After a large relock the cached crops and per-pixel history describe
+  // another part of the image. Keep the learned eyes, refresh both masks.
+  if (tracker.rigid && tracker.source === 'detector' && tracker.farDet >= 2) {
+    both = true;
+    for (const eye of eyeTemplates) eye.previous = false;
   }
   let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
   for (let i = 0; i < pts.length; i += 2) {
@@ -731,7 +748,8 @@ function updateOcclusion(pts, both = OCC_BOTH) {
   for (let j = by0; j <= by1; j += 2) for (let i = bx0; i <= bx1; i += 2) { tot++; if (occ.buf[j * OCC_N + i] > 127) n++; }
   if (tracker.pyr) EYE_BANDS.forEach(([a, b], side) => {
     eyeTemplates[side].refine(tracker.pyr, pts[2 * a] * W, pts[2 * a + 1] * H, pts[2 * b] * W, pts[2 * b + 1] * H,
-      occ.mask, occ.buf, x, y, s / OCC_N, OCC_N, !tracker.rigid || tracker.rigidOk);
+      occ.mask, occ.buf, x, y, s / OCC_N, OCC_N, !tracker.rigid || tracker.rigidOk,
+      tracker.rigid && tracker.source === 'holding' && tracker.coast > 3);
   });
   occ.last = performance.now() - t0; occ.ms += (occ.last - occ.ms) * 0.1;
   gl.bindTexture(gl.TEXTURE_2D, occTex);
@@ -768,6 +786,7 @@ const REF_POS = new Int32Array(468); for (let i = 0; i < 468; i++) REF_POS[i] = 
 const detPx = new Float32Array(TRACK.length * 2);
 const ref3d = { xy: new Float32Array(REF.length * 2), z: new Float32Array(REF.length) };
 const tracker = new FusedTracker(TRACK.length, STABLE.length, REF.length);
+tracker.eyes = eyeTemplates;
 if (params.get('rigid') === '0') tracker.rigidOn = false;
 if (params.get('rigid') === '2d') tracker.head.planar = true;
 if (params.has('keyeps')) setKeyEps(+params.get('keyeps'));
@@ -816,15 +835,19 @@ function trackLive(lm, t) {
   // anything in front of the face: place the eye band from the rigid head pose (see FusedTracker)
   // (also when the detector finds no face: whatever the reason, the patches may well still match)
   tracker.wantRigid = FORCE_RIGID || !lm || (occ.on && (covered > 0 || occ.frac > 0.02));
+  tracker.eyeCover = occ.on ? occ.frac : 0;
   const px = tracker.update(frameCtx, W, H, lm ? detPx : null, settings.flow);
   if (!px) { depth.turn = 0; return null; }
   for (let i = 0; i < STABLE.length; i++) {
-    if (tracker.rigid && GH_A < 1) {
+    if (tracker.rigid && (tracker.source === 'detector' || tracker.source === 'eye')) {
+      // A fresh pose after a dropout tells us nothing about its velocity.
+      for (let k = 2 * i; k < 2 * i + 2; k++) { ghX[k] = px[k]; ghV[k] = 0; }
+    } else if (tracker.rigid && GH_A < 1) {
       const k = 2 * i, rx = px[k] - (ghX[k] + ghV[k]), ry = px[k + 1] - (ghX[k + 1] + ghV[k + 1]);
       const e = Math.hypot(rx, ry) / GH_SIGMA, a = GH_A + (1 - GH_A) * (1 - Math.exp(-0.5 * e * e));
       for (const [j, r] of [[k, rx], [k + 1, ry]]) { const pred = ghX[j] + ghV[j]; ghX[j] = pred + a * r; ghV[j] += GH_B * r; }
     } else {
-      for (let k = 2 * i; k < 2 * i + 2; k++) { ghV[k] = tracker.age ? px[k] - ghX[k] : 0; ghX[k] = px[k]; }
+      for (let k = 2 * i; k < 2 * i + 2; k++) { ghV[k] = tracker.age && tracker.stats.alpha !== 1 ? px[k] - ghX[k] : 0; ghX[k] = px[k]; }
     }
     livePts[i * 2] = filters[i][0].filter(ghX[i * 2], t) / W;
     livePts[i * 2 + 1] = filters[i][1].filter(ghX[i * 2 + 1], t) / H;
@@ -853,16 +876,25 @@ function updateDepth(t) {
   // A hand can compress the detector's corners too. Keep its independent
   // occlusion mask in charge whenever it covers the eye band.
   const observed = pose && (!occ.on || occ.frac < 0.02) ? ref3d.xy : null;
-  depth.turn = bridgePlane(depth, livePts, W, H, dz, width, t, observed, t - state.lastSeen);
   const dx = (livePts[2 * l] - livePts[2 * r]) * W;
   const dy = (livePts[2 * l + 1] - livePts[2 * r + 1]) * H;
+  // Consecutive-frame flow can follow one cheek very well while missing
+  // rotation on the other side. On a turn behind a hand, reserve more
+  // space for the bridge until the pose has an absolute constraint again.
+  const span = Math.hypot(dx, dy, dz);
+  const anchored = !pose || tracker.source === 'keyframe' || tracker.source === 'first keyframe' ||
+    (state.lastSeen === t && (tracker.source === 'detector' || (!tracker.farDet && tracker.eyeCover < 0.1)));
+  if (anchored || depth.anchor == null) depth.anchor = t;
+  const drift = Math.min(1, Math.max(0, (t - depth.anchor - 80) / 260));
+  const recentHand = Math.min(1, Math.max(0, (1000 - (t - state.occludedAt)) / 500));
+  depth.turn = bridgePlane(depth, livePts, W, H, dz, width, t, observed, t - state.lastSeen, drift * recentHand);
   const normal = faceNormal(dx, dy, dz, points[2 * b] - points[2 * a],
     points[2 * b + 1] - points[2 * a + 1], z(b) - z(a));
-  projectLids(projected, livePts, W, H, Math.hypot(dx, dy, dz), dz, normal, depth.normal);
+  projectLids(projected, livePts, W, H, span, dz, normal, depth.normal);
 }
 const resetFilters = () => {
   filters.forEach((f) => { f[0].x = null; f[1].x = null; });
-  lastPts = null; depth.time = undefined;
+  lastPts = null; depth.time = depth.anchor = undefined;
   for (const eye of eyeTemplates) eye.reset();
   tracker.reset();
 };
@@ -1077,7 +1109,11 @@ function update(result, t) {
     // flickers can't make the eyes flicker. Only after HOLD_MS with no sign of the face do they fade out.
     const since = t - Math.max(state.lastSeen, state.lockedAt);
     state.unsure = since > HOLD_MS;
-    if (tracker.pts && since < HOLD_MS + 300) {
+    // Fading the overlay and forgetting the reference have different
+    // lifetimes. While hands remain in view keep matching the clean face,
+    // so that the first frame back cannot become a reference full of fingers.
+    const hidden = tracker.rigid && occ.on && occ.frac > 0.1 && !gone;
+    if (tracker.pts && (since < HOLD_MS + 300 || hidden)) {
       const bridge = state.occludedAt > state.lastSeen - 500 ? 700 : 300;
       if (tracker.rigid || (tracker.rigidOn && tracker.reference) || t - state.lastSeen < bridge) return trackLive(null, t);
       tracker.pyr = null; // start over from the detector when it's back

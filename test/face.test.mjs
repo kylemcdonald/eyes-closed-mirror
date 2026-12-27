@@ -74,6 +74,20 @@ test('nose clipping switches sides, moves with the head and ignores collapsed ri
   assert.equal(project(150, 566), 0);
 });
 
+test('uncertain turns protect the far side without double-clipping a profile', () => {
+  const lm = frontal(), pts = STABLE.flatMap(i => [lm[i].x, lm[i].y]);
+  const margin = (dz, drift) => {
+    const depth = { bridge: new Float32Array(4) };
+    bridgePlane(depth, pts, 1000, 500, dz, 32, 0, null, 0, drift);
+    return depth.bridge[2];
+  };
+  for (const sign of [-1, 1]) {
+    assert.equal(margin(sign * 25, 0), margin(sign * 25, 1));
+    assert.ok(margin(sign * 120, 1) > margin(sign * 120, 0));
+    assert.equal(margin(sign * 300, 0), margin(sign * 300, 1));
+  }
+});
+
 test('lid parallax follows head rotation without moving the tracker, bridge or brow', () => {
   const normal = faceNormal(4, 0, 3, 0, 8, 0);
   const rolled = faceNormal(0, 4, 3, -8, 0, 0);

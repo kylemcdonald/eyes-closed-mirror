@@ -435,7 +435,7 @@ export class FusedTracker {
     this.badDet = 0; this.maxRms = 3.5; this.maxRes = 15; this.refreshRms = 2; this.refreshAngle = 0.1; this.reanchorPx = 8; this.warpKey = true;
     this.mIdx = new Int32Array(3 * n); this.mXY = new Float32Array(6 * n); this.mW = new Float32Array(3 * n); this.mT = new Uint8Array(3 * n);
     this.visible = new Int8Array(n); this.farDet = 0; this.chained = 0; this.home = null; this.source = '';
-    this.poseVel = null; this.coast = 0;
+    this.poseVel = null; this.coast = 0; this.eyeCover = 0;
     this.stats = {};
   }
   reset() {
@@ -598,8 +598,8 @@ export class FusedTracker {
     const trustDet = det && covered < 0.2 * n;
     const R0 = hd.R.slice(), s0 = hd.s, t0 = hd.t.slice(), tmp = [0, 0];
     const restore = () => { hd.R.set(R0); hd.s = s0; hd.t = t0.slice(); };
-    const sane = () => Number.isFinite(hd.s + hd.t[0] + hd.t[1] + hd.R[0] + hd.R[4] + hd.R[8]) && hd.s > 0.5 && hd.s < 2 &&
-      Math.abs(hd.t[0] - t0[0]) < 200 && Math.abs(hd.t[1] - t0[1]) < 200;
+    const sane = (relocated = false) => Number.isFinite(hd.s + hd.t[0] + hd.t[1] + hd.R[0] + hd.R[4] + hd.R[8]) && hd.s > 0.5 && hd.s < 2 &&
+      (relocated || (Math.abs(hd.t[0] - t0[0]) < 200 && Math.abs(hd.t[1] - t0[1]) < 200));
     let m = 0;
     const add = (i, src, w, type) => { this.mIdx[m] = i; this.mXY[2 * m] = src[2 * i]; this.mXY[2 * m + 1] = src[2 * i + 1]; this.mT[m] = type; this.mW[m++] = w; };
     // Fit to the patch matches (plus, where it can be trusted, a little detector: noisy but drift-free). Accepted only
@@ -675,6 +675,10 @@ export class FusedTracker {
     } else {
       this.coast = 0;
     }
+    // Measure velocity before the detector pulls us back onto the face.
+    // A relock after occlusion can be a whole eye-span away. Extrapolating
+    // that correction on the next missed frame can send the head offscreen.
+    const vx = hd.t[0] - t0[0], vy = hd.t[1] - t0[1];
     if (det) {
       const span = Math.hypot(det[0] - det[2 * EYE_L0], det[1] - det[2 * EYE_L0 + 1]);
       const errors = [];
@@ -685,25 +689,38 @@ export class FusedTracker {
       }
       errors.sort((a, b) => a - b);
       const e = errors[errors.length >> 1];
-      this.farDet = e > 0.28 * span ? this.farDet + 1 : 0;
+      // A single phantom face can appear in the palm. Before a large
+      // relocation require two detections that agree with one another,
+      // even if the coast timer ran out long ago.
+      const cx = (det[0] + det[2 * EYE_L0]) / 2, cy = (det[1] + det[2 * EYE_L0 + 1]) / 2;
+      const consistent = this.farDet && Math.hypot(cx - this.detX, cy - this.detY) < 0.22 * span;
+      this.farDet = e > 0.28 * span ? (consistent ? 2 : 1) : 0;
+      this.detX = cx; this.detY = cy;
       this.badDet = trustDet && e > this.reanchorPx ? this.badDet + 1 : 0;
-      const strong = this.farDet >= 2 || (this.farDet && this.coast >= 3);
+      const strong = this.farDet >= 2;
       let gain = 0;
       if (!ok) gain = trustDet ? 0.66 : 0.46;
       else if (source === 'previous frame') gain = trustDet ? 0.21 : 0.09;
       if (this.badDet >= 3) gain = Math.max(gain, 0.3);
-      if (strong) gain = 0.85;
+      if (this.chained > 6 && !trustDet && e > 0.06 * span) gain = Math.max(gain, 0.3);
+      if (this.farDet) gain = strong ? 1 : 0;
       if (gain) {
         const inliers = hd.inliers, rms = hd.rms;
-        const limit = span * (strong ? 1 : ok ? 0.1 : 0.18);
+        const limit = strong ? Infinity : span * (ok ? 0.1 : 0.18);
         for (let i = 0; i < n; i++) {
           const j = 2 * i;
           const dx = det[j] - this.mXY[j], dy = det[j + 1] - this.mXY[j + 1];
           const a = gain * Math.min(1, limit / Math.max(1, Math.hypot(dx, dy)));
-          this.mIdx[i] = i; this.mW[i] = this.ignore[i] ? 0.2 : 1;
+          this.mIdx[i] = i; this.mW[i] = !strong && this.ignore[i] ? 0.2 : 1;
           this.mXY[j] += a * dx; this.mXY[j + 1] += a * dy;
         }
-        if (!hd.fit(this.mIdx, this.mXY, this.mW, n, strong ? 8 : 3) || !sane()) {
+        // The mask and translation bound belong to the old pose. For a
+        // confirmed return seed the fit at the new centre of the eyes.
+        if (strong) {
+          hd.t[0] += cx - (this.pts[0] + this.pts[2 * EYE_L0]) / 2;
+          hd.t[1] += cy - (this.pts[1] + this.pts[2 * EYE_L0 + 1]) / 2;
+        }
+        if (!hd.fit(this.mIdx, this.mXY, this.mW, n, strong ? 10 : 3) || !sane(strong)) {
           restore(); ok = false; source = 'holding';
         } else if (!ok || strong) {
           source = 'detector';
@@ -714,15 +731,35 @@ export class FusedTracker {
         }
       }
     } else this.badDet = this.farDet = 0;
-    if (!this.coast) {
-      this.poseVel = [hd.t[0] - t0[0], hd.t[1] - t0[1]];
+    // Check the eyes themselves when no landmarks survive the hand and
+    // the few remaining patches could be moving with it. An individual
+    // eye can constrain translation, but cannot measure yaw or scale.
+    if (!det && this.eyes && this.eyeCover < 0.94 && (!ok || (source === 'previous frame' && hd.inliers < 24))) {
+      let best = null;
+      for (let i = 0; i < 2; i++) {
+        const a = i * EYE_L0;
+        hd.project(a, tmp, 0); hd.project(a + 1, tmp, 2);
+        const hit = this.eyes[i].locate(cur, ...tmp);
+        if (hit && (!best || hit.score > best.score)) best = hit;
+      }
+      if (best) {
+        hd.t[0] += best.dx; hd.t[1] += best.dy;
+        source = 'eye';
+      }
+    }
+    const relock = source === 'detector' || source === 'eye';
+    if (relock) this.poseVel.fill(0);
+    else if (ok) {
+      const span = Math.hypot(this.pts[0] - this.pts[2 * EYE_L0], this.pts[1] - this.pts[2 * EYE_L0 + 1]);
+      const f = Math.min(1, 0.065 * span / Math.max(1, Math.hypot(vx, vy)));
+      this.poseVel[0] = f * vx; this.poseVel[1] = f * vy;
     }
     this.stats.inliers = hd.inliers; this.stats.rms = hd.rms; this.stats.measurements = m; this.stats.source = source;
-    this.rigidOk = ok && this.chained < 30; this.source = source;
+    this.rigidOk = !relock && ok && this.chained < 30; this.source = source;
     for (let i = 0; i < n; i++) {
       const px = this.pts[2 * i], py = this.pts[2 * i + 1];
       hd.project(i, this.pts, 2 * i);
-      this.vel[2 * i] = this.pts[2 * i] - px; this.vel[2 * i + 1] = this.pts[2 * i + 1] - py;
+      this.vel[2 * i] = relock ? 0 : this.pts[2 * i] - px; this.vel[2 * i + 1] = relock ? 0 : this.pts[2 * i + 1] - py;
     }
     for (let i = 0; i < this.nRef; i++) hd.project(i, this.refPts, 2 * i);
   }
@@ -780,7 +817,11 @@ export class FusedTracker {
       // A hand can arrive before the next mask. If the flow wants to
       // shear or rescale a whole eye in one frame, use the detector's
       // consensus translation and let the ordinary filter recover shape.
-      if (det && Math.hypot(Aff[0] - 1, Aff[1], Aff[2], Aff[3] - 1) > 0.075) {
+      if (Math.hypot(Aff[0] - 1, Aff[1], Aff[2], Aff[3] - 1) > 0.075) {
+        if (!det) {
+          pred.set(this.pts.subarray(2 * a, 2 * b), 2 * a);
+          continue;
+        }
         const dx = [], dy = [];
         for (let i = a; i < b; i++) {
           dx.push(det[2 * i] - this.pts[2 * i]);
@@ -825,7 +866,7 @@ export class FusedTracker {
       }
       for (let k = 2 * i; k < 2 * i + 2; k++) {
         const p = det ? pred[k] + a * (det[k] - pred[k]) : pred[k];
-        this.vel[k] = p - this.pts[k];
+        this.vel[k] = alpha === 1 ? 0 : p - this.pts[k];
         this.pts[k] = p;
       }
     }
@@ -851,6 +892,46 @@ export class EyeTemplate {
   }
   reset() { this.ready = this.previous = false; }
 
+  // Register an exposed eye in a wider window than LK can reach. Sample
+  // twice as coarsely as the mask, once for the whole search. Compare
+  // vertical differences to remove the brightness ramp across a palm.
+  locate(pyr, ax, ay, bx, by) {
+    if (!this.ready) return;
+    const dx = (bx - ax) / 16, dy = (by - ay) / 16;
+    if (dx * dx + dy * dy < 1) return;
+    const cx = (ax + bx) / 2 - pyr.x0, cy = (ay + by) / 2 - pyr.y0;
+    const w = 48, h = 28, level = pyr.levels[0];
+    const area = this.area ??= new Float32Array(w * h);
+    const target = this.target ??= new Float32Array(117);
+    for (let j = 0, y = -h / 2; y < h / 2; y++) for (let x = -w / 2; x < w / 2; x++) {
+      area[j++] = sample(level, cx + dx * x - dy * y, cy + dy * x + dx * y);
+    }
+    let energy = 0;
+    for (let j = 0, y = -4; y <= 4; y++) for (let x = -6; x <= 6; x++) {
+      const k = (EH / 2 + y * 2) * EW + EW / 2 + x * 2;
+      const a = this.ref[k + 2 * EW] - this.ref[k - 2 * EW];
+      energy += a * a;
+      target[j++] = a;
+    }
+    if (energy < target.length * 100) return;
+    let score = 0.61, best = null;
+    for (let y = -8; y <= 8; y++) for (let x = -16; x <= 16; x++) {
+      const start = (y + h / 2 - 4) * w + x + w / 2 - 6;
+      let aa = 0, ab = 0;
+      for (let j = 0, v = start; v <= start + 8 * w; v += w) for (let k = v; k < v + 13; k++) {
+        const b = area[k + w] - area[k - w];
+        aa += b * b; ab += target[j++] * b;
+      }
+      if (aa < 0.10 * energy || aa > 6 * energy) continue;
+      const s = ab / Math.sqrt(aa * energy) - 0.006 * (Math.abs(x) + Math.abs(y));
+      if (s > score) {
+        score = s;
+        best = { score, dx: (dx * x - dy * y) * 0.8, dy: (dy * x + dx * y) * 0.8 };
+      }
+    }
+    return best;
+  }
+
   // Zero-mean normalized cross correlation. A low variance patch or a
   // large change of contrast is weak evidence even with high correlation.
   similarity(i, j) {
@@ -866,7 +947,7 @@ export class EyeTemplate {
     return ab / Math.sqrt(aa * bb) * ramp(energy / 81, 25, 100);
   }
 
-  refine(pyr, ax, ay, bx, by, mask, body, x0, y0, step, n, canLearn) {
+  refine(pyr, ax, ay, bx, by, mask, body, x0, y0, step, n, canLearn, holding = false) {
     const dx = (bx - ax) / 32, dy = (by - ay) / 32, d2 = dx * dx + dy * dy;
     if (!(d2 > 0.2)) { this.reset(); return; }
     const cx = (ax + bx) / 2, cy = (ay + by) / 2;
@@ -891,9 +972,12 @@ export class EyeTemplate {
       }
       this.ready = true;
     }
-    if (this.ready && covered) {
+    if (this.ready && (covered || holding)) {
       for (let v = 5; v < EH - 5; v++) for (let u = 5; u < EW - 5; u++) {
         const i = v * EW + u;
+        // When even the motion estimate has expired, newly uncovered
+        // skin could be a cheek. Require the eye to reappear there.
+        if (holding && this.previous) this.mask[i] = Math.max(this.mask[i], history[i]);
         if (this.mask[i] < 16) continue;
         let score = this.similarity(i, i);
         // Allow a little local motion relative to the projected head.
@@ -916,7 +1000,13 @@ export class EyeTemplate {
           + Math.abs(live[i - EW] - last[i - EW]) + Math.abs(live[i + EW] - last[i + EW])) * 0.2;
       }
       const keep = this.previous ? Math.max(0.8 * (1 - ramp(delta, 6, 22)), 0.32 * ramp(history[i], 95, 215)) : 0;
-      history[i] = this.mask[i] + keep * (history[i] - this.mask[i]);
+      // A finger can enter with the same brightness as the cheek. Give
+      // large increases in occlusion priority even if the pixels match.
+      // During a hold only verified matches can reduce the previous mask.
+      let memory = keep;
+      if (this.mask[i] > history[i] + 80) memory = Math.min(keep, 0.16);
+      else if (holding && this.mask[i] < history[i]) memory = Math.min(keep, 0.32);
+      history[i] = this.mask[i] + memory * (history[i] - this.mask[i]);
     }
     last.set(live); this.previous = true;
     if (!this.ready) return;
