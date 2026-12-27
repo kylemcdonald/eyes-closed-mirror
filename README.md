@@ -19,7 +19,7 @@ without the card, the tracker starts only while the camera is still opening, or 
 then the centre of the frame (or the browser's `FaceDetector` box), and dropped if the face turns out not to be in it.
 The 16 MB segmenter loads while the edit is being made.
 
-Meanwhile the feed is frosted, with a spinner, and the page fills from left to right in the time an edit usually takes:
+Meanwhile the feed is frosted, with a spinner, and the page starts out dark and is uncovered from left to right in the time an edit usually takes:
 4.8 s, or 9.1 s for the fallback. When OpenAI answers 429 the Worker switches to MAI-Image (and stays there for a minute),
 sends the model's name in the headers right away, and the bar covers the rest at the slower pace.
 
@@ -54,13 +54,15 @@ band is placed from the pose of the whole head instead of from the landmarks nea
 - **The detector is not trusted while more than 20% of the points are covered.** Of a half-covered face it squeezes a whole
   one into the part it sees, 8-13 px off and jumping. The patches alone are ~1 px off. It only has a veto then, if the
   pose is far (0.2 eye distances) from it for 6 frames, i.e. has latched onto something else.
-- As long as the patches match, the lock holds, with or without the detector. Without any match the pose coasts, then
-  holds still; the eyes fade out only after 0.3 s of that if the head was moving, 2 s if not.
+- As long as the patches match, the lock holds, with or without the detector. Without any match the pose
+  coasts for a moment, then holds still.
+- **A face that was just there is still there.** The eyes fade out only after 1.5 s (`&hold=` ms) without a detection or a
+  matching patch, and every sighting starts the clock again, so a flickering detector can't make the eyes flicker.
 - With much of the face covered the segmenter sometimes calls the uncovered eye "hand" too. Where the patches around an eye
   still match the keyframe, it is face, and the mask is cleared.
 
 A hand held over half the face or more, trembling slightly (`&hand=half|most`, cut from generated photos of the test
-people; `&detdrop=1` makes the detector come and go), before and after:
+people; `&detdrop=1` makes the detector come and go, `&detdrop=fast` see the face for only 0.15 s of every second, `&maxrms=0` breaks the patch matching), before and after:
 
 | | before | after |
 |---|---|---|
@@ -134,8 +136,8 @@ npm run deploy                       # builds dist/ and deploys worker + static 
 ```
 
 `worker/index.js` serves the static site and a deliberately narrow `/api/edit`: fixed prompt, allowlisted models,
-JPEG-only bodies under 3 MB, per-IP rate limit (6/min) and a global daily cap (`DAILY_LIMIT` in `wrangler.jsonc`,
-counted by a Durable Object).
+JPEG-only bodies under 3 MB, per-IP rate limit (6/min). There is no cap on the total number of edits: spending is
+bounded only by the limits set on the OpenAI and OpenRouter accounts. A Durable Object counts edits per day for the archive.
 
 ## Edit archive
 

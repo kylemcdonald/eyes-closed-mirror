@@ -830,9 +830,6 @@ function trackLive(lm, t) {
   tracker.wantRigid = FORCE_RIGID || !lm || (occ.on && (covered > 0 || occ.frac > 0.02));
   const px = tracker.update(frameCtx, W, H, lm ? detPx : null, settings.flow, lm ? ref3d : null);
   if (tracker.rigid) rigidHoles();
-  // nothing can say where the eyes are right now (head moving, almost all of it covered, detector gone): hide
-  // the overlay rather than show a guess; tracking carries on and it comes back with the next confident fit
-  state.unsure = tracker.rigid && tracker.unsure;
   if (!px) { depth.on = false; return null; }
   for (let i = 0; i < STABLE.length; i++) {
     if (tracker.rigid && GH_A < 1) {
@@ -884,7 +881,7 @@ const state = {
   amount: 0, target: 0, steadySince: 0, lastSeen: 0, genId: 0, last: null, message: '', thumb: null,
   revealed: false, // false while the feed is frosted (startup)
   lockedAt: -1e9, // last time the head lock was confident
-  sure: 1, // 0..1, fades the eyes out and in when tracking becomes unsure
+  sure: 1, // 0..1, fades the eyes out when the face has been gone for a while, and back in
   occludedAt: -1e9, // last time a hand covered the eye band
 };
 
@@ -913,18 +910,19 @@ const cropPts = (lm, crop) => STABLE.map((i) => [(lm[i].x * W - crop.x) / crop.s
 
 // POST the crop to the edit endpoint. Demo mode answers with the cached benchmark output for the test face
 // instead (no API call), after &lat=ms of simulated latency.
-// Loading bar: fills the page in the time an edit usually takes, then waits there. When another model takes over it
-// keeps its place and covers the rest at the new pace.
+// Loading bar: the page starts out dark, and is uncovered from left to right in the time an edit usually takes. When
+// another model takes over it keeps its place and covers the rest at the new pace.
 const EDIT_MS = { 'gpt-image-2.6-flare@low-816': 4800, 'mai-image-2.7-flash': 9100 };
 const bar = {
   el: $('#bar'), at: 0,
-  run(from, ms) {
+  run(from, to, ms) { // from, to: the part still dark
     this.anim?.cancel();
-    this.anim = this.el.animate([{ transform: `scaleX(${from})` }, { transform: 'scaleX(1)' }], { duration: Math.max(1, ms), fill: 'forwards' });
+    this.anim = this.el.animate([{ transform: `scaleX(${from})` }, { transform: `scaleX(${to})` }], { duration: Math.max(1, ms), fill: 'forwards' });
   },
-  start(model) { this.at = performance.now(); this.el.classList.add('on'); this.run(0, EDIT_MS[model] ?? 6000); },
-  retime(model) { const p = new DOMMatrix(getComputedStyle(this.el).transform).a; this.run(p, EDIT_MS[model] ?? 6000); },
-  hide() { this.el.classList.remove('on'); },
+  start(model) { this.at = performance.now(); this.run(1, 0, EDIT_MS[model] ?? 6000); },
+  dark() { return new DOMMatrix(getComputedStyle(this.el).transform).a; },
+  retime(model) { this.run(this.dark(), 0, EDIT_MS[model] ?? 6000); },
+  reset() { this.run(this.dark(), 1, 400); }, // the photo came to nothing: dark again until the next one
 };
 async function requestEdit(cropC, signal, kind = 'capture') {
   if (debugOn) state.sent = { canvas: cropC, kind, at: performance.now() };
@@ -961,7 +959,7 @@ function failed(id, e) {
   // back off: 4 s, 8 s, 16 s … up to 2 min, or longer if the server asks (Retry-After)
   state.failures = (state.failures || 0) + 1;
   const wait = Math.max(Math.min(4000 * 2 ** (state.failures - 1), 120000), (e.retryAfter || 0) * 1000);
-  bar.hide();
+  bar.reset();
   state.phase = 'error'; state.message = `edit failed: ${e.message} (retrying in ${Math.round(wait / 1000)} s)`; console.error(e);
   state.retryAt = performance.now() + wait; // also holds off auto-capture for the next person
   setTimeout(() => { if (state.phase === 'error') state.phase = 'idle'; }, wait);
@@ -1028,7 +1026,7 @@ async function earlyCapture() {
     }
     if (!inside) {
       console.info('early capture discarded:', lm ? 'face not inside the guessed crop' : 'no face');
-      ac.abort(); bar.hide();
+      ac.abort(); bar.reset();
       if (id === state.genId) state.phase = 'idle';
       return;
     }
@@ -1087,31 +1085,40 @@ function reset() {
 
 // &detdrop=1 (demo): the detector loses the face 60% of the time while a hand is in front, in bursts, as it does on a
 // real half-covered face.
-const detDrop = demo && params.get('detdrop') === '1';
+// test: the detector drops out in bursts once something covers the face (1), or is there for 0.15 s of every second (fast)
+const detDrop = demo && params.get('detdrop');
+const dropped = (t) => detDrop === 'fast' ? t % 1000 > 150 : detDrop && tracker.rigid && Math.floor(t / 33) % 35 < 21;
+const HOLD_MS = +(params.get('hold') ?? 1500);
 function update(result, t) {
   let lm = result?.faceLandmarks?.[0];
-  if (detDrop && tracker.rigid && Math.floor(t / 33) % 35 < 21) lm = null;
+  if (dropped(t)) lm = null;
   if (lm) state.lastSeen = t;
+  // As long as the head lock's patches keep matching, the head is right there, detected or not.
+  if (tracker.rigid && tracker.rigidOk) state.lockedAt = t;
   // A hand over the face often makes the detector lose it. If the eye band was covered just before, keep this
   // person's generated image for longer instead of paying for a new one when the hand comes down.
   const grace = state.occludedAt > state.lastSeen - 1500 ? 10000 : 2000;
   const gone = t - Math.max(state.lastSeen, state.lockedAt) > grace;
   if (gone && state.phase !== 'idle' && state.phase !== 'loading') reset();
   if (!lm) {
-    state.steadySince = 0; state.unsure = false;
-    // Brief detector dropouts (motion blur) are bridged by optical flow alone for up to ~0.3 s. A palm over one
-    // eye makes the detector drop out for longer, so with a hand in view the bridge stretches to 0.7 s (covered
-    // points are left out of the flow fit). Longer pure-flow bridges drift badly once too little face is visible.
-    // While the rigid head model holds (enough of the head visible and agreeing), it carries on for longer: its
-    // pose comes from the whole visible head, not from a few points next to the hand.
-    // As long as its patches keep matching there is no limit: the head is right there.
-    if (tracker.rigid && tracker.rigidOk) state.lockedAt = t;
-    const bridge = state.occludedAt > state.lastSeen - 500 ? 700 : 300;
-    if (tracker.pts && (t - state.lastSeen < bridge || t - state.lockedAt < 3000)) return trackLive(null, t);
+    state.steadySince = 0;
+    // No face in this frame, but it was there a moment ago, so it still is: the eyes stay on. The head lock follows it
+    // (or holds still), and without one, optical flow bridges the first 0.3 s (0.7 s with a hand in view; it drifts
+    // after that) and then the eyes stay where they are. Every sighting starts the clock again, so a detector that
+    // flickers can't make the eyes flicker. Only after HOLD_MS with no sign of the face do they fade out.
+    const since = t - Math.max(state.lastSeen, state.lockedAt);
+    state.unsure = since > HOLD_MS;
+    if (tracker.pts && since < HOLD_MS + 300) {
+      const bridge = state.occludedAt > state.lastSeen - 500 ? 700 : 300;
+      if (tracker.rigid || (tracker.rigidOn && tracker.refs.length) || t - state.lastSeen < bridge) return trackLive(null, t);
+      tracker.pyr = null; // start over from the detector when it's back
+      return livePts;
+    }
     tracker.reset();
-    if (state.phase === 'ready' && state.amount > 0) state.amount = 0; // fade back in when the face returns
+    state.sure = 0; // fade back in when the face returns
     return null;
   }
+  state.unsure = false;
 
   if (state.phase === 'idle' || state.phase === 'watching') {
     const { iod, yaw } = faceMetrics(lm);
@@ -1287,7 +1294,7 @@ async function setupUI() {
 //   err:    RMS error after removing each point's constant offset, px
 const bench = params.has('bench') ? { k: 0, warm: 20, N: +params.get('bench') || 300, L0: null, prevTruth: null, sets: {} } : null;
 function benchStep(lm, t) {
-  if (detDrop && tracker.rigid && Math.floor(t / 33) % 35 < 21) lm = null;
+  if (dropped(t)) lm = null;
   const T = demoTransform(t);
   const truth = new Float32Array(STABLE.length * 2);
   const R = demoRot(T);

@@ -323,12 +323,12 @@ export class FusedTracker {
     this.badDet = 0; this.maxRms = 3.5; this.maxRes = 15; this.refreshRms = 2; this.refreshAngle = 0.1; this.reanchorPx = 8; this.warpKey = true;
     this.mIdx = new Int32Array(3 * n); this.mXY = new Float32Array(6 * n); this.mW = new Float32Array(3 * n); this.mT = new Uint8Array(3 * n);
     this.visible = new Int8Array(n); this.lost = 0; this.farDet = 0; this.chained = 0; this.home = null; this.source = '';
-    this.poseVel = null; this.coast = 0; this.unsure = false; this.peakSpeed = 0;
+    this.poseVel = null; this.coast = 0;
     this.stats = {};
   }
   // The reference shapes survive a reset: it is (almost always) the same head, and entering rigid mode aligns
   // the reference to wherever the head is now.
-  reset() { this.pts = null; this.pyr = null; this.rigid = false; this.rigidOk = false; this.head.valid = false; this.key = this.home = null; this.unsure = false; }
+  reset() { this.pts = null; this.pyr = null; this.rigid = false; this.rigidOk = false; this.head.valid = false; this.key = this.home = null; }
 
   // ctx: 2D context holding the current frame. det: detected points (frame px, n of them) or null.
   // ref3d: {xy, z} for all nRef reference points from the detector (frame px), or null.
@@ -393,8 +393,6 @@ export class FusedTracker {
       // head velocity so far: the mean motion of the tracked points over the last frame
       let vx = 0, vy = 0; for (let i = 0; i < n; i++) { vx += this.vel[2 * i]; vy += this.vel[2 * i + 1]; }
       this.poseVel = [vx / n, vy / n];
-      // too little history (the tracker just restarted): assume the head is moving
-      this.peakSpeed = this.age < 10 ? Infinity : Math.hypot(vx / n, vy / n);
       // keyframe: the previous frame, with points that were already covered left out. Patch positions come from
       // the aligned model, not this.pts: right after a restart those are raw detections, guesses near the hand.
       this.key = this.pyr; this.keySkip.set(this.ignore);
@@ -516,8 +514,6 @@ export class FusedTracker {
     };
     if (ok) {
       this.poseVel = [hd.t[0] - t0[0], hd.t[1] - t0[1]]; this.coast = 0; this.lost = 0;
-      // recent peak head speed (decays over ~1 s): a shaking head is momentarily still at every turnaround
-      this.peakSpeed = Math.max(Math.hypot(this.poseVel[0], this.poseVel[1]), this.peakSpeed * 0.93);
     } else {
       this.lost++;
       restore();
@@ -547,9 +543,6 @@ export class FusedTracker {
     }
     this.stats.inliers = hd.inliers; this.stats.rms = hd.rms; this.stats.measurements = m; this.stats.source = source;
     this.rigidOk = ok && this.chained < 30; this.source = source;
-    // Unsure = the pose has only been extrapolated for a while and is probably wrong by now: the head was moving
-    // (holding a still head's pose is accurate), or there has been no usable information for two seconds.
-    this.unsure = this.coast > (this.peakSpeed > 1.5 ? 8 : 60);
     for (let i = 0; i < n; i++) {
       const px = this.pts[2 * i], py = this.pts[2 * i + 1];
       hd.project(i, this.pts, 2 * i);

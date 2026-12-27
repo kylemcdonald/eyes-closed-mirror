@@ -22,10 +22,10 @@
     box-shadow: 0 0 14px rgba(0,0,0,.25), inset 0 0 14px rgba(0,0,0,.15);
     opacity: 0; transition: opacity .4s; pointer-events: none; }
   body.loading #spinner { opacity: 1; }
-  /* loading bar: the whole page fills from left to right in the time an edit usually takes (see `bar` in mirror.js) */
-  #bar { position: fixed; inset: 0; background: rgba(244,241,234,.22); transform: scaleX(0); transform-origin: 0 50%; opacity: 0;
+  /* loading bar: the page starts out dark, and is uncovered from left to right in the time an edit usually takes (see `bar` in mirror.js) */
+  #bar { position: fixed; inset: 0; background: rgba(0,0,0,.6); transform-origin: 100% 50%; opacity: 0;
     transition: opacity .5s; pointer-events: none; }
-  body.loading #bar.on { opacity: 1; }
+  body.loading #bar { opacity: 1; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { #spinner { animation-duration: 2.4s; } #out { transition: none; } }
   #error { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: calc(100vw - 48px); padding: 10px 14px;

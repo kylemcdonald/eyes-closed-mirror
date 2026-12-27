@@ -6,10 +6,11 @@
 //   - allowlisted models only
 //   - JPEG bodies under 3 MB only
 //   - per-IP rate limit (Workers rate limiting binding)
-//   - global daily cap (Durable Object counter, DAILY_LIMIT)
+// There is no cap on the total: spending is bounded only by the accounts' own limits at OpenAI and OpenRouter.
+// Edits are counted per day (Durable Object), for the archive's records.
 // Every request is archived to R2 (binding PAIRS): the crop, the edit, and a meta.json (see lib/archive.js).
 // The edit and the archive run under waitUntil, so a visitor who navigates away mid-edit still gets their
-// paid-for edit archived (and a failure still refunds the daily counter).
+// paid-for edit archived.
 import { editWithFallback, availableModels, DEFAULT_PROMPT, DEFAULT_MODEL, FALLBACK_MODEL } from '../lib/providers.js';
 import { newPair, finishMeta, visitorTag, promptId } from '../lib/archive.js';
 
@@ -49,21 +50,14 @@ export default {
       if (body.length > MAX_BYTES) return json({ error: 'image too large' }, 413);
       if (body.length < 1000 || body[0] !== 0xff || body[1] !== 0xd8) return json({ error: 'expected a JPEG' }, 415);
 
-      // global daily budget
-      const counter = env.USAGE.get(env.USAGE.idFromName('global'));
-      const { allowed, count, limit } = await (await counter.fetch('https://usage/take', {
-        method: 'POST', body: JSON.stringify({ limit: Number(env.DAILY_LIMIT || 300) }),
-      })).json();
-      if (!allowed) return json({ error: `daily limit reached (${limit}); back tomorrow` }, 429);
-
       const q = url.searchParams.get('model');
       const model = ALLOWED_MODELS.includes(q) ? q : ALLOWED_MODELS[0];
       const pair = newPair(model, url.searchParams.get('kind'));
       let onFallback; const fallback = new Promise((r) => { onFallback = r; });
       const edit = editWithFallback(model, body, DEFAULT_PROMPT, env, { timeoutMs: 60000, onModel: onFallback }).then((out) => ({ out }), (err) => ({ err }));
       ctx.waitUntil(edit.then(async ({ out, err }) => {
-        // failed edits don't spend the daily budget
-        if (err) await counter.fetch('https://usage/refund', { method: 'POST', body: '{}' }).catch(() => {});
+        // only for the record, so it neither delays an edit nor stops one if it fails
+        const count = err ? null : await countEdit(env).catch(() => null);
         const meta = finishMeta(pair.meta, body, out, err);
         Object.assign(meta, {
           visitor: await visitorTag(ip, meta.time.slice(0, 10), env.VISITOR_SALT || env.OPENAI_API_KEY),
@@ -89,7 +83,7 @@ export default {
         return new Response(out.data, {
           headers: {
             'Content-Type': out.mime, 'Cache-Control': 'no-store',
-            'X-Model': out.model, 'X-Api-Ms': String(out.ms), 'X-Usage-Today': String(count),
+            'X-Model': out.model, 'X-Api-Ms': String(out.ms),
           },
         });
       }
@@ -115,22 +109,18 @@ async function archive(env, dir, input, output, meta) {
   await env.PAIRS.put(`pairs/${dir}/meta.json`, JSON.stringify(meta), { httpMetadata: { contentType: 'application/json' } });
 }
 
-// One instance (idFromName('global')) counts edits per UTC day.
+const countEdit = async (env) =>
+  (await (await env.USAGE.get(env.USAGE.idFromName('global')).fetch('https://usage/count', { method: 'POST' })).json()).count;
+
+// One instance (idFromName('global')) counts successful edits per UTC day.
 export class UsageCounter {
   constructor(state) { this.state = state; }
-  async fetch(req) {
-    const { limit } = await req.json();
+  async fetch() {
     const day = new Date().toISOString().slice(0, 10);
     const rec = (await this.state.storage.get('usage')) || { day, count: 0 };
     if (rec.day !== day) { rec.day = day; rec.count = 0; }
-    if (new URL(req.url).pathname === '/refund') {
-      rec.count = Math.max(0, rec.count - 1);
-      await this.state.storage.put('usage', rec);
-      return Response.json({ count: rec.count });
-    }
-    if (rec.count >= limit) return Response.json({ allowed: false, count: rec.count, limit });
     rec.count++;
     await this.state.storage.put('usage', rec);
-    return Response.json({ allowed: true, count: rec.count, limit });
+    return Response.json({ count: rec.count });
   }
 }
