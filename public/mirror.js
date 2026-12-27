@@ -16,6 +16,7 @@ const $ = (s) => document.querySelector(s);
 const params = new URLSearchParams(location.search);
 const debugOn = params.has('debug') && !['false', '0'].includes(params.get('debug')); // ?debug=true: see debug.js
 let dbg = null;
+let trace = null, nextCapture = 'initial';
 const demo = params.get('demo'); // e.g. ?demo=synthetic-1 uses a test face instead of the camera
 const settings = {
   model: params.get('model') || localStorage.getItem('ecm.model') || 'gpt-image-2.6-flare@low-816',
@@ -138,6 +139,7 @@ function grabFrame(t) {
   // phones rotate: the stream switches between landscape and portrait sizes
   if (video.videoWidth && (video.videoWidth !== W || video.videoHeight !== H)) {
     W = video.videoWidth; H = video.videoHeight;
+    trace?.note('resize', { width: W, height: H });
     resizeTargets(); resetFilters();
   }
   const fresh = 'requestVideoFrameCallback' in video ? newVideoFrame : video.currentTime !== lastVideoTime;
@@ -660,7 +662,7 @@ const occ = {
 async function loadOcclusion() {
   if (occ.seg || occ.loading || !settings.occlusion) return;
   occ.loading = true;
-  try { occ.seg = await createSegmenter(); } catch (e) { console.warn('occlusion segmenter unavailable', e); }
+  try { occ.seg = await createSegmenter(); } catch (e) { trace?.note('segmenter-error'); console.warn('occlusion segmenter unavailable', e); }
   occ.loading = false;
 }
 // Segment the square (x, y, s) in frame px. Its result keeps its own rect, so it stays registered when reused later.
@@ -960,7 +962,7 @@ const bar = {
   },
   finish() { this.play([[0, 0], [220, 1]]); },
 };
-async function requestEdit(cropC, id) {
+async function requestEdit(cropC, id, ticket) {
   if (debugOn) state.sent = { canvas: cropC, kind: 'capture', at: performance.now() };
   bar.edit(settings.model);
   console.info(`photo taken ${Math.round(performance.now() - begunAt)} ms after ${demo ? 'start' : 'BEGIN'}`);
@@ -972,7 +974,13 @@ async function requestEdit(cropC, id) {
   }
   const jpeg = await new Promise((res) => cropC.toBlob(res, 'image/jpeg', 0.9));
   if (id !== state.genId) return;
-  const r = await fetch(`/api/edit?model=${encodeURIComponent(settings.model)}&kind=capture`, { method: 'POST', body: jpeg });
+  if (ticket) ticket.stage = 'request';
+  const headers = ticket ? { 'X-Mirror-Trace': ticket.tag } : {};
+  const r = await fetch(`/api/edit?model=${encodeURIComponent(settings.model)}&kind=capture`, { method: 'POST', body: jpeg, headers });
+  if (ticket) {
+    ticket.edit = r.headers.get('X-Edit-Id') || undefined;
+    trace.note('response', { status: r.status }, ticket);
+  }
   if (!r.ok) {
     const err = new Error((await r.json().catch(() => ({}))).error || r.statusText);
     err.retryAfter = Number(r.headers.get('Retry-After')) || 0;
@@ -980,7 +988,10 @@ async function requestEdit(cropC, id) {
   }
   const model = r.headers.get('X-Model') || settings.model;
   if (id === state.genId && model !== settings.model) bar.edit(model); // rate limited: a slower model has taken over, its picture is on the way
-  return { blob: await r.blob(), apiMs: Number(r.headers.get('X-Api-Ms')) || null, model };
+  if (ticket) ticket.stage = 'body';
+  const blob = await r.blob();
+  trace?.note('body', { bytes: blob.size }, ticket);
+  return { blob, apiMs: Number(r.headers.get('X-Api-Ms')) || null, model };
 }
 // The cached demo output is an edit of the whole test image, so its reference points come from that image.
 function demoCapturePts() {
@@ -990,6 +1001,7 @@ function demoCapturePts() {
 
 function failed(id, e) {
   if (id !== state.genId || e.name === 'AbortError') return;
+  nextCapture = 'retry';
   // back off: 4 s, 8 s, 16 s … up to 2 min, or longer if the server asks (Retry-After)
   state.failures = (state.failures || 0) + 1;
   const wait = Math.max(Math.min(4000 * 2 ** (state.failures - 1), 120000), (e.retryAfter || 0) * 1000);
@@ -998,7 +1010,7 @@ function failed(id, e) {
   setTimeout(() => { if (state.phase === 'error') state.phase = 'idle'; }, wait);
 }
 
-async function capture(result) {
+async function capture(result, cause = 'manual') {
   const lm = result?.faceLandmarks?.[0];
   if (!imageLM || !lm || state.phase === 'generating') return;
   // The manual shutter also requires a valid pose. Benchmarks install an
@@ -1006,16 +1018,17 @@ async function capture(result) {
   if (!bench && captureHint(faceMetrics(lm))) return;
   guideCapture('');
   const id = ++state.genId;
+  const ticket = trace?.begin(cause, W, H);
   const crop = faceCrop(lm);
   const c = cropCanvas(frameSource, crop);
   const capturePts = demo ? null : cropPts(lm, crop);
   state.phase = 'generating'; state.message = `sending to ${settings.model}…`;
   const t0 = performance.now();
   try {
-    const edit = await requestEdit(c, id);
-    if (id !== state.genId) return; // person left while we were waiting
-    await applyEdit(edit.blob, capturePts || demoCapturePts(), t0, edit.apiMs, edit.model, demo ? demoImg : c);
-  } catch (e) { failed(id, e); }
+    const edit = await requestEdit(c, id, ticket);
+    if (id !== state.genId) { trace?.note('discarded', {}, ticket); return; }
+    await applyEdit(edit.blob, capturePts || demoCapturePts(), t0, edit.apiMs, edit.model, demo ? demoImg : c, ticket);
+  } catch (e) { trace?.error(e, ticket); failed(id, e); }
 }
 
 function editPyramid(image) {
@@ -1027,9 +1040,11 @@ function editPyramid(image) {
 }
 
 // Install a generated image: landmarks in it, mesh, texture.
-async function applyEdit(blob, capturePts, t0, apiMs, model = settings.model, original) {
+async function applyEdit(blob, capturePts, t0, apiMs, model = settings.model, original, ticket) {
   state.failures = 0;
+  if (ticket) ticket.stage = 'decode';
   const bmp = await createImageBitmap(blob);
+  if (ticket) ticket.stage = 'landmarks';
   const det = imageLM.detect(bmp);
   const genLm = det.faceLandmarks?.[0];
   depth.normal = [0, 0];
@@ -1057,6 +1072,7 @@ async function applyEdit(blob, capturePts, t0, apiMs, model = settings.model, or
     }
   }
 
+  if (ticket) ticket.stage = 'texture';
   gl.bindTexture(gl.TEXTURE_2D, srcTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
   gl.bindBuffer(gl.ARRAY_BUFFER, warpTexBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(srcPts.flat()));
@@ -1073,9 +1089,13 @@ async function applyEdit(blob, capturePts, t0, apiMs, model = settings.model, or
   $('#thumb').src = state.thumb;
   state.phase = 'ready'; state.target = 1; state.message = '';
   if (!state.revealed) state.amount = 1; // still frosted: open straight onto closed eyes, no fade
+  trace?.installed({ detected: !!genLm, closed: closed == null ? undefined : Math.round(closed * 100),
+    drift: drift == null ? undefined : Math.round(drift * 1000), gl: gl.getError() });
 }
 
-function reset() {
+function reset(reason) {
+  nextCapture = reason === 'face-return' ? reason : 'reset';
+  trace?.note('reset', { cause: nextCapture });
   if (state.phase === 'generating' || state.phase === 'ready') bar.wait();
   state.genId++; state.target = 0; state.phase = 'idle'; state.steadySince = 0; resetFilters();
 }
@@ -1097,7 +1117,7 @@ function update(result, t) {
   // person's generated image for longer instead of paying for a new one when the hand comes down.
   const grace = state.occludedAt > state.lastSeen - 1500 ? 10000 : 2000;
   const gone = t - Math.max(state.lastSeen, state.lockedAt) > grace;
-  if (gone && state.phase !== 'idle' && state.phase !== 'loading') reset();
+  if (gone && state.phase !== 'idle' && state.phase !== 'loading') reset('face-return');
   if (!lm) {
     state.steadySince = 0;
     if (!state.revealed && settings.auto && (state.phase === 'idle' || state.phase === 'watching')) {
@@ -1108,6 +1128,7 @@ function update(result, t) {
     // after that) and then the eyes stay where they are. Every sighting starts the clock again, so a detector that
     // flickers can't make the eyes flicker. Only after HOLD_MS with no sign of the face do they fade out.
     const since = t - Math.max(state.lastSeen, state.lockedAt);
+    if (!state.unsure && since > HOLD_MS && state.phase === 'ready') trace?.note('tracking-lost');
     state.unsure = since > HOLD_MS;
     // Fading the overlay and forgetting the reference have different
     // lifetimes. While hands remain in view keep matching the clean face,
@@ -1123,6 +1144,7 @@ function update(result, t) {
     state.sure = 0; // fade back in when the face returns
     return null;
   }
+  if (state.unsure && state.phase === 'ready') trace?.note('tracking-back');
   state.unsure = false;
 
   if (state.phase === 'idle' || state.phase === 'watching') {
@@ -1141,7 +1163,7 @@ function update(result, t) {
       else {
         if (!state.steadySince) state.steadySince = t;
         const hold = first ? 250 : 700;
-        if (t - state.steadySince >= hold && exposure.settled && performance.now() >= (state.retryAt || 0)) capture(result);
+        if (t - state.steadySince >= hold && exposure.settled && performance.now() >= (state.retryAt || 0)) capture(result, nextCapture);
       }
     }
   }
@@ -1179,6 +1201,7 @@ function maybeReveal(active) {
     bar.finish();
     state.revealed = true;
     document.body.classList.remove('loading');
+    trace?.note('reveal', { active: !!active });
     console.info(`revealed ${Math.round(performance.now() - cameraAt)} ms after the camera opened (${state.phase === 'ready' ? 'eyes closed' : state.phase})`);
   }
 }
@@ -1411,6 +1434,7 @@ function loop(t) {
   }
   const active = displayed.active;
   maybeReveal(active);
+  if (redraw) trace?.frame(t, active, !!lastResult?.faceLandmarks?.length, gl, frameCtx, holeData, settings, occ);
   if (dbg) dbg.frame({ pts: pts && projected, fresh, active, t, redraw });
   else { drawOverlay(pts); drawHud(fps); }
   requestAnimationFrame(loop);
@@ -1451,6 +1475,9 @@ function showError(msg) {
     W = 1280; H = 720;            // until the camera says otherwise
     if (await window.asked) setupGL(); // the about card is up: get everything ready behind it
     await window.begun;           // camera already allowed, or BEGIN pressed on the about card (see index.html)
+    if (!demo) import('./diagnostics.js').then(({ startTrace }) => {
+      trace = startTrace(state, canvas, phone);
+    }).catch(() => {}); // Optional. Camera startup must work if logging is unavailable.
     begunAt = performance.now();
     bar.wait();
     if (P) source = setupSource();
@@ -1458,6 +1485,7 @@ function showError(msg) {
     await source;
     if (canvas.width !== W || canvas.height !== H) resizeTargets();
     cameraAt = performance.now();
+    trace?.note('camera', { width: W, height: H });
     if (debugOn) {
       const { createDebug } = await import('./debug.js');
       dbg = createDebug({
@@ -1472,6 +1500,7 @@ function showError(msg) {
     await trackerReady;
     const trackerAt = performance.now();
     if (state.phase === 'loading') state.phase = 'idle';
+    trace?.note('tracker');
     if (!bench) loadOcclusion();
     console.info(`tracker ready ${Math.round(trackerAt - cameraAt)} ms after the camera opened`);
     if (demo) {
@@ -1491,6 +1520,7 @@ function showError(msg) {
     }
     window.__ecm = { state, settings, tracker, occ, depth, selfOccDiff }; // for debugging / automated screenshots
   } catch (e) {
+    trace?.error(e);
     console.error(e);
     showError(e.name === 'NotAllowedError' ? 'This mirror needs your camera. Allow camera access and reload.'
       : e.name === 'NotFoundError' ? 'No camera found.' : `Something went wrong: ${e.message}`);

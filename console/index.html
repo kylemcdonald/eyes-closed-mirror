@@ -80,7 +80,7 @@
   <div class="stats" id="stats"></div>
   <div class="controls">
     <select id="fSource"><option value="">all sources</option><option value="cloud">cloud</option><option value="local">local</option></select>
-    <select id="fStatus"><option value="">all results</option><option value="ok">edited</option><option value="error">failed</option><option value="aborted">abandoned</option></select>
+    <select id="fStatus"><option value="">all results</option><option value="ok">edited</option><option value="error">failed</option><option value="aborted">disconnected</option></select>
     <select id="fKind"><option value="">all captures</option><option value="early">early</option><option value="capture">normal</option></select>
     <input id="size" type="range" min="80" max="320" value="150" title="thumbnail size">
     <span id="syncState"></span>
@@ -105,7 +105,8 @@ const PAGE = 240;
 let all = [], view = [], shown = PAGE, current = -1, lastSync = null, cloud = false;
 
 const status = (p) => (p.status === 'error' ? 'error' : p.clientAborted ? 'aborted' : 'ok');
-const STATUS_LABEL = { ok: 'edited', error: 'failed', aborted: 'abandoned' };
+const STATUS_LABEL = { ok: 'edited', error: 'failed', aborted: 'disconnected' };
+const captureLabel = (p) => p.page && `page ${p.page.slice(0, 8)} · capture ${p.attempt} (${p.cause})`;
 const fmtTime = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const fmtDay = (iso) => new Date(iso).toLocaleDateString([], { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' });
 const secs = (ms) => (ms == null ? '' : (ms / 1000).toFixed(1) + ' s');
@@ -131,7 +132,7 @@ function render() {
     ['pairs', view.length],
     ['today', view.filter((p) => new Date(p.time).toDateString() === today).length],
     ['failed', view.filter((p) => status(p) === 'error').length],
-    ['abandoned', view.filter((p) => status(p) === 'aborted').length],
+    ['disconnected', view.filter((p) => status(p) === 'aborted').length],
     ['visitors', new Set(view.map((p) => p.visitor && p.time.slice(0, 10) + p.visitor).filter(Boolean)).size || '–'],
     ['median edit', apiMs.length ? secs(apiMs[apiMs.length >> 1]) : '–'],
   ].map(([k, v]) => `<span><b>${v}</b> ${k}</span>`).join('');
@@ -162,6 +163,7 @@ function render() {
       ${p.source === 'local' ? '<span class="chip">local</span>' : ''}
       ${p.country ? `<span>${esc(p.country)}</span>` : ''}
       ${p.visitor ? `<span class="vis" style="background:${visColor(p.visitor)}" title="visitor ${esc(p.visitor)} (same IP, same UTC day)"></span>` : ''}
+      ${p.page ? `<span>${esc(captureLabel(p))}</span>` : ''}
     </div></div>`;
   });
   html += '</div>';
@@ -181,7 +183,8 @@ function open(i) {
   if (i >= shown) { shown = i + 1; render(); }
   const p = view[i], st = status(p);
   $('lbTitle').textContent = `${fmtDay(p.time)} ${fmtTime(p.time)}`;
-  $('lbSub').textContent = [STATUS_LABEL[st], p.kind === 'early' ? 'early capture' : 'capture', secs(p.apiMs), p.model, p.source,
+  $('lbSub').textContent = [st === 'aborted' ? 'Browser disconnected during the edit' : STATUS_LABEL[st],
+    captureLabel(p) || (p.kind === 'early' ? 'early capture' : 'capture'), secs(p.apiMs), p.model, p.source,
     p.country, p.visitor && `visitor ${p.visitor}`, `${i + 1} / ${view.length}`].filter(Boolean).join(' · ');
   $('lbIn').src = `/pairs/${p.path}/in.jpg`;
   $('lbOut').hidden = !p.hasOut; $('lbNone').hidden = p.hasOut;

@@ -13,6 +13,7 @@
 // paid-for edit archived.
 import { editWithFallback, availableModels, DEFAULT_PROMPT, DEFAULT_MODEL, FALLBACK_MODEL } from '../lib/providers.js';
 import { newPair, finishMeta, visitorTag, promptId } from '../lib/archive.js';
+import { captureTag, parseDiagnostics } from '../lib/diagnostics.js';
 
 const ALLOWED_MODELS = [DEFAULT_MODEL, FALLBACK_MODEL];
 const MAX_BYTES = 3 * 1024 * 1024;
@@ -34,6 +35,24 @@ export default {
       return json({ models: availableModels(env, ALLOWED_MODELS), prompt: DEFAULT_PROMPT });
     }
 
+    if (url.pathname === '/api/diagnostics') {
+      if (req.method !== 'POST') return new Response(null, { status: 405 });
+      if (req.headers.get('origin') !== url.origin ||
+          req.headers.get('content-type')?.split(';')[0] !== 'application/json') {
+        return new Response(null, { status: 403 });
+      }
+      const size = Number(req.headers.get('content-length'));
+      if (!(size > 0 && size <= 4096)) return new Response(null, { status: 413 });
+      const key = req.headers.get('cf-connecting-ip') || 'unknown';
+      if (env.DIAGNOSTIC_LIMITER && !(await env.DIAGNOSTIC_LIMITER.limit({ key })).success) {
+        return new Response(null, { status: 429 });
+      }
+      const report = parseDiagnostics(await req.json().catch(() => null));
+      if (!report) return new Response(null, { status: 400 });
+      for (const event of report.events) console.log({ message: 'mirror.browser', page: report.page, ...event });
+      return new Response(null, { status: 204 });
+    }
+
     if (url.pathname === '/api/edit') {
       if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
       if (!env.OPENAI_API_KEY) return json({ error: 'server not configured' }, 503);
@@ -53,6 +72,10 @@ export default {
       const q = url.searchParams.get('model');
       const model = ALLOWED_MODELS.includes(q) ? q : ALLOWED_MODELS[0];
       const pair = newPair(model, url.searchParams.get('kind'));
+      const tag = captureTag(req.headers.get('x-mirror-trace'));
+      Object.assign(pair.meta, tag);
+      if (tag.page) console.log({ message: 'mirror.edit', edit: pair.meta.id, ...tag });
+      const editHeaders = { 'Cache-Control': 'no-store', 'X-Edit-Id': pair.meta.id };
       let onFallback; const fallback = new Promise((r) => { onFallback = r; });
       const edit = editWithFallback(model, body, DEFAULT_PROMPT, env, { timeoutMs: 60000, onModel: onFallback }).then((out) => ({ out }), (err) => ({ err }));
       ctx.waitUntil(edit.then(async ({ out, err }) => {
@@ -76,13 +99,13 @@ export default {
           if (err) { console.error('fallback edit failed', first, err.message); await writable.abort(err); return; }
           const w = writable.getWriter(); await w.write(out.data); await w.close();
         }).catch(() => {}));
-        return new Response(readable, { headers: { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Model': first } });
+        return new Response(readable, { headers: { ...editHeaders, 'Content-Type': 'application/octet-stream', 'X-Model': first } });
       }
       const { out, err } = first;
       if (out) {
         return new Response(out.data, {
           headers: {
-            'Content-Type': out.mime, 'Cache-Control': 'no-store',
+            ...editHeaders, 'Content-Type': out.mime,
             'X-Model': out.model, 'X-Api-Ms': String(out.ms),
           },
         });
@@ -90,9 +113,9 @@ export default {
       console.error('edit failed', model, err.message);
       // upstream key/billing problems: tell clients to back off for a while (no details leaked)
       if (/(openai|openrouter) (401|402|403|429)|api key|quota|billing/i.test(err.message)) {
-        return json({ error: 'service temporarily unavailable' }, 503, { 'Retry-After': '300' });
+        return json({ error: 'service temporarily unavailable' }, 503, { ...editHeaders, 'Retry-After': '300' });
       }
-      return json({ error: 'image edit failed' }, 502);
+      return json({ error: 'image edit failed' }, 502, editHeaders);
     }
 
     return env.ASSETS.fetch(req);

@@ -10,6 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { editWithFallback, availableModels, DEFAULT_PROMPT, DEFAULT_MODEL } from './providers.mjs';
 import { newPair, finishMeta, promptId } from './lib/archive.js';
+import { captureTag, parseDiagnostics } from './lib/diagnostics.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -56,6 +57,14 @@ async function handler(req, res) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ models: availableModels(), prompt: DEFAULT_PROMPT }));
     }
+    if (url.pathname === '/api/diagnostics' && req.method === 'POST') {
+      let report;
+      try { report = parseDiagnostics(JSON.parse(await readBody(req, 4096))); }
+      catch {} // Do not pass a malformed diagnostic body to the error logger.
+      if (report) console.log('[browser]', JSON.stringify(report));
+      res.writeHead(report ? 204 : 400);
+      return res.end();
+    }
     if (url.pathname === '/api/edit' && req.method === 'POST') {
       const model = url.searchParams.get('model') || DEFAULT_MODEL;
       if (!availableModels().some((m) => m.id === model)) {
@@ -66,6 +75,8 @@ async function handler(req, res) {
       const jpeg = await readBody(req);
       const t0 = Date.now();
       const pair = newPair(model, url.searchParams.get('kind'));
+      Object.assign(pair.meta, captureTag(req.headers['x-mirror-trace']));
+      res.setHeader('X-Edit-Id', pair.meta.id);
       let out, err, gone = false;
       res.on('close', () => { if (!res.writableEnded) gone = true; }); // the browser gave up (e.g. a discarded early capture)
       try { out = await editWithFallback(model, jpeg, prompt, { onModel: (id) => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Model': id }); res.flushHeaders(); } }); } catch (e) { err = e; }

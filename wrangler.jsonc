@@ -9,7 +9,8 @@
   "workers_dev": true, // keep the original *.workers.dev address working too
   "assets": { "directory": "./dist", "binding": "ASSETS", "run_worker_first": ["/"] },
   "ratelimits": [
-    { "name": "EDIT_LIMITER", "namespace_id": "8417", "simple": { "limit": 6, "period": 60 } }
+    { "name": "EDIT_LIMITER", "namespace_id": "8417", "simple": { "limit": 6, "period": 60 } },
+    { "name": "DIAGNOSTIC_LIMITER", "namespace_id": "8419", "simple": { "limit": 30, "period": 60 } }
   ],
   // every crop sent to the image model and the edit it returned (see lib/archive.js); browse with `npm run console`
   "r2_buckets": [{ "binding": "PAIRS", "bucket_name": "eyes-closed-mirror-pairs" }],
