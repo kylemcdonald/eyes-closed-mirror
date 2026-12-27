@@ -6,11 +6,14 @@ video at 60 fps: MediaPipe Face Landmarker + pyramidal Lucas-Kanade optical flow
 [FaceSubstitution](https://github.com/arturoc/FaceSubstitution) clone shader for blending. Hands in front of the eyes
 stay in front: a MediaPipe multiclass segmenter marks body skin over the eye region and the live frame is kept there.
 
-**Live:** https://eyes-closed-mirror.kcimc.workers.dev/ · [camera-free demo](https://eyes-closed-mirror.kcimc.workers.dev/?demo=synthetic-1)
+**Live:** https://eyes-closed.kylemcdonald.net/ · [camera-free demo](https://eyes-closed.kylemcdonald.net/?demo=synthetic-1)
 
 ### Startup
 
-The camera feed appears immediately, frosted, with a spinner. Everything else runs in parallel: the face tracker
+If the browser hasn't already granted camera access, the about card is shown first and the camera opens when the
+visitor presses **BEGIN** (the tracker downloads meanwhile). Otherwise the mirror opens directly.
+
+The camera feed appears frosted, with a spinner. Everything else runs in parallel: the face tracker
 downloads while the camera opens, and the first settled frame (centre crop, or the browser's `FaceDetector` box where
 available) is sent for editing before the tracker is ready. When the tracker arrives it checks that the eye region
 really was inside that crop; if so, the mirror unfrosts straight onto closed eyes. If not, the speculative edit is
@@ -86,8 +89,8 @@ python3 bench/make-hands.py left_hands.jpg   # hand cutouts from MediaPipe's tes
 node bench/bench.mjs 3 [re]  # latency benchmark, optional model-id regex
 ```
 
-The **?** button (top right) opens the credits card: title, artist, a note on the testing-only photo archive with a
-removal contact.
+The **?** button (top right) opens the credits card: title, artist, a note on the photo archive with a
+removal contact. The same card, with a BEGIN button, is the intro for visitors who haven't allowed the camera yet.
 
 Mirror controls are hidden by default: **double-tap** (or press `h`) to show them, `?ui=1` to start with them shown.
 Keys: space = capture now, r = reset, d = cycle debug view (`?view=occlusion` shows the hand mask), f = fullscreen.

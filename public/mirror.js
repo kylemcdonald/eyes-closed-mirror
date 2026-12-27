@@ -29,7 +29,7 @@ const settings = {
   smooth: +(params.get('smooth') ?? 0),
   occlusion: params.get('occlusion') !== '0',
 };
-// The tracker starts downloading right away, in parallel with the camera permission prompt.
+// The tracker starts downloading right away, in parallel with the about card and the camera permission prompt.
 let imageLM = null, videoLM = null;
 const trackerReady = createLandmarker('IMAGE').then((l) => { imageLM = l; return l; });
 trackerReady.catch(() => {});
@@ -1053,7 +1053,7 @@ function showAbout(show) {
 }
 $('#info').onclick = () => showAbout(true);
 $('#about .close').onclick = () => showAbout(false);
-$('#about').onclick = (e) => { if (!e.target.closest('.card')) showAbout(false); };
+$('#about').onclick = (e) => { if (!e.target.closest('.card') && !document.body.classList.contains('intro')) showAbout(false); };
 function toggleUI(show = !settings.hud) { settings.hud = show; $('#panel').hidden = !show; }
 // double-tap anywhere (touch or mouse) toggles the settings
 let lastTap = 0;
@@ -1235,6 +1235,7 @@ function showError(msg) {
 
 (async function main() {
   try {
+    await window.begun;           // camera already allowed, or BEGIN pressed on the about card (see index.html)
     await setupSource();          // the tracker is already downloading (started at module load)
     cameraAt = performance.now();
     setupGL();
