@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MODELS, DEFAULT_PROMPT, editImage } from '../providers.mjs';
+import { MODELS, KEY_NAME, DEFAULT_PROMPT, editImage } from '../providers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runs = Number(process.argv[2] || 3);
@@ -22,7 +22,7 @@ async function benchModel(id) {
   const m = MODELS[id];
   const entry = { label: m.label, vendor: m.vendor, provider: m.provider, trials: [], status: 'ok' };
   results.models[id] = entry;
-  const keyOk = m.provider === 'openai' ? process.env.OPENAI_API_KEY : process.env.GEMINI_API_KEY;
+  const keyOk = process.env[KEY_NAME[m.provider]];
   if (!keyOk) { entry.status = 'no-key'; save(); return; }
   fs.mkdirSync(path.join(here, 'out', safe(id)), { recursive: true });
   for (let r = 0; r < runs; r++) {

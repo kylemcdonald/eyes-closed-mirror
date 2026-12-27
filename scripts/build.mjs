@@ -8,7 +8,7 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(root, 'dist');
 fs.rmSync(dist, { recursive: true, force: true });
 fs.cpSync(path.join(root, 'public'), dist, { recursive: true });
-for (const p of ['faces', 'hands', 'out/gpt-image-2.6-flare_low']) {
+for (const p of ['faces', 'hands', 'out/mai-image-2.7-flash']) {
   fs.cpSync(path.join(root, 'bench', p), path.join(dist, 'bench', p), { recursive: true });
 }
 console.log('built', dist);

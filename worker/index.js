@@ -1,5 +1,5 @@
-// Cloudflare Worker: serves the static site (dist/) and proxies /api/edit to OpenAI.
-// The OpenAI key is a Worker secret (`wrangler secret put OPENAI_API_KEY`); it never reaches the browser.
+// Cloudflare Worker: serves the static site (dist/) and proxies /api/edit to the image model (OpenRouter).
+// The key is a Worker secret (`wrangler secret put OPENROUTER_API_KEY`); it never reaches the browser.
 // Because this endpoint spends money, it is deliberately narrow:
 //   - fixed server-side prompt (clients can't use it as a general image editor)
 //   - allowlisted models only
@@ -12,7 +12,7 @@
 import { editImage, availableModels, DEFAULT_PROMPT } from '../lib/providers.js';
 import { newPair, finishMeta, visitorTag, promptId } from '../lib/archive.js';
 
-const ALLOWED_MODELS = ['gpt-image-2.6-flare@low-816', 'gpt-image-2.6-flare@low'];
+const ALLOWED_MODELS = ['mai-image-2.7-flash'];
 const MAX_BYTES = 3 * 1024 * 1024;
 
 const json = (body, status = 200, headers = {}) =>
@@ -34,7 +34,7 @@ export default {
 
     if (url.pathname === '/api/edit') {
       if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
-      if (!env.OPENAI_API_KEY) return json({ error: 'server not configured' }, 503);
+      if (!env.OPENROUTER_API_KEY) return json({ error: 'server not configured' }, 503);
 
       const ip = req.headers.get('cf-connecting-ip') || 'unknown';
       if (env.EDIT_LIMITER) {
@@ -82,7 +82,7 @@ export default {
       }
       console.error('edit failed', model, err.message);
       // upstream key/billing problems: tell clients to back off for a while (no details leaked)
-      if (/openai (401|403|429)|api key|quota|billing/i.test(err.message)) {
+      if (/openrouter (401|402|403|429)|api key|quota|billing/i.test(err.message)) {
         return json({ error: 'service temporarily unavailable' }, 503, { 'Retry-After': '300' });
       }
       return json({ error: 'image edit failed' }, 502);
@@ -94,10 +94,10 @@ export default {
 
 async function archive(env, dir, input, output, meta) {
   if (!env.PAIRS) return;
-  const jpeg = { httpMetadata: { contentType: 'image/jpeg' } };
+  const type = (t) => ({ httpMetadata: { contentType: t } });
   await Promise.all([
-    env.PAIRS.put(`pairs/${dir}/in.jpg`, input, jpeg),
-    output && env.PAIRS.put(`pairs/${dir}/out.jpg`, output, jpeg),
+    env.PAIRS.put(`pairs/${dir}/in.jpg`, input, type('image/jpeg')),
+    output && env.PAIRS.put(`pairs/${dir}/out.jpg`, output, type(meta.outType || 'image/jpeg')),
   ]);
   await env.PAIRS.put(`pairs/${dir}/meta.json`, JSON.stringify(meta), { httpMetadata: { contentType: 'application/json' } });
 }

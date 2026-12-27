@@ -1,6 +1,6 @@
 {
-  "date": "2026-11-14T14:45:28.737Z",
-  "prompt": "Edit this photo so the person has their eyes gently closed, as if peacefully resting. Change only the eyelids. Keep everything else exactly identical: same face, identity, skin, expression, head pose, framing, lighting, colors, background and image size. Photorealistic.",
+  "date": "2026-12-27T06:55:41.627Z",
+  "prompt": "Edit this photo so the person has their eyes gently closed, as if peacefully resting. First, if a hand, fingers or any object is in front of the eyes or the area around them, remove it completely and paint in the face that is behind it, matching the rest of the face (glasses are not an obstruction: keep them). Then close both eyes by changing only the eyelids. Keep everything else exactly identical: same face, identity, skin, expression, head pose, framing, lighting, colors, background and image size. Photorealistic.",
   "faces": [
     "synthetic-1.jpg",
     "synthetic-2.jpg",
@@ -757,6 +757,86 @@
         "p50": 5635,
         "p90": 6150,
         "max": 6480,
+        "errors": 0
+      }
+    },
+    "mai-image-2.7-flash": {
+      "label": "MAI-Image-2.7 Flash",
+      "vendor": "Microsoft",
+      "provider": "openrouter",
+      "trials": [
+        {
+          "face": "synthetic-1.jpg",
+          "run": 0,
+          "t": "2026-12-27T06:55:41.628Z",
+          "ms": 9277,
+          "file": "out/mai-image-2.7-flash/synthetic-1-0.jpg",
+          "bytes": 1412955
+        },
+        {
+          "face": "synthetic-2.jpg",
+          "run": 0,
+          "t": "2026-12-27T06:55:50.907Z",
+          "ms": 9110,
+          "file": "out/mai-image-2.7-flash/synthetic-2-0.jpg",
+          "bytes": 1467253
+        },
+        {
+          "face": "synthetic-3.jpg",
+          "run": 0,
+          "t": "2026-12-27T06:56:00.018Z",
+          "ms": 9418,
+          "file": "out/mai-image-2.7-flash/synthetic-3-0.jpg",
+          "bytes": 1249463
+        },
+        {
+          "face": "synthetic-4.jpg",
+          "run": 0,
+          "t": "2026-12-27T06:56:09.436Z",
+          "ms": 8647,
+          "file": "out/mai-image-2.7-flash/synthetic-4-0.jpg",
+          "bytes": 1482112
+        },
+        {
+          "face": "synthetic-1.jpg",
+          "run": 1,
+          "t": "2026-12-27T06:56:18.084Z",
+          "ms": 9113,
+          "file": "out/mai-image-2.7-flash/synthetic-1-1.jpg",
+          "bytes": 1464272
+        },
+        {
+          "face": "synthetic-2.jpg",
+          "run": 1,
+          "t": "2026-12-27T06:56:27.198Z",
+          "ms": 8705,
+          "file": "out/mai-image-2.7-flash/synthetic-2-1.jpg",
+          "bytes": 1469021
+        },
+        {
+          "face": "synthetic-3.jpg",
+          "run": 1,
+          "t": "2026-12-27T06:56:35.903Z",
+          "ms": 8406,
+          "file": "out/mai-image-2.7-flash/synthetic-3-1.jpg",
+          "bytes": 1230262
+        },
+        {
+          "face": "synthetic-4.jpg",
+          "run": 1,
+          "t": "2026-12-27T06:56:44.310Z",
+          "ms": 9069,
+          "file": "out/mai-image-2.7-flash/synthetic-4-1.jpg",
+          "bytes": 1481312
+        }
+      ],
+      "status": "ok",
+      "stats": {
+        "n": 8,
+        "min": 8406,
+        "p50": 9110,
+        "p90": 9418,
+        "max": 9418,
         "errors": 0
       }
     }

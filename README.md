@@ -1,7 +1,7 @@
 # Eyes Closed Mirror
 
 A browser mirror that shows you yourself with your eyes closed. When a new face arrives, one frame is sent to a fast
-image-edit model (GPT Image 2.6 Flare, "close the eyes", ~5 s). The closed eyelids are then grafted back onto the live
+image-edit model (MAI-Image-2.7 Flash via OpenRouter, "close the eyes", ~9 s, ~1.3 cents). The closed eyelids are then grafted back onto the live
 video at 60 fps: MediaPipe Face Landmarker + pyramidal Lucas-Kanade optical flow for tracking, and a WebGL2 port of the
 [FaceSubstitution](https://github.com/arturoc/FaceSubstitution) clone shader for blending. Anything in front of the
 eyes stays in front: a MediaPipe multiclass segmenter labels the face skin, and the closed eyes are drawn only there.
@@ -17,18 +17,20 @@ The camera feed appears frosted, with a spinner. Everything else runs in paralle
 downloads while the camera opens, and the first settled frame (centre crop, or the browser's `FaceDetector` box where
 available) is sent for editing before the tracker is ready. When the tracker arrives it checks that the eye region
 really was inside that crop; if so, the mirror unfrosts straight onto closed eyes. If not, the speculative edit is
-dropped and the normal capture runs. On a 20 Mbps connection this cuts time-to-closed-eyes from ~8.8 s to ~5.7 s
-(`?early=0` turns it off for comparison). The 16 MB occlusion segmenter loads only after the mirror is open.
+dropped and the normal capture runs (`?early=0` turns it off for comparison). The 16 MB occlusion segmenter loads while
+the first edit is being made.
 
 ### Hand occlusion
 
 The closed eyes are drawn, and colours sampled for the blend, only on pixels labelled face skin, so hands, hair, glasses
 frames and objects all stay in front. Body skin + clothes (a hand or sleeve) separately tells the tracker which points
-are covered. The segmenter's crop is 1.6x the eye band's width: at the earlier 1.25x it couldn't see that a lone finger
-belongs to a hand and often called it face skin. In a static test (a pointing hand in each face's own skin colour, 5
-positions, 4 faces) the old crop and body-skin rule found 66% of the finger, in the worst case none; the new crop and
-face-skin rule find 97-99%. `&hand=point` shows that hand in the demo (`&occcrop=1.25` for the old crop). In the live
-benchmark precision and IoU now also count hair and glasses as "not hand", so recall is the number to compare.
+are covered. Two square crops around the eyes are segmented, taking turns frame by frame, and a pixel is kept live when
+either says it isn't face skin. The wide crop (3.2x the eye band's width) shows the model the whole hand and arm; without
+that it calls a finger face skin, above all when motion blurs it. The tight one (1.6x) keeps the edges sharp. On generated
+photos of people holding a finger over one eye, degraded with blur, motion and dim light, the tight crop alone finds 70% of
+the finger, the wide one 77%, both 83%. In the live benchmark (`&hand=point`, a pointing hand in the face's own skin colour)
+the finger found goes from 96.9-99.6% to 99.5-99.9%. `&occwide=0` turns the wide crop off, `&occboth=1` runs both every
+frame. Hair and glasses count as "not hand" there, so recall is the number to compare, not precision or IoU.
 
 `bench/occlusion.html` composites real hand photos onto the synthetic faces and scores occluder masks against the
 known hand, inside the eye region: multiclass segmenter (body skin + clothes) IoU 0.82 / recall 0.93 / no false
@@ -82,10 +84,18 @@ skin. Frontal faces lose ~0.3% of the band's blend weight, all at its outer, wei
 depth-only draw per frame. `&selfocc=0` turns it off, `&depthbias=0.03` changes the push-back; in the demo,
 `&motion=turn&turnyaw=0.5&demoz=1.8` turns a face that is deeper than the detector assumes, so the nose covers the far eye.
 
+## Debug page
+
+`?debug=true` shows the running mirror with everything it works from (`public/debug.js`, loaded only with the flag):
+overlays on the live picture (landmarks, mesh, optical flow, segmenter crops...), every compositing layer, both segmenter
+crops with their labels and scores, the flow keyframe, the photo sent and returned, time strips, all state, and an event
+log. Pause (`p`), step (`.`), and move the sliders to re-mask the frozen frame. Save snapshot (`s`) puts all of it in one
+PNG on your own device. Works with the demo too: `?demo=synthetic-1&hand=point&debug=true`.
+
 ## Run locally
 
 ```sh
-cp .env.example .env         # add OPENAI_API_KEY (GEMINI_API_KEY optional, for benchmarking)
+cp .env.example .env         # add OPENROUTER_API_KEY (OPENAI_API_KEY, GEMINI_API_KEY optional, for comparing models)
 node server.mjs              # http://localhost:8417/          the mirror
                              # http://localhost:8417/?demo=synthetic-1   no camera needed
                              # http://localhost:8417/?demo=synthetic-1&hand=open   with a moving hand in front
@@ -107,7 +117,7 @@ Tracking benchmark: `/?demo=synthetic-3&bench=300&motion=fast` (results in the c
 ## Deploy (Cloudflare Workers)
 
 ```sh
-wrangler secret put OPENAI_API_KEY   # stored encrypted by Cloudflare, never in the repo or the browser
+wrangler secret put OPENROUTER_API_KEY   # stored encrypted by Cloudflare, never in the repo or the browser
 npm run deploy                       # builds dist/ and deploys worker + static assets
 ```
 
@@ -135,11 +145,12 @@ minute while open. Click a pair to open it; arrows browse, F shows one big image
 
 ## Layout
 
-- `lib/providers.js`: model table and the OpenAI / Gemini edit calls (runtime agnostic; keys passed in)
+- `lib/providers.js`: model table and the OpenRouter / OpenAI / Gemini edit calls (runtime agnostic; keys passed in)
 - `providers.mjs`, `server.mjs`: local Node server (loads `.env`)
 - `worker/index.js`, `wrangler.jsonc`: Cloudflare deployment
 - `lib/archive.js`: pair ids and metadata for the edit archive; `console/`: the local archive viewer
 - `public/mirror.js`: capture state machine, mesh warp, masked blur, clone composite
+- `public/debug.js`: the debug page
 - `public/flow.js`: pyramidal Lucas-Kanade + fused optical-flow/detector tracker
 - `public/face.js`: MediaPipe loaders (face landmarker, occlusion segmenter) and the "stable" landmark sets (eyelids excluded)
 - `bench/`: latency benchmark + results, synthetic test faces, hand cutouts, occlusion comparison page

@@ -20,6 +20,6 @@ export function loadEnv() {
 }
 loadEnv();
 
-export const { MODELS, DEFAULT_PROMPT } = core;
+export const { MODELS, KEY_NAME, DEFAULT_PROMPT } = core;
 export const availableModels = () => core.availableModels(process.env);
 export const editImage = (id, jpeg, prompt = DEFAULT_PROMPT, opts) => core.editImage(id, jpeg, prompt, process.env, opts);

@@ -386,6 +386,10 @@ export class FusedTracker {
     } else {
       lucasKanade(this.pyr, cur, this.pts, n, this.vel, this.flow, this.q, this.r);
     }
+    if (this.debug) { // raw flow, before the fusion below overwrites it (debug page)
+      const from = this.rigid && this.key ? this.keyPts : this.pts;
+      this.raw = { from: from.slice(), prev: this.pts.slice(), to: this.flow.slice(), q: this.q.slice(), r: this.r.slice(), key: this.rigid && !!this.key };
+    }
     const t2 = performance.now();
 
     // 2. rigid mode while the face is partly covered
