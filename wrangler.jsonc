@@ -7,7 +7,7 @@
   "compatibility_flags": ["enable_request_signal"],
   "routes": [{ "pattern": "eyes-closed.kylemcdonald.net", "custom_domain": true }],
   "workers_dev": true, // keep the original *.workers.dev address working too
-  "assets": { "directory": "./dist", "binding": "ASSETS" },
+  "assets": { "directory": "./dist", "binding": "ASSETS", "run_worker_first": ["/"] },
   "vars": { "DAILY_LIMIT": "300" },
   "ratelimits": [
     { "name": "EDIT_LIMITER", "namespace_id": "8417", "simple": { "limit": 6, "period": 60 } }

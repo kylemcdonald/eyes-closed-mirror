@@ -22,6 +22,12 @@ export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
 
+    // Browsers only allow the camera on https. (cf-visitor is set by Cloudflare's edge, so `wrangler dev` is unaffected.)
+    if (req.headers.get('cf-visitor')?.includes('"scheme":"http"')) {
+      url.protocol = 'https:';
+      return Response.redirect(url.href, 301);
+    }
+
     if (url.pathname === '/api/models') {
       return json({ models: availableModels(env, ALLOWED_MODELS), prompt: DEFAULT_PROMPT });
     }
