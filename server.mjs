@@ -74,11 +74,11 @@ async function handler(req, res) {
       const prompt = req.headers['x-prompt'] ? decodeURIComponent(req.headers['x-prompt']) : DEFAULT_PROMPT;
       const jpeg = await readBody(req);
       const t0 = Date.now();
-      const pair = newPair(model, url.searchParams.get('kind'));
+      const pair = newPair(model, 'testing'); // development server
       Object.assign(pair.meta, captureTag(req.headers['x-mirror-trace']));
       res.setHeader('X-Edit-Id', pair.meta.id);
       let out, err, gone = false;
-      res.on('close', () => { if (!res.writableEnded) gone = true; }); // the browser gave up (e.g. a discarded early capture)
+      res.on('close', () => { if (!res.writableEnded) gone = true; });
       try { out = await editWithFallback(model, jpeg, prompt, { onModel: (id) => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Model': id }); res.flushHeaders(); } }); } catch (e) { err = e; }
       archive(pair.dir, jpeg, out?.data, { ...finishMeta(pair.meta, jpeg, out, err), source: 'local', promptId: await promptId(prompt), clientAborted: gone })
         .catch((e) => console.error('[archive]', e.message));

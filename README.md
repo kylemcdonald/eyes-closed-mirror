@@ -240,7 +240,7 @@ bounded only by the limits set on the OpenAI and OpenRouter accounts. A Durable 
 ## Edit archive
 
 Every crop sent to the image API is kept with the edit that came back (or the error), plus a small `meta.json`:
-time, model, early or normal capture, API time, token usage, country, whether the browser disconnected, and
+time, model, capture type, API time, token usage, country, whether the browser disconnected, and
 a visitor tag (a hash that groups one IP within one UTC day; the IP itself is not stored).
 
 - Live site: R2 bucket `eyes-closed-mirror-pairs` (`wrangler r2 bucket create eyes-closed-mirror-pairs` once).
@@ -254,6 +254,17 @@ npm run console              # http://localhost:8418/  browse the pairs (not dep
 The console mirrors the bucket into `data/pairs/cloud/` through the Cloudflare API (`CLOUDFLARE_API_TOKEN` and
 `CLOUDFLARE_ACCOUNT_ID` from the environment, the same credentials as wrangler) on load, on Sync, and every
 minute while open. Click a pair to open it; arrows browse, F shows one big image and Space swaps sent/returned.
+
+The viewer opens on **User-submitted**. Its counts and timing statistics follow the current filters.
+For analysis, request `/api/pairs?kind=user-submitted` on the private console. Omit the filter for all
+rows or use `?kind=testing` for **Testing only**.
+
+- `user-submitted` covers interactive camera captures on the live site, including retries and recaptures.
+- `testing` covers demos, benchmarks, browser automation, debug mode, local development and unmarked
+  API calls. **Use `/?test=1` for manual tests on the live site.** This tags every capture in that tab
+  while the flag is present. A regular camera visit without a test signal looks like a submission.
+
+Capture type is independent of request status. A disconnected request may belong to either group.
 
 ### Investigating a missing overlay
 

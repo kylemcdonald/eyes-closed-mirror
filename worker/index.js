@@ -12,7 +12,7 @@
 // The edit and the archive run under waitUntil, so a visitor who navigates away mid-edit still gets their
 // paid-for edit archived.
 import { editWithFallback, availableModels, DEFAULT_PROMPT, DEFAULT_MODEL, FALLBACK_MODEL } from '../lib/providers.js';
-import { newPair, finishMeta, visitorTag, promptId } from '../lib/archive.js';
+import { newPair, finishMeta, visitorTag, promptId, requestKind } from '../lib/archive.js';
 import { captureTag, parseDiagnostics } from '../lib/diagnostics.js';
 
 const ALLOWED_MODELS = [DEFAULT_MODEL, FALLBACK_MODEL];
@@ -71,7 +71,7 @@ export default {
 
       const q = url.searchParams.get('model');
       const model = ALLOWED_MODELS.includes(q) ? q : ALLOWED_MODELS[0];
-      const pair = newPair(model, url.searchParams.get('kind'));
+      const pair = newPair(model, requestKind(url, req.headers));
       const tag = captureTag(req.headers.get('x-mirror-trace'));
       Object.assign(pair.meta, tag);
       if (tag.page) console.log({ message: 'mirror.edit', edit: pair.meta.id, ...tag });

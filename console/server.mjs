@@ -9,6 +9,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { KINDS } from '../lib/archive.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PAIRS = path.join(here, '..', 'data', 'pairs');
@@ -60,6 +61,17 @@ async function runSync() {
   // Resume a few minutes before the newest pair we already have: pairs are keyed by their start time but
   // written when the edit finishes (up to ~1 min later), so an earlier key can appear after a later one.
   const have = (await listPairs()).filter((p) => p.source === 'cloud');
+  // Archives that synced before the classification backfill already have the
+  // photos. Refresh just their old metadata, even outside the normal window.
+  for (const p of have.filter(p => !KINDS.includes(p.kind))) {
+    const key = `pairs/${p.time.slice(0, 10)}/${p.id}/meta.json`;
+    const meta = await (await cf(`/objects/${encodeURIComponent(key)}`)).json();
+    if (meta.id !== p.id || !KINDS.includes(meta.kind)) continue;
+    const file = path.join(PAIRS, p.path, 'meta.json');
+    await fs.promises.writeFile(file + '.part', JSON.stringify(meta));
+    await fs.promises.rename(file + '.part', file);
+    metaCache.delete(file);
+  }
   let startAfter = 'pairs/';
   if (have.length) {
     const t = new Date(Date.parse(have[0].time) - 5 * 60e3).toISOString();
@@ -110,7 +122,12 @@ http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
     if (url.pathname === '/') return send(res, 200, await fs.promises.readFile(path.join(here, 'index.html')), TYPES['.html']);
-    if (url.pathname === '/api/pairs') return send(res, 200, { pairs: await listPairs(), lastSync, cloud: Boolean(token && account) });
+    if (url.pathname === '/api/pairs') {
+      const kind = url.searchParams.get('kind');
+      if (kind && !KINDS.includes(kind)) return send(res, 400, { error: 'unknown capture type' });
+      const pairs = (await listPairs()).map(p => KINDS.includes(p.kind) ? p : { ...p, kind: 'testing' });
+      return send(res, 200, { pairs: kind ? pairs.filter(p => p.kind === kind) : pairs, lastSync, cloud: Boolean(token && account) });
+    }
     if (url.pathname === '/api/sync' && req.method === 'POST') return send(res, 200, await sync());
     if (url.pathname.startsWith('/pairs/')) {
       const file = path.normalize(path.join(PAIRS, decodeURIComponent(url.pathname.slice(7))));

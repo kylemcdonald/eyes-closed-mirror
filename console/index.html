@@ -45,7 +45,7 @@
   .info .t { color: var(--text); font-variant-numeric: tabular-nums; }
   .chip { border-radius: 4px; padding: 0 5px; border: 1px solid var(--line); font-size: 11px; }
   .chip.ok { color: var(--ok); } .chip.error { color: var(--err); } .chip.aborted { color: var(--warn); }
-  .chip.early { color: var(--accent); }
+  .chip.testing { color: var(--accent); }
   .vis { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
   .empty { color: var(--dim); padding: 60px 0; text-align: center; }
   #more { display: block; margin: 20px auto; }
@@ -81,7 +81,7 @@
   <div class="controls">
     <select id="fSource"><option value="">all sources</option><option value="cloud">cloud</option><option value="local">local</option></select>
     <select id="fStatus"><option value="">all results</option><option value="ok">edited</option><option value="error">failed</option><option value="aborted">disconnected</option></select>
-    <select id="fKind"><option value="">all captures</option><option value="early">early</option><option value="capture">normal</option></select>
+    <select id="fKind" aria-label="Capture type"><option value="user-submitted">User-submitted</option><option value="testing">Testing only</option><option value="">All captures</option></select>
     <input id="size" type="range" min="80" max="320" value="150" title="thumbnail size">
     <span id="syncState"></span>
     <button id="syncBtn">Sync</button>
@@ -158,7 +158,7 @@ function render() {
       </div><div class="info">
       <span class="t">${fmtTime(p.time)}</span>
       ${st !== 'ok' ? `<span class="chip ${st}">${STATUS_LABEL[st]}</span>` : ''}
-      ${p.kind === 'early' ? '<span class="chip early">early</span>' : ''}
+      ${p.kind === 'testing' ? '<span class="chip testing">Testing only</span>' : ''}
       <span>${secs(p.apiMs)}</span>
       ${p.source === 'local' ? '<span class="chip">local</span>' : ''}
       ${p.country ? `<span>${esc(p.country)}</span>` : ''}
@@ -184,7 +184,7 @@ function open(i) {
   const p = view[i], st = status(p);
   $('lbTitle').textContent = `${fmtDay(p.time)} ${fmtTime(p.time)}`;
   $('lbSub').textContent = [st === 'aborted' ? 'Browser disconnected during the edit' : STATUS_LABEL[st],
-    captureLabel(p) || (p.kind === 'early' ? 'early capture' : 'capture'), secs(p.apiMs), p.model, p.source,
+    p.kind === 'user-submitted' ? 'User-submitted' : 'Testing only', captureLabel(p), secs(p.apiMs), p.model, p.source,
     p.country, p.visitor && `visitor ${p.visitor}`, `${i + 1} / ${view.length}`].filter(Boolean).join(' · ');
   $('lbIn').src = `/pairs/${p.path}/in.jpg`;
   $('lbOut').hidden = !p.hasOut; $('lbNone').hidden = p.hasOut;

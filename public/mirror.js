@@ -18,6 +18,11 @@ const debugOn = params.has('debug') && !['false', '0'].includes(params.get('debu
 let dbg = null;
 let trace = null, nextCapture = 'initial';
 const demo = params.get('demo'); // e.g. ?demo=synthetic-1 uses a test face instead of the camera
+// Mark the whole run, including automatic retries and manual captures. This
+// works even when the browser strips the query string from the referrer.
+const testing = demo || debugOn || params.has('bench') || navigator.webdriver ||
+  (params.has('test') && !['false', '0'].includes(params.get('test')));
+const captureKind = testing ? 'testing' : 'user-submitted';
 const settings = {
   model: params.get('model') || localStorage.getItem('ecm.model') || 'gpt-image-2.6-flare@low-816',
   view: params.get('view') || 'final', blur: 20, auto: !params.has('bench'), mirror: true,
@@ -963,7 +968,7 @@ const bar = {
   finish() { this.play([[0, 0], [220, 1]]); },
 };
 async function requestEdit(cropC, id, ticket) {
-  if (debugOn) state.sent = { canvas: cropC, kind: 'capture', at: performance.now() };
+  if (debugOn) state.sent = { canvas: cropC, kind: captureKind, at: performance.now() };
   bar.edit(settings.model);
   console.info(`photo taken ${Math.round(performance.now() - begunAt)} ms after ${demo ? 'start' : 'BEGIN'}`);
   if (demo && params.get('gen') !== 'api') {
@@ -976,7 +981,7 @@ async function requestEdit(cropC, id, ticket) {
   if (id !== state.genId) return;
   if (ticket) ticket.stage = 'request';
   const headers = ticket ? { 'X-Mirror-Trace': ticket.tag } : {};
-  const r = await fetch(`/api/edit?model=${encodeURIComponent(settings.model)}&kind=capture`, { method: 'POST', body: jpeg, headers });
+  const r = await fetch(`/api/edit?model=${encodeURIComponent(settings.model)}&kind=${captureKind}`, { method: 'POST', body: jpeg, headers });
   if (ticket) {
     ticket.edit = r.headers.get('X-Edit-Id') || undefined;
     trace.note('response', { status: r.status }, ticket);
