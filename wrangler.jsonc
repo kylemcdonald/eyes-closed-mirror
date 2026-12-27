@@ -1,6 +1,6 @@
 {
   // Static site from dist/ (built by `npm run build`) + /api/* handled by the Worker.
-  // Secrets (never in this file): wrangler secret put OPENROUTER_API_KEY
+  // Secrets (never in this file): wrangler secret put OPENAI_API_KEY (and OPENROUTER_API_KEY, the fallback)
   "name": "eyes-closed-mirror",
   "main": "worker/index.js",
   "compatibility_date": "2026-09-01",

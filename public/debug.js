@@ -445,7 +445,7 @@ export function createDebug(c) {
       Tracking: {
         mode: tracker.rigid ? 'head lock' : settings.flow ? 'flow + detector' : 'detector only', 'eyes drawn': active ? `yes, ${f(state.amount * 100, 0)}%` : state.unsure ? 'no: unsure' : L.warpCount ? 'no' : 'no: no photo yet',
         'points covered': `${tracker.ignore.reduce((p, q) => p + q, 0)} of ${TRACK.length}`, 'flow outliers': tracker.rigid ? '–' : String(s.outliers ?? '–'), 'detector weight': tracker.rigid ? '–' : f(s.alpha, 2),
-        'fit measurements': tracker.rigid ? String(s.measurements ?? '–') : '–', 'coasting frames': String(tracker.coast), 'clean references': `${tracker.refs.length} of 8`,
+        'position from': tracker.rigid ? s.source || '–' : 'flow + detector', 'patches seen / not': tracker.rigid ? `${tracker.visible.filter((v) => v > 0).length} / ${tracker.visible.filter((v) => v < 0).length}` : '–', 'fit measurements': tracker.rigid ? String(s.measurements ?? '–') : '–', 'coasting frames': String(tracker.coast), 'clean references': `${tracker.refs.length} of 8`,
         'keyframe refreshes': String(s.refreshes || 0), 're-anchors': String(s.reanchors || 0), 'flow area': s.roi || '–',
       },
       Face: {
@@ -453,7 +453,7 @@ export function createDebug(c) {
         ...Object.fromEntries(shapes.map((b) => [b.categoryName, f(b.score, 2)])),
       },
       'Image edit': {
-        model: settings.model, 'round trip': l ? `${f(l.total / 1000)} s` : '–', 'of which API': l?.apiMs ? `${f(l.apiMs / 1000)} s` : '–', 'eyes closed in result': l ? f(l.closed, 2) : '–',
+        model: l?.model || settings.model, 'round trip': l ? `${f(l.total / 1000)} s` : '–', 'of which API': l?.apiMs ? `${f(l.apiMs / 1000)} s` : '–', 'eyes closed in result': l ? f(l.closed, 2) : '–',
         'face moved in result': l ? (l.drift == null ? 'no face found' : `${f(l.drift * 100)}% of eye distance`) : '–', failures: String(state.failures || 0),
       },
       Speed: {

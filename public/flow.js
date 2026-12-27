@@ -299,6 +299,7 @@ function solve6(H, g, out) {
 //           is placed by the rigid head pose, fitted to the flow and the detector at the visible points only.
 //           Nothing under or next to the hand can pull the eye band, and the detector going missing for a
 //           while only removes the drift correction, so tracking can carry on from flow alone.
+const EYE_L0 = 31; // index of the other eye's outer corner in STABLE (index 0 is the first eye's)
 export class FusedTracker {
   constructor(n, nEye = n, nRef = n) {
     this.n = n; this.nEye = nEye; this.nRef = nRef;
@@ -321,12 +322,13 @@ export class FusedTracker {
     this.key = null; this.keyPts = new Float32Array(2 * n); this.keySkip = new Uint8Array(n); this.skipNow = new Uint8Array(n); this.guess = new Float32Array(2 * n);
     this.badDet = 0; this.maxRms = 3.5; this.maxRes = 15; this.refreshRms = 2; this.refreshAngle = 0.1; this.reanchorPx = 8; this.warpKey = true;
     this.mIdx = new Int32Array(3 * n); this.mXY = new Float32Array(6 * n); this.mW = new Float32Array(3 * n); this.mT = new Uint8Array(3 * n);
+    this.visible = new Int8Array(n); this.lost = 0; this.farDet = 0; this.chained = 0; this.home = null; this.source = '';
     this.poseVel = null; this.coast = 0; this.unsure = false; this.peakSpeed = 0;
     this.stats = {};
   }
   // The reference shapes survive a reset: it is (almost always) the same head, and entering rigid mode aligns
   // the reference to wherever the head is now.
-  reset() { this.pts = null; this.pyr = null; this.rigid = false; this.head.valid = false; this.key = null; this.unsure = false; }
+  reset() { this.pts = null; this.pyr = null; this.rigid = false; this.rigidOk = false; this.head.valid = false; this.key = this.home = null; this.unsure = false; }
 
   // ctx: 2D context holding the current frame. det: detected points (frame px, n of them) or null.
   // ref3d: {xy, z} for all nRef reference points from the detector (frame px), or null.
@@ -368,21 +370,7 @@ export class FusedTracker {
     // before the hand arrived): every point is matched against its own clean patch, so errors can't accumulate
     // from frame to frame, and a patch now covered by the hand simply fails to match (high residual).
     if (this.rigid && this.key) {
-      for (let i = 0; i < 2 * n; i++) this.guess[i] = this.pts[i] + this.vel[i] - this.keyPts[i]; // constant velocity
-      for (let i = 0; i < n; i++) this.skipNow[i] = this.keySkip[i] | this.ignore[i]; // covered now: not needed
-      // The patches are warped by the head's in-image rotation/scale (and foreshortening) since the keyframe, and
-      // convergence is looser (KEY_EPS2): a keyframe patch never matches exactly once the head has moved a little.
-      let A = null;
-      if (this.warpKey && this.keyR) {
-        const R = this.head.R, K = this.keyR, s = this.head.s, k = this.keyS;
-        const m = [s * R[0], s * R[1], s * R[3], s * R[4]], q = [k * K[0], k * K[1], k * K[3], k * K[4]];
-        const det = q[0] * q[3] - q[1] * q[2];
-        if (Math.abs(det) > 1e-6) {
-          const qi = [q[3] / det, -q[1] / det, -q[2] / det, q[0] / det];
-          A = [m[0] * qi[0] + m[1] * qi[2], m[0] * qi[1] + m[1] * qi[3], m[2] * qi[0] + m[3] * qi[2], m[2] * qi[1] + m[3] * qi[3]];
-        }
-      }
-      lucasKanade(this.key, cur, this.keyPts, n, this.guess, this.flow, this.q, this.r, this.skipNow, KEY_EPS2, A);
+      this.matchKey(this, cur); // covered points too, to check the mask (see verify)
     } else {
       lucasKanade(this.pyr, cur, this.pts, n, this.vel, this.flow, this.q, this.r);
     }
@@ -401,7 +389,7 @@ export class FusedTracker {
       let k = 0;
       for (let i = 0; i < n; i++) if (!this.ignore[i]) { this.mIdx[k] = i; this.mXY[2 * k] = this.pts[2 * i]; this.mXY[2 * k + 1] = this.pts[2 * i + 1]; this.mW[k++] = 1; }
       this.head.fit(this.mIdx, this.mXY, this.mW, k, 10);
-      this.rigid = true; this.clearFrames = 0; this.badDet = 0; this.coast = 0;
+      this.rigid = true; this.clearFrames = 0; this.badDet = 0; this.coast = 0; this.lost = 0; this.farDet = 0; this.chained = 0; this.visible.fill(0);
       // head velocity so far: the mean motion of the tracked points over the last frame
       let vx = 0, vy = 0; for (let i = 0; i < n; i++) { vx += this.vel[2 * i]; vy += this.vel[2 * i + 1]; }
       this.poseVel = [vx / n, vy / n];
@@ -412,23 +400,25 @@ export class FusedTracker {
       this.key = this.pyr; this.keySkip.set(this.ignore);
       for (let i = 0; i < n; i++) this.head.project(i, this.keyPts, 2 * i);
       this.keyR = this.head.R.slice(); this.keyS = this.head.s; this.keyAge = 0;
+      this.home = { key: this.key, keyPts: this.keyPts.slice(), keySkip: this.keySkip.slice(), keyR: this.keyR, keyS: this.keyS };
     }
     if (this.rigid) {
       this.clearFrames = this.wantRigid ? 0 : this.clearFrames + 1;
-      if (this.clearFrames >= 6 && det) { this.rigid = false; this.key = null; } // clear for 0.2 s: back to normal
+      if (this.clearFrames >= 6 && det) { this.rigid = false; this.key = this.home = null; } // clear for 0.2 s: back to normal
     }
     if (this.rigid) {
-      this.trackRigid(det);
+      this.trackRigid(det, cur);
       // Refresh the keyframe once the head has turned or scaled enough that the old patches stop matching
       // (translation-only LK tolerates ~10 deg), but only from a confident fit: each refresh carries the current
       // error into the new keyframe, so refreshing rarely keeps the drift a slow random walk.
       this.keyAge++;
-      if (this.rigidOk && this.head.rms < this.refreshRms && this.keyAge >= 10) {
+      if (this.rigidOk && this.source === 'keyframe' && this.head.rms < this.refreshRms && this.keyAge >= 10) {
         const R = this.head.R, K = this.keyR;
         let tr = 0; for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) tr += R[r * 3 + c] * K[r * 3 + c];
         const angle = Math.acos(Math.max(-1, Math.min(1, (tr - 1) / 2))), dScale = Math.abs(Math.log(this.head.s / this.keyS));
         if (angle > this.refreshAngle || dScale > 0.08) {
-          this.key = cur; this.keyPts.set(this.pts); this.keySkip.set(this.ignore);
+          this.key = cur; this.keyPts.set(this.pts);
+          for (let i = 0; i < n; i++) this.keySkip[i] = this.ignore[i] || this.visible[i] < 0 ? 1 : 0;
           this.keyR = R.slice(); this.keyS = this.head.s; this.keyAge = 0;
           this.stats.refreshes = (this.stats.refreshes || 0) + 1;
         }
@@ -449,7 +439,7 @@ export class FusedTracker {
       const v = this.pts[i];
       if (!Number.isFinite(v) || v < -W || v > 2 * W) { this.reset(); return det; }
     }
-    this.spare = this.pyr === this.key ? null : this.pyr; // never recycle the keyframe's buffers
+    this.spare = this.pyr === this.key || this.pyr === this.home?.key ? null : this.pyr; // never recycle the keyframe's buffers
     this.pyr = cur;
     const t3 = performance.now(), ema = (k, v) => { this.stats[k] = this.stats[k] == null ? v : this.stats[k] + (v - this.stats[k]) * 0.05; };
     ema(this.rigid ? 'lkRigidAvg' : 'lkAvg', t2 - t1); ema('readAvg', t1 - t0); ema(this.rigid ? 'fitRigidAvg' : 'fitAvg', t3 - t2);
@@ -457,77 +447,126 @@ export class FusedTracker {
     return this.pts;
   }
 
-  trackRigid(det) {
-    const n = this.n, hd = this.head;
-    let m = 0;
-    for (let i = 0; i < n; i++) {
-      if (this.ignore[i]) continue;
-      if (this.q[i] > 2 && this.r[i] < this.maxRes) { // keyframe match: precise, lag-free, drift-free
-        this.mIdx[m] = i; this.mXY[2 * m] = this.flow[2 * i]; this.mXY[2 * m + 1] = this.flow[2 * i + 1];
-        this.mT[m] = 1; this.mW[m++] = Math.min(this.q[i], 50) / 50;
-      }
-      if (det) { // detector: noisy but drift-free
-        this.mIdx[m] = i; this.mXY[2 * m] = det[2 * i]; this.mXY[2 * m + 1] = det[2 * i + 1]; this.mT[m] = 0; this.mW[m++] = 0.25;
+  // Match every point's patch from keyframe K against the current frame, starting from constant velocity. The patches
+  // are warped by the head's in-image rotation/scale (and foreshortening) since the keyframe, and convergence is looser
+  // (KEY_EPS2): a keyframe patch never matches exactly once the head has moved a little.
+  matchKey(K, cur) {
+    for (let i = 0; i < 2 * this.n; i++) this.guess[i] = this.pts[i] + this.vel[i] - K.keyPts[i];
+    let A = null;
+    if (this.warpKey && K.keyR) {
+      const R = this.head.R, Q = K.keyR, s = this.head.s, k = K.keyS;
+      const m = [s * R[0], s * R[1], s * R[3], s * R[4]], q = [k * Q[0], k * Q[1], k * Q[3], k * Q[4]];
+      const det = q[0] * q[3] - q[1] * q[2];
+      if (Math.abs(det) > 1e-6) {
+        const qi = [q[3] / det, -q[1] / det, -q[2] / det, q[0] / det];
+        A = [m[0] * qi[0] + m[1] * qi[2], m[0] * qi[1] + m[1] * qi[3], m[2] * qi[0] + m[3] * qi[2], m[2] * qi[1] + m[3] * qi[3]];
       }
     }
-    const R0 = hd.R.slice(), s0 = hd.s, t0 = hd.t.slice();
+    lucasKanade(K.key, cur, K.keyPts, this.n, this.guess, this.flow, this.q, this.r, K.keySkip, KEY_EPS2, A);
+  }
+
+  // Who to believe, in order:
+  //   1. patches matched against the clean keyframe, at the points the mask leaves uncovered: ~1 px
+  //   2. the same against the first keyframe (from before the hand arrived), if a later one has replaced it; then
+  //      against the previous frame, for when the keyframe's look no longer fits (blur, light). That can drift, so it
+  //      counts as a lock for a second at most
+  //   3. the detector, if most of the face is visible. Of a half-covered face it squeezes a whole one into the part it
+  //      sees, ~10 px off and jumping, so then it is only used after everything else has failed for a while
+  //   4. nothing usable: coast on the last velocity, then hold still
+  trackRigid(det, cur) {
+    const n = this.n, hd = this.head;
+    let covered = 0; for (let i = 0; i < n; i++) covered += this.ignore[i];
+    const trustDet = det && covered < 0.2 * n;
+    const R0 = hd.R.slice(), s0 = hd.s, t0 = hd.t.slice(), tmp = [0, 0];
+    const restore = () => { hd.R.set(R0); hd.s = s0; hd.t = t0.slice(); };
     const sane = () => Number.isFinite(hd.s + hd.t[0] + hd.t[1] + hd.R[0] + hd.R[4] + hd.R[8]) && hd.s > 0.5 && hd.s < 2 &&
       Math.abs(hd.t[0] - t0[0]) < 200 && Math.abs(hd.t[1] - t0[1]) < 200;
-    // Accept only a fit that the keyframe matches actually agree on (the detector's own noise is ~5 px, so it
-    // isn't part of this test). With a hand over most of the face, what is left visible is mostly its edge.
-    let ok = hd.fit(this.mIdx, this.mXY, this.mW, m) && sane();
-    if (ok) {
-      const es = [], tmp = [0, 0];
+    let m = 0;
+    const add = (i, src, w, type) => { this.mIdx[m] = i; this.mXY[2 * m] = src[2 * i]; this.mXY[2 * m + 1] = src[2 * i + 1]; this.mT[m] = type; this.mW[m++] = w; };
+    // Fit to the patch matches (plus, where it can be trusted, a little detector: noisy but drift-free). Accepted only
+    // if the matches themselves agree on it; with a hand over most of the face, what is left is mostly the hand's edge.
+    const fitMatches = () => {
+      m = 0;
+      let k = 0;
+      for (let i = 0; i < n; i++) if (!this.ignore[i] && this.q[i] > 2 && this.r[i] < this.maxRes) { add(i, this.flow, Math.min(this.q[i], 50) / 50, 1); k++; }
+      if (k < 8) return false;
+      if (trustDet) for (let i = 0; i < n; i++) if (!this.ignore[i]) add(i, det, 0.25, 0);
+      restore();
+      if (!hd.fit(this.mIdx, this.mXY, this.mW, m) || !sane()) return false;
+      const es = [];
       for (let j = 0; j < m; j++) if (this.mT[j]) { hd.project(this.mIdx[j], tmp, 0); es.push(Math.hypot(tmp[0] - this.mXY[2 * j], tmp[1] - this.mXY[2 * j + 1])); }
       es.sort((p, q) => p - q);
-      const cut = Math.max(4, 3 * (es[es.length >> 1] ?? 0)), inl = es.filter((e) => e < cut);
-      const rms = Math.sqrt(inl.reduce((a, e) => a + e * e, 0) / Math.max(1, inl.length));
-      hd.inliers = inl.length; hd.rms = rms;
-      ok = inl.length >= 8 && rms < this.maxRms;
+      const cut = Math.max(4, 3 * es[es.length >> 1]), inl = es.filter((e) => e < cut);
+      hd.inliers = inl.length; hd.rms = Math.sqrt(inl.reduce((a, e) => a + e * e, 0) / Math.max(1, inl.length));
+      return inl.length >= 8 && hd.rms < this.maxRms;
+    };
+    let source = 'keyframe', ok = fitMatches();
+    if (!ok && this.home && this.home.key !== this.key) { this.matchKey(this.home, cur); ok = fitMatches(); source = 'first keyframe'; }
+    if (ok) { this.verify(source === 'keyframe' ? this.keySkip : this.home.keySkip); this.chained = 0; }
+    else {
+      this.visible.fill(0);
+      for (let i = 0; i < n; i++) this.skipNow[i] = this.ignore[i];
+      lucasKanade(this.pyr, cur, this.pts, n, this.vel, this.flow, this.q, this.r, this.skipNow);
+      ok = fitMatches(); source = 'previous frame'; if (ok) this.chained++;
     }
+    const fitDet = (iters) => {
+      let k = 0;
+      for (let i = 0; i < n; i++) if (!this.ignore[i]) { this.mIdx[k] = i; this.mXY[2 * k] = det[2 * i]; this.mXY[2 * k + 1] = det[2 * i + 1]; this.mW[k++] = 1; }
+      return k >= 10 && hd.fit(this.mIdx, this.mXY, this.mW, k, iters) && sane();
+    };
     if (ok) {
-      this.poseVel = [hd.t[0] - t0[0], hd.t[1] - t0[1]]; this.coast = 0;
+      this.poseVel = [hd.t[0] - t0[0], hd.t[1] - t0[1]]; this.coast = 0; this.lost = 0;
       // recent peak head speed (decays over ~1 s): a shaking head is momentarily still at every turnaround
       this.peakSpeed = Math.max(Math.hypot(this.poseVel[0], this.poseVel[1]), this.peakSpeed * 0.93);
-    }
-    else {
-      hd.R.set(R0); hd.s = s0; hd.t = t0.slice();
-      let k = 0;
-      if (det) for (let i = 0; i < n; i++) if (!this.ignore[i]) { this.mIdx[k] = i; this.mXY[2 * k] = det[2 * i]; this.mXY[2 * k + 1] = det[2 * i + 1]; this.mW[k++] = 1; }
-      if (k >= 10 && hd.fit(this.mIdx, this.mXY, this.mW, k, 6) && sane()) {
-        this.coast = 0; // the detector alone: noisier, but it moves with the head
-      } else {
-        hd.R.set(R0); hd.s = s0; hd.t = t0.slice();
-        // nothing usable this frame: coast on the head's last velocity for a few frames, then hold
-        this.coast++;
+    } else {
+      this.lost++;
+      restore();
+      if (det && (trustDet || this.lost > 15) && fitDet(6)) { this.coast = 0; source = 'detector'; }
+      else {
+        restore(); this.coast++; source = 'holding';
         if (this.poseVel && this.coast <= 8) { const f = 0.85 ** this.coast; hd.t[0] += this.poseVel[0] * f; hd.t[1] += this.poseVel[1] * f; }
       }
     }
-    // If the detector is back and keeps disagreeing with the pose on the visible eye band, trust it: re-fit the
-    // pose to the detector alone (a wrong lock would otherwise reinforce itself).
-    if (det) {
-      const es = [], tmp = [0, 0];
+    // If a detector worth trusting keeps disagreeing with the pose on the visible eye band, re-fit the pose to it
+    // (a wrong lock would otherwise reinforce itself).
+    if (det && trustDet) {
+      const es = [];
       for (let i = 0; i < this.nEye; i++) if (!this.ignore[i]) { hd.project(i, tmp, 0); es.push(Math.hypot(tmp[0] - det[2 * i], tmp[1] - det[2 * i + 1])); }
       es.sort((p, q) => p - q);
       this.badDet = es.length >= 8 && es[es.length >> 1] > this.reanchorPx ? this.badDet + 1 : 0;
-      if (this.badDet >= 3) {
-        let k = 0;
-        for (let i = 0; i < n; i++) if (!this.ignore[i]) { this.mIdx[k] = i; this.mXY[2 * k] = det[2 * i]; this.mXY[2 * k + 1] = det[2 * i + 1]; this.mW[k++] = 1; }
-        hd.fit(this.mIdx, this.mXY, this.mW, k, 8);
-        this.badDet = 0; this.stats.reanchors = (this.stats.reanchors || 0) + 1;
-      }
+      if (this.badDet >= 3) { fitDet(8); this.badDet = 0; this.stats.reanchors = (this.stats.reanchors || 0) + 1; }
+    } else this.badDet = 0;
+    // Even a detector that sees half a face is not off by much more than 10 px: a pose far from it has latched onto
+    // something else, most likely the hand.
+    if (det) {
+      const es = [], eye = Math.hypot(det[0] - det[2 * EYE_L0], det[1] - det[2 * EYE_L0 + 1]);
+      for (let i = 0; i < this.nEye; i++) { hd.project(i, tmp, 0); es.push(Math.hypot(tmp[0] - det[2 * i], tmp[1] - det[2 * i + 1])); }
+      es.sort((p, q) => p - q);
+      this.farDet = es[es.length >> 1] > 0.2 * eye ? this.farDet + 1 : 0;
+      if (this.farDet >= 6) { restore(); if (fitDet(8)) { this.farDet = 0; this.key = this.home.key; Object.assign(this, { keyPts: this.home.keyPts.slice(), keySkip: this.home.keySkip.slice(), keyR: this.home.keyR, keyS: this.home.keyS, keyAge: 0 }); this.stats.reanchors = (this.stats.reanchors || 0) + 1; } }
     }
-    this.stats.inliers = hd.inliers; this.stats.rms = hd.rms; this.stats.measurements = m;
-    this.rigidOk = ok;
-    // Unsure = the pose is only being extrapolated and is probably wrong by now: the head was moving (holding a
-    // still head's pose is accurate), or there has been no usable information for a whole second.
-    this.unsure = this.coast > 1 && (this.peakSpeed > 1.5 || this.coast > 30);
+    this.stats.inliers = hd.inliers; this.stats.rms = hd.rms; this.stats.measurements = m; this.stats.source = source;
+    this.rigidOk = ok && this.chained < 30; this.source = source;
+    // Unsure = the pose has only been extrapolated for a while and is probably wrong by now: the head was moving
+    // (holding a still head's pose is accurate), or there has been no usable information for two seconds.
+    this.unsure = this.coast > (this.peakSpeed > 1.5 ? 8 : 60);
     for (let i = 0; i < n; i++) {
       const px = this.pts[2 * i], py = this.pts[2 * i + 1];
       hd.project(i, this.pts, 2 * i);
       this.vel[2 * i] = this.pts[2 * i] - px; this.vel[2 * i + 1] = this.pts[2 * i + 1] - py;
     }
     for (let i = 0; i < this.nRef; i++) hd.project(i, this.refPts, 2 * i);
+  }
+
+  // Points whose patch still looks as it did in the clean keyframe, right where the head pose puts them, are visible
+  // face, whatever the segmenter says (this.visible: 1 seen, -1 not seen, 0 can't tell: no texture or no keyframe patch).
+  verify(skip) {
+    const p = [0, 0];
+    for (let i = 0; i < this.n; i++) {
+      if (skip[i] || this.q[i] <= 2) { this.visible[i] = skip[i] ? 0 : this.r[i] > 1e8 ? 0 : -1; continue; }
+      this.head.project(i, p, 0);
+      this.visible[i] = this.r[i] < 10 && Math.hypot(p[0] - this.flow[2 * i], p[1] - this.flow[2 * i + 1]) < 3 ? 1 : -1;
+    }
   }
 
   // Robust (IRLS, Huber) affine fit of the flow over points [a, b), leaving out bad and covered points.

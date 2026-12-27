@@ -1,5 +1,6 @@
-// Cloudflare Worker: serves the static site (dist/) and proxies /api/edit to the image model (OpenRouter).
-// The key is a Worker secret (`wrangler secret put OPENROUTER_API_KEY`); it never reaches the browser.
+// Cloudflare Worker: serves the static site (dist/) and proxies /api/edit to the image model (OpenAI, or
+// MAI-Image via OpenRouter while OpenAI rate limits us). The keys are Worker secrets (`wrangler secret put
+// OPENAI_API_KEY`, `... OPENROUTER_API_KEY`); they never reach the browser.
 // Because this endpoint spends money, it is deliberately narrow:
 //   - fixed server-side prompt (clients can't use it as a general image editor)
 //   - allowlisted models only
@@ -9,10 +10,10 @@
 // Every request is archived to R2 (binding PAIRS): the crop, the edit, and a meta.json (see lib/archive.js).
 // The edit and the archive run under waitUntil, so a visitor who navigates away mid-edit still gets their
 // paid-for edit archived (and a failure still refunds the daily counter).
-import { editImage, availableModels, DEFAULT_PROMPT } from '../lib/providers.js';
+import { editWithFallback, availableModels, DEFAULT_PROMPT, DEFAULT_MODEL, FALLBACK_MODEL } from '../lib/providers.js';
 import { newPair, finishMeta, visitorTag, promptId } from '../lib/archive.js';
 
-const ALLOWED_MODELS = ['mai-image-2.7-flash'];
+const ALLOWED_MODELS = [DEFAULT_MODEL, FALLBACK_MODEL];
 const MAX_BYTES = 3 * 1024 * 1024;
 
 const json = (body, status = 200, headers = {}) =>
@@ -34,7 +35,7 @@ export default {
 
     if (url.pathname === '/api/edit') {
       if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
-      if (!env.OPENROUTER_API_KEY) return json({ error: 'server not configured' }, 503);
+      if (!env.OPENAI_API_KEY) return json({ error: 'server not configured' }, 503);
 
       const ip = req.headers.get('cf-connecting-ip') || 'unknown';
       if (env.EDIT_LIMITER) {
@@ -58,7 +59,8 @@ export default {
       const q = url.searchParams.get('model');
       const model = ALLOWED_MODELS.includes(q) ? q : ALLOWED_MODELS[0];
       const pair = newPair(model, url.searchParams.get('kind'));
-      const edit = editImage(model, body, DEFAULT_PROMPT, env, { timeoutMs: 60000 }).then((out) => ({ out }), (err) => ({ err }));
+      let onFallback; const fallback = new Promise((r) => { onFallback = r; });
+      const edit = editWithFallback(model, body, DEFAULT_PROMPT, env, { timeoutMs: 60000, onModel: onFallback }).then((out) => ({ out }), (err) => ({ err }));
       ctx.waitUntil(edit.then(async ({ out, err }) => {
         // failed edits don't spend the daily budget
         if (err) await counter.fetch('https://usage/refund', { method: 'POST', body: '{}' }).catch(() => {});
@@ -71,18 +73,29 @@ export default {
         await archive(env, pair.dir, body, out?.data, meta);
       }).catch((e) => console.error('archive failed', pair.dir, e.message)));
 
-      const { out, err } = await edit;
+      // Once the slower fallback has taken over, answer at once with its name in the headers and let the picture follow
+      // as the body, so the page can pace its loading bar. (If it then fails, the body breaks off.)
+      const first = await Promise.race([edit, fallback]);
+      if (typeof first === 'string') {
+        const { readable, writable } = new TransformStream();
+        ctx.waitUntil(edit.then(async ({ out, err }) => {
+          if (err) { console.error('fallback edit failed', first, err.message); await writable.abort(err); return; }
+          const w = writable.getWriter(); await w.write(out.data); await w.close();
+        }).catch(() => {}));
+        return new Response(readable, { headers: { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Model': first } });
+      }
+      const { out, err } = first;
       if (out) {
         return new Response(out.data, {
           headers: {
             'Content-Type': out.mime, 'Cache-Control': 'no-store',
-            'X-Api-Ms': String(out.ms), 'X-Usage-Today': String(count),
+            'X-Model': out.model, 'X-Api-Ms': String(out.ms), 'X-Usage-Today': String(count),
           },
         });
       }
       console.error('edit failed', model, err.message);
       // upstream key/billing problems: tell clients to back off for a while (no details leaked)
-      if (/openrouter (401|402|403|429)|api key|quota|billing/i.test(err.message)) {
+      if (/(openai|openrouter) (401|402|403|429)|api key|quota|billing/i.test(err.message)) {
         return json({ error: 'service temporarily unavailable' }, 503, { 'Retry-After': '300' });
       }
       return json({ error: 'image edit failed' }, 502);

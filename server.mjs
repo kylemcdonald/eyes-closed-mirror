@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { editImage, availableModels, DEFAULT_PROMPT } from './providers.mjs';
+import { editWithFallback, availableModels, DEFAULT_PROMPT, DEFAULT_MODEL } from './providers.mjs';
 import { newPair, finishMeta, promptId } from './lib/archive.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -57,7 +57,7 @@ async function handler(req, res) {
       return res.end(JSON.stringify({ models: availableModels(), prompt: DEFAULT_PROMPT }));
     }
     if (url.pathname === '/api/edit' && req.method === 'POST') {
-      const model = url.searchParams.get('model') || 'mai-image-2.7-flash';
+      const model = url.searchParams.get('model') || DEFAULT_MODEL;
       if (!availableModels().some((m) => m.id === model)) {
         res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '300' });
         return res.end(JSON.stringify({ error: `no API key for ${model}: add its key to .env (see .env.example) and restart` }));
@@ -68,13 +68,13 @@ async function handler(req, res) {
       const pair = newPair(model, url.searchParams.get('kind'));
       let out, err, gone = false;
       res.on('close', () => { if (!res.writableEnded) gone = true; }); // the browser gave up (e.g. a discarded early capture)
-      try { out = await editImage(model, jpeg, prompt); } catch (e) { err = e; }
+      try { out = await editWithFallback(model, jpeg, prompt, { onModel: (id) => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Model': id }); res.flushHeaders(); } }); } catch (e) { err = e; }
       archive(pair.dir, jpeg, out?.data, { ...finishMeta(pair.meta, jpeg, out, err), source: 'local', promptId: await promptId(prompt), clientAborted: gone })
         .catch((e) => console.error('[archive]', e.message));
-      if (err) throw err;
-      console.log(`[edit] ${model} in=${(jpeg.length / 1024) | 0}KB api=${out.ms}ms total=${Date.now() - t0}ms`);
-      res.writeHead(200, {
-        'Content-Type': out.mime, 'X-Api-Ms': String(out.ms), 'Access-Control-Expose-Headers': 'X-Api-Ms', 'Cache-Control': 'no-store',
+      if (err) { if (res.headersSent) res.destroy(); throw err; }
+      console.log(`[edit] ${out.model} in=${(jpeg.length / 1024) | 0}KB api=${out.ms}ms total=${Date.now() - t0}ms`);
+      if (!res.headersSent) res.writeHead(200, {
+        'X-Model': out.model, 'Content-Type': out.mime, 'X-Api-Ms': String(out.ms), 'Access-Control-Expose-Headers': 'X-Api-Ms', 'Cache-Control': 'no-store',
       });
       return res.end(out.data);
     }

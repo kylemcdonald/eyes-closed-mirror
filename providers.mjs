@@ -20,6 +20,7 @@ export function loadEnv() {
 }
 loadEnv();
 
-export const { MODELS, KEY_NAME, DEFAULT_PROMPT } = core;
+export const { MODELS, KEY_NAME, DEFAULT_PROMPT, DEFAULT_MODEL } = core;
+export const editWithFallback = (id, jpeg, prompt = DEFAULT_PROMPT, opts) => core.editWithFallback(id, jpeg, prompt, process.env, opts);
 export const availableModels = () => core.availableModels(process.env);
 export const editImage = (id, jpeg, prompt = DEFAULT_PROMPT, opts) => core.editImage(id, jpeg, prompt, process.env, opts);

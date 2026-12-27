@@ -22,6 +22,10 @@
     box-shadow: 0 0 14px rgba(0,0,0,.25), inset 0 0 14px rgba(0,0,0,.15);
     opacity: 0; transition: opacity .4s; pointer-events: none; }
   body.loading #spinner { opacity: 1; }
+  /* loading bar: the whole page fills from left to right in the time an edit usually takes (see `bar` in mirror.js) */
+  #bar { position: fixed; inset: 0; background: rgba(244,241,234,.22); transform: scaleX(0); transform-origin: 0 50%; opacity: 0;
+    transition: opacity .5s; pointer-events: none; }
+  body.loading #bar.on { opacity: 1; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { #spinner { animation-duration: 2.4s; } #out { transition: none; } }
   #error { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: calc(100vw - 48px); padding: 10px 14px;
@@ -79,6 +83,7 @@
   <canvas id="overlay"></canvas>
 </div>
 <img id="thumb" hidden alt="generated eyes-closed image">
+<div id="bar" aria-hidden="true"></div>
 <div id="spinner" role="progressbar" aria-label="Loading"></div>
 <div id="error" hidden></div>
 <div id="hud" hidden></div>
@@ -129,9 +134,12 @@
   // Resolves when the camera may be opened: right away if this browser has already granted it (or in the camera-free
   // demo), otherwise after the visitor has seen the about card and pressed BEGIN. Inline, so the card doesn't wait
   // for the module and its imports. Browsers that can't report the permission get the card.
+  // window.asked resolves first, to whether the card is shown (then there is time to load things before BEGIN).
+  let setAsked; window.asked = new Promise((r) => { setAsked = r; });
   window.begun = (async () => {
-    if (new URLSearchParams(location.search).get('demo')) return;
-    try { if ((await navigator.permissions.query({ name: 'camera' })).state === 'granted') return; } catch {}
+    if (new URLSearchParams(location.search).get('demo') && !new URLSearchParams(location.search).has('intro')) return setAsked(false);
+    try { if ((await navigator.permissions.query({ name: 'camera' })).state === 'granted') return setAsked(false); } catch {}
+    setAsked(true);
     const about = document.getElementById('about');
     document.body.classList.add('intro');
     about.hidden = false;

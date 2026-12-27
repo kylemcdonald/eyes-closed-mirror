@@ -11,6 +11,11 @@ function vision() {
     return { mod, fileset: await mod.FilesetResolver.forVisionTasks(`${MP}/wasm`) };
   })());
 }
+// Download everything the landmarker needs into the browser's cache, without starting any of it.
+export async function prefetchLandmarker() {
+  const wasm = ['vision_wasm_internal.js', 'vision_wasm_internal.wasm'].map((f) => `${MP}/wasm/${f}`);
+  await Promise.all([`${MP}/vision_bundle.mjs`, ...wasm, MODEL].map(async (u) => (await fetch(u)).arrayBuffer()));
+}
 async function withDelegate(make) {
   try { return await make('GPU'); } catch (e) { console.warn('GPU delegate failed, using CPU', e); return await make('CPU'); }
 }
