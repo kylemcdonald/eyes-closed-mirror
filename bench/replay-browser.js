@@ -29,12 +29,17 @@ window.replay = {
     return state.last;
   },
 
-  async frame({ n, t, dt }) {
+  async frame({ n, t, dt, profile }) {
     const size = W * H * 4;
     const bytes = await document.querySelector('#decoded').files[0].slice(n * size, (n + 1) * size).arrayBuffer();
     video.getContext('2d', { alpha: false }).putImageData(new ImageData(new Uint8ClampedArray(bytes), W, H), 0, 0);
     video.currentTime = t / 1000;
+    const start = performance.now();
     loop(t);
+    // Wait for the compositor before recording the time. Exclude the
+    // replay's JPEG encoding, mask inspection and extra display refresh.
+    if (profile) gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    const frameMs = profile ? performance.now() - start : undefined;
     const { active, pts } = this.last;
     if (!this.last.fresh) throw new Error(`Skipped camera frame ${n}`);
     const jpeg = canvas.toDataURL('image/jpeg', 0.96).split(',')[1];
@@ -56,13 +61,14 @@ window.replay = {
         eyes.push({ x, y, size, opacity: opacity / (w * h) });
       }
     }
-    const row = { t, detected: !!lm, active: !!active, eyes, xy, covered: occ.on ? occ.frac : 0,
+    const row = { t, frameMs, detected: !!lm, active: !!active, eyes, xy, covered: occ.on ? occ.frac : 0,
       source: tracker.rigid ? tracker.source : 'normal', inliers: tracker.rigid ? tracker.stats.inliers : null,
       rms: tracker.rigid ? tracker.stats.rms : null, trackMs: trackLast,
       detector: lm && STABLE.flatMap(i => [+(lm[i].x * W).toFixed(2), +(lm[i].y * H).toFixed(2)]) };
     loop(t + dt / 2);
     if (this.last.fresh || gl.getError() !== gl.NO_ERROR) throw new Error(`Invalid redraw at frame ${n}`);
     row.refreshDrop = !!active && !this.last.active;
+    row.refreshRedraw = this.last.redraw;
     return { jpeg, row };
   },
 };

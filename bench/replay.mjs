@@ -10,9 +10,12 @@ import { DEFAULT_MODEL, editWithFallback } from '../providers.mjs';
 
 const { values, positionals: [file] } = parseArgs({ allowPositionals: true, options: {
   phone: { type: 'boolean' }, edit: { type: 'boolean' }, at: { type: 'string' }, run: { type: 'string', default: 'output' },
+  throttle: { type: 'string' },
 } });
-if (!file || ['reference', 'video'].includes(values.run) || !/^[\w-]+$/.test(values.run)) throw new Error('node bench/replay.mjs VIDEO [--edit] [--phone] [--at SECONDS] [--run NAME]');
+if (!file || ['reference', 'video'].includes(values.run) || !/^[\w-]+$/.test(values.run)) throw new Error('node bench/replay.mjs VIDEO [--edit] [--phone] [--at SECONDS] [--run NAME] [--throttle RATE]');
 if (values.at != null && !(Number(values.at) >= 0 && Number.isFinite(+values.at))) throw new Error('Invalid --at time');
+const profile = values.throttle != null;
+if (profile && !(+values.throttle >= 1 && Number.isFinite(+values.throttle))) throw new Error('Expected --throttle >= 1');
 const root = path.join('data/replay', path.basename(file)), out = path.join(root, values.run);
 fs.mkdirSync(root, { recursive: true });
 const photo = path.join(root, 'frame.png'), crop = path.join(root, 'in.jpg'), edit = path.join(root, 'out.jpg');
@@ -94,6 +97,10 @@ try {
     input.type = 'file'; input.id = 'decoded'; document.body.append(input);
   });
   await page.locator('#decoded').setInputFiles(raw);
+  if (profile) {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: +values.throttle });
+  }
   const encoder = spawn('ffmpeg', ['-v', 'error', '-r', String(fps), '-f', 'image2pipe', '-c:v', 'mjpeg', '-i', '-',
     '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '15', '-movflags', '+faststart', '-y', out + '.mp4'], { stdio: ['pipe', 'ignore', 'inherit'] });
   const exit = once(encoder, 'close');
@@ -101,7 +108,7 @@ try {
   try {
     for (let n = 0; n < time.length; n++) {
       const { row, jpeg } = await page.evaluate(args => replay.frame(args),
-        { n, t: time[n], dt: (time[n + 1] ?? time[n] + 1000 / fps) - time[n] });
+        { n, t: time[n], profile, dt: (time[n + 1] ?? time[n] + 1000 / fps) - time[n] });
       rows.push(row);
       if (!encoder.stdin.write(Buffer.from(jpeg, 'base64'))) await once(encoder.stdin, 'drain');
       if ((n + 1) % 100 === 0) console.log(n + 1, '/', time.length);
@@ -111,5 +118,11 @@ try {
     fs.writeFileSync(out + '.json', JSON.stringify(rows));
     console.log(out, rows.length, 'frames,', rows.filter(r => !r.detected).length, 'detector misses,',
       rows.filter(r => !r.active).length, 'inactive,', rows.filter(r => r.refreshDrop).length, 'refresh drops');
+    if (profile) {
+      const times = rows.slice(rows.length > 20 ? 20 : 0).map(r => r.frameMs).sort((a, b) => a - b);
+      const mean = times.reduce((a, b) => a + b, 0) / times.length;
+      console.log(times.length, 'timed frames, mean', mean.toFixed(1), 'ms, p95',
+        times[Math.floor(0.95 * times.length)].toFixed(1), 'ms,', rows.filter(r => r.refreshRedraw).length, 'extra redraws');
+    }
   } finally { encoder.kill(); }
 } finally { await browser.close(); }

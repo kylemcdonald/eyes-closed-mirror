@@ -395,23 +395,29 @@ void main() {
   o = vec4(texture(uSrc, vTex).rgb, (0.5 + 0.5 * feather) * (1.0 - nose));
   skin = (1.0 - nose) * smoothstep(0.8, 1.2, radius2);
 }`;
-// Separable blur restricted to the mesh (normalized convolution, the smooth cousin of MaskBlur.frag).
-// pass 0 reads colour from uTex and the mask from uSkin.r; pass 1 reads both from pass 0's output.
+// Separable normalized convolution. Both images use exactly the same
+// weights and hand mask. Write them together to share those texture reads.
 const FS_BLUR = `#version 300 es
-precision highp float; in vec2 vUv; out vec4 o;
-uniform sampler2D uTex, uSkin; uniform vec2 uStep; uniform int uPass; uniform float uSigma;
+precision highp float; in vec2 vUv;
+layout(location = 0) out vec4 src;
+layout(location = 1) out vec4 dst;
+uniform sampler2D uSrc, uDst, uSkin; uniform vec2 uStep; uniform int uPass;
 ${OCC_GLSL}
 void main() {
-  vec3 sum = vec3(0.0); float wsum = 0.0, norm = 0.0;
+  vec3 sumSrc = vec3(0.0), sumDst = vec3(0.0);
+  float wsum = 0.0, norm = 0.0;
   for (int i = -12; i <= 12; i++) {
-    float g = exp(-float(i * i) / (2.0 * uSigma * uSigma));
+    float g = exp(-float(i * i) / (2.0 * 6.0 * 6.0));
     vec2 uv = vUv + float(i) * uStep;
-    vec4 t = texture(uTex, uv);
-    // only face skin is sampled, or the colour of a hand or hair would bleed into the clone offset around it
-    float m = uPass == 0 ? texture(uSkin, uv).r * (1.0 - occAt(uv)) : t.a;
-    sum += t.rgb * m * g; wsum += m * g; norm += g;
+    vec4 s = texture(uSrc, uv);
+    // Pass 0 excludes the iris, hair and hand. Pass 1 reuses its weights.
+    float m = uPass == 0 ? texture(uSkin, uv).r * (1.0 - occAt(uv)) : s.a;
+    sumSrc += s.rgb * m * g;
+    sumDst += texture(uDst, uv).rgb * m * g;
+    wsum += m * g; norm += g;
   }
-  o = wsum > 1e-4 ? vec4(sum / wsum, wsum / norm) : vec4(0.0);
+  src = wsum > 1e-4 ? vec4(sumSrc / wsum, wsum / norm) : vec4(0.0);
+  dst = wsum > 1e-4 ? vec4(sumDst / wsum, wsum / norm) : vec4(0.0);
 }`;
 const FS_COMP = `#version 300 es
 precision highp float; in vec2 vUv; out vec4 o;
@@ -420,6 +426,7 @@ ${OCC_GLSL}
 void main() {
   vec3 cam = texture(uCam, vUv).rgb;
   vec4 w = texture(uWarp, vUv);
+  if (uView == 0 && (w.a <= 0.5 || uAmount == 0.0)) { o = vec4(cam, 1.0); return; }
   float covered = step(0.5, w.a);
   float weight = clamp(2.0 * w.a - 1.0, 0.0, 1.0);
   float occ = occAt(vUv);
@@ -488,10 +495,19 @@ function fbo(w, h, withDepth = false) {
   return { tex, fb, w, h, rb };
 }
 
+function pairedTarget(w, h, mask = false) {
+  const target = fbo(w, h);
+  target.second = texture();
+  gl.texImage2D(gl.TEXTURE_2D, 0, mask ? gl.R8 : gl.RGBA, w, h, 0, mask ? gl.RED : gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, target.second, 0);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+  return target;
+}
+
 const holeData = [new Float32Array(4), new Float32Array(4)];
 let occVao, occPosBuf, occTexBuf, occIdxBuf, occCount = 0, frontFbo;
 let P, quadVao, warpVao, warpPosBuf, warpTexBuf, warpIdxBuf, warpCount = 0;
-let camTex, srcTex, warpFbo, blurA, blurB, srcBlur, dstBlur, occTex;
+let camTex, srcTex, warpFbo, blurA, blurB, occTex;
 function setupGL() {
   P = { warp: compile(VS_WARP, FS_WARP), blur: compile(VS_QUAD, FS_BLUR), comp: compile(VS_QUAD, FS_COMP), occ: compile(VS_OCC, FS_OCC) };
   quadVao = gl.createVertexArray(); gl.bindVertexArray(quadVao);
@@ -517,25 +533,27 @@ function setupGL() {
   gl.bindVertexArray(null);
 
   camTex = texture(); srcTex = texture();
-  occTex = texture(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(1));
+  occTex = texture();
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, OCC_N, OCC_N, 0, gl.RED, gl.UNSIGNED_BYTE, null);
   resizeTargets();
 }
 
 // (Re)allocate everything sized to the camera; called again when switching to a camera with another resolution.
 function resizeTargets() {
-  for (const f of [warpFbo, frontFbo, blurA, blurB, srcBlur, dstBlur]) if (f) { gl.deleteFramebuffer(f.fb); gl.deleteTexture(f.tex); if (f.rb) gl.deleteRenderbuffer(f.rb); }
+  for (const f of [warpFbo, frontFbo, blurA, blurB]) if (f) {
+    gl.deleteFramebuffer(f.fb); gl.deleteTexture(f.tex);
+    if (f.second) gl.deleteTexture(f.second);
+    if (f.rb) gl.deleteRenderbuffer(f.rb);
+  }
   canvas.width = W; canvas.height = H;
   overlay.width = W; overlay.height = H;
   if (frameSource) { frameSource.width = W; frameSource.height = H; }
-  if (warpFbo) gl.deleteTexture(warpFbo.skin);
-  warpFbo = fbo(W, H);
-  warpFbo.skin = texture();
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, W, H, 0, gl.RED, gl.UNSIGNED_BYTE, null);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, warpFbo.skin, 0);
-  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+  gl.bindTexture(gl.TEXTURE_2D, camTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  warpFbo = pairedTarget(W, H, true);
   const bw = W >> 1, bh = H >> 1; // low frequencies only: half resolution is plenty
   frontFbo = fbo(bw, bh, true);
-  blurA = fbo(bw, bh); blurB = fbo(bw, bh); srcBlur = fbo(bw, bh); dstBlur = fbo(bw, bh);
+  blurA = pairedTarget(bw, bh); blurB = pairedTarget(bw, bh);
 }
 
 function bindTex(unit, tex, prog, name) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(prog.u[name], unit); }
@@ -544,18 +562,33 @@ function bindOcc(unit, prog) {
   gl.uniform4fv(prog.u.uOccRect, occ.rect); gl.uniform1f(prog.u.uOccOn, occ.on ? 1 : 0);
   gl.uniform2f(prog.u.uOccEdge, occ.lo, Math.max(occ.hi, occ.lo + 0.01));
 }
-function maskedBlur(inputTex, out) {
-  const p = P.blur; gl.useProgram(p.p); gl.bindVertexArray(quadVao);
-  gl.uniform1f(p.u.uSigma, 6.0);
-  const stepPx = settings.blur / 6; // spread the 25 taps so the kernel covers roughly +-2*blur px
-  gl.bindFramebuffer(gl.FRAMEBUFFER, blurA.fb); gl.viewport(0, 0, blurA.w, blurA.h);
-  bindTex(0, inputTex, p, 'uTex'); bindTex(1, warpFbo.skin, p, 'uSkin'); bindOcc(2, p);
-  gl.uniform2f(p.u.uStep, stepPx / W, 0); gl.uniform1i(p.u.uPass, 0);
-  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
-  bindTex(0, blurA.tex, p, 'uTex');
-  gl.uniform2f(p.u.uStep, 0, stepPx / H); gl.uniform1i(p.u.uPass, 1);
-  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+function maskedBlur(pts) {
+  const p = P.blur, { w, h } = blurA;
+  // Only the eye mesh contributes samples. Include the kernel radius
+  // and bilinear fringe, and clear outside it to avoid stale pixels.
+  let x0 = 1, x1 = 0, y0 = 1, y1 = 0;
+  for (let i = 0; i < pts.length; i += 2) {
+    x0 = Math.min(x0, pts[i]); x1 = Math.max(x1, pts[i]);
+    y0 = Math.min(y0, pts[i + 1]); y1 = Math.max(y1, pts[i + 1]);
+  }
+  const pad = Math.ceil(settings.blur) + 2; // half resolution
+  const left = Math.floor(x0 * w) - pad, bottom = Math.floor(y0 * h) - pad;
+  gl.scissor(left, bottom, Math.ceil(x1 * w) + pad - left, Math.ceil(y1 * h) + pad - bottom);
+  gl.viewport(0, 0, w, h);
+  gl.useProgram(p.p); gl.bindVertexArray(quadVao);
+  bindTex(2, warpFbo.second, p, 'uSkin'); bindOcc(3, p);
+  const stepPx = settings.blur / 6;
+  for (let pass = 0; pass < 2; pass++) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, pass ? blurB.fb : blurA.fb);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    bindTex(0, pass ? blurA.tex : warpFbo.tex, p, 'uSrc');
+    bindTex(1, pass ? blurA.second : camTex, p, 'uDst');
+    gl.uniform2f(p.u.uStep, pass ? 0 : stepPx / W, pass ? stepPx / H : 0);
+    gl.uniform1i(p.u.uPass, pass);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.disable(gl.SCISSOR_TEST);
+  }
 }
 
 const VIEWS = ['final', 'warp', 'mask', 'feather', 'mesh', 'occlusion'];
@@ -575,7 +608,7 @@ function updateHoles(pts) {
 function render(livePts, freshFrame) {
   if (freshFrame) {
     gl.bindTexture(gl.TEXTURE_2D, camTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frameSource);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frameSource);
   }
 
   const active = livePts && warpCount && state.amount * state.sure > 0;
@@ -599,8 +632,7 @@ function render(livePts, freshFrame) {
     updateHoles(livePts);
     gl.uniform4fv(P.warp.u.uRight, holeData[0]); gl.uniform4fv(P.warp.u.uLeft, holeData[1]);
     gl.drawElements(gl.TRIANGLES, warpCount, gl.UNSIGNED_SHORT, 0);
-    maskedBlur(warpFbo.tex, srcBlur);
-    maskedBlur(camTex, dstBlur);
+    maskedBlur(livePts);
   }
 
   composite(SHADER_VIEW[settings.view] ?? 0, active);
@@ -612,8 +644,8 @@ function composite(view, active) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
   gl.uniform1i(p.u.uScreen, 1); gl.uniform1i(p.u.uMirror, settings.mirror ? 1 : 0);
   bindTex(0, camTex, p, 'uCam'); bindTex(1, warpFbo.tex, p, 'uWarp');
-  bindTex(2, srcBlur.tex, p, 'uSrcBlur'); bindTex(3, dstBlur.tex, p, 'uDstBlur'); bindOcc(4, p);
-  bindTex(5, warpFbo.skin, p, 'uSkin');
+  bindTex(2, blurB.tex, p, 'uSrcBlur'); bindTex(3, blurB.second, p, 'uDstBlur'); bindOcc(4, p);
+  bindTex(5, warpFbo.second, p, 'uSkin');
   gl.uniform1f(p.u.uAmount, active ? state.amount * state.sure : 0);
   gl.uniform1i(p.u.uView, view);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -669,14 +701,15 @@ function mergeLayers(x, y, s) {
       for (let i = 0; i < occ.buf.length; i++) { occ.buf[i] = Math.max(occ.buf[i], L.body[i] * 255); occ.mask[i] = Math.max(occ.mask[i], L.live[i] * 255); }
       continue;
     }
+    const { live, body } = L;
     const k = s / L.s, { i: xi, f: xf } = resampleRow, max = OCC_N - 1.001;
     for (let u = 0; u < OCC_N; u++) { const v = Math.max(0, Math.min(max, (x - L.x - L.dx) / L.s * OCC_N + (u + 0.5) * k - 0.5)); xi[u] = v; xf[u] = v - xi[u]; }
     for (let j = 0, o = 0; j < OCC_N; j++) {
       const v = Math.max(0, Math.min(max, (y - L.y - L.dy) / L.s * OCC_N + (j + 0.5) * k - 0.5)), r = (v | 0) * OCC_N, fy = v - (v | 0);
       for (let u = 0; u < OCC_N; u++, o++) {
         const a = r + xi[u], fx = xf[u], w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
-        const at = (d) => (d[a] * w00 + d[a + 1] * w10 + d[a + OCC_N] * w01 + d[a + OCC_N + 1] * w11) * 255;
-        const m = at(L.live), b = at(L.body);
+        const m = (live[a] * w00 + live[a + 1] * w10 + live[a + OCC_N] * w01 + live[a + OCC_N + 1] * w11) * 255;
+        const b = (body[a] * w00 + body[a + 1] * w10 + body[a + OCC_N] * w01 + body[a + OCC_N + 1] * w11) * 255;
         if (m > occ.mask[o]) occ.mask[o] = m;
         if (b > occ.buf[o]) occ.buf[o] = b;
       }
@@ -724,7 +757,7 @@ function updateOcclusion(pts, both = OCC_BOTH) {
   });
   occ.last = performance.now() - t0; occ.ms += (occ.last - occ.ms) * 0.1;
   gl.bindTexture(gl.TEXTURE_2D, occTex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, OCC_N, OCC_N, 0, gl.RED, gl.UNSIGNED_BYTE, occ.mask);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, OCC_N, OCC_N, gl.RED, gl.UNSIGNED_BYTE, occ.mask);
   occ.rect.set([x / W, y / H, s / W, s / H]);
   occ.frac = tot ? n / tot : 0;
   occ.on = true;
@@ -1161,7 +1194,10 @@ let trackerAt = 0;
 
 // ---------------------------------------------------------------- HUD + mesh overlay
 const overlay = $('#overlay'), octx = overlay.getContext('2d');
+let meshDrawn = false;
 function drawOverlay(pts) {
+  if (!meshDrawn && settings.view !== 'mesh') return;
+  meshDrawn = settings.view === 'mesh' && !!pts;
   octx.clearRect(0, 0, overlay.width, overlay.height);
   if (settings.view !== 'mesh' || !pts) return;
   const tx = (x) => (settings.mirror ? 1 - x : x) * W;
@@ -1338,6 +1374,9 @@ function benchStep(lm, t) {
 }
 
 let lastResult = null, lastPts = null, lastT = performance.now(), fps = 0, trackMs = 0, trackLast = 0;
+// A display refresh without a new camera frame usually needs no GPU
+// work. Still repaint fades, a newly arrived edit and controls immediately.
+const displayed = {};
 function loop(t) {
   if (bench) {
     if (window.__bench) return; // done
@@ -1371,9 +1410,17 @@ function loop(t) {
   state.amount += Math.sign(state.target - state.amount) * Math.min(Math.abs(state.target - state.amount), dt / 0.8);
   state.sure = Math.max(0, Math.min(1, state.sure + (state.unsure ? -dt / 0.2 : dt / 0.3)));
   if (state.amount === 0 && state.target === 0 && state.phase === 'idle') warpCount = 0;
-  const active = render(pts, fresh);
+  const mix = state.amount * state.sure;
+  const redraw = fresh || debugOn || displayed.pts !== pts || displayed.mix !== mix || displayed.edit !== state.thumb ||
+    displayed.view !== settings.view || displayed.mirror !== settings.mirror || displayed.blur !== settings.blur;
+  if (redraw) {
+    displayed.active = render(pts, fresh);
+    displayed.pts = pts; displayed.mix = mix; displayed.edit = state.thumb;
+    displayed.view = settings.view; displayed.mirror = settings.mirror; displayed.blur = settings.blur;
+  }
+  const active = displayed.active;
   maybeReveal(active, t);
-  if (dbg) dbg.frame({ pts, fresh, active, t });
+  if (dbg) dbg.frame({ pts, fresh, active, t, redraw });
   else { drawOverlay(pts); drawHud(fps); }
   requestAnimationFrame(loop);
 }

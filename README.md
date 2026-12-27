@@ -74,6 +74,19 @@ decide how much of the lid should be visible through gaps between fingers.
 The tracker can still drift when the whole face is hidden during fast motion.
 Speech, strong side lighting and fingers crossing a lid are useful cases to check.
 
+### Mobile performance
+
+The tracker computes image gradients only inside the patches it samples.
+It caches the clean keyframe's patches and their structure tensors, and
+reuses grayscale storage as the face crop moves and changes size. Touch
+devices use 13 × 13 patches. Desktop devices use 17 × 17.
+
+The renderer blurs the live and edited images together in two passes,
+sharing the skin and occlusion weights. Both passes cover the eye mesh
+plus the blur radius. With a stationary overlay, display refreshes between
+camera frames can reuse the last composite. Fades, edits and changes to
+the view, blur or mirror controls still trigger a redraw.
+
 ### Earlier occlusion benchmarks
 
 A hand held over half the face or more, trembling slightly (`&hand=half|most`, cut from generated photos of the test
@@ -165,6 +178,15 @@ app's default model and fallback. Later runs reuse the edit. Use distinct
 clip filenames and run labels. Add `--phone` on **both** runs for the
 touchscreen flow window. Set `REPLAY_VULKAN=1` to use Vulkan on supported
 machines. The browser loads the same model assets as the app.
+
+To profile a cached recording, run
+`node bench/replay.mjs test-videos/example.mov --phone --throttle 3 --run slow`.
+Chromium slows the page CPU by the requested factor. GPU performance still
+depends on the host. The trace records `frameMs` from camera snapshot through
+the final WebGL draw, including a one-pixel readback to wait for the GPU.
+Video decoding, diagnostic masks and encoding are outside the timer.
+The summary skips the first 20 frames for warmup on longer clips.
+`refreshRedraw` records whether the extra screen refresh issued a new draw.
 
 Each run processes every decoded frame using its original timestamp,
 with the edit installed from the start and one simulated extra redraw per

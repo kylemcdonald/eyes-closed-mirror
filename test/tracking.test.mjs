@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { EyeTemplate, FusedTracker, buildPyramid } from '../public/flow.js';
+import { EyeTemplate, FusedTracker, HW, buildPyramid, lucasKanade, setWindow } from '../public/flow.js';
 
 // A reproducible surface with two-dimensional detail, optionally lit by
 // a single colour. The occluder has different motion from the surface.
@@ -24,6 +24,62 @@ function frame(shift = 0, cover = 0, red = false) {
 const points = new Float32Array(Array.from({ length: 64 }, (_, i) =>
   [48 + 12 * (i % 8), 60 + 9 * Math.floor(i / 8)]).flat());
 const ref = { xy: points, z: new Float32Array(64) };
+
+test('clipped windows keep one-sided image gradients before interpolation', t => {
+  const initial = HW;
+  t.after(() => setWindow(initial));
+  setWindow(2);
+  const pixels = new Uint8ClampedArray(16 * 16 * 4);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const i = 4 * (16 * y + x);
+    pixels.fill(x * x + y * y, i, i + 3);
+  }
+  const p = buildPyramid(pixels, 16, 16, 0, 0);
+  const q = [], out = [];
+  lucasKanade(p, p, [0, 0], 1, null, out, q, [], null, 1e-4, null, null, 1);
+  assert.deepEqual(out, [0, 0]);
+  // The clamped derivatives along each axis are [1, 1, 1, 2, 4].
+  // The structure tensor has diagonal entries 115 and cross term 81.
+  assert.equal(q[0], (115 - 81) / 25);
+});
+
+test('cached matches follow changes in point, window and recycled image storage', t => {
+  const initial = HW;
+  t.after(() => setWindow(initial));
+  const pyramid = (shift, w, reuse) =>
+    buildPyramid(frame(shift).getImageData(0, 0, w, size).data, w, size, 0, 0, reuse);
+  const cur = pyramid(3, size);
+  const match = (prev, x) => {
+    const out = [], q = [], r = [], corr = [];
+    lucasKanade(prev, cur, [x, 60.5], 1, null, out, q, r, null, 1e-4, [1, 0, 0, 1], corr, 3);
+    assert.ok(q[0] > 0 && corr[0] > 0.99);
+    return { out, q, r, corr };
+  };
+  const ref = pyramid(0, size);
+  const first = match(ref, 62);
+  assert.deepEqual(match(ref, 62), first);
+  assert.deepEqual(match(ref, 73), match(pyramid(0, size), 73));
+  setWindow(6);
+  assert.deepEqual(match(ref, 73), match(pyramid(0, size), 73));
+  const smaller = pyramid(2, size - 8, ref);
+  assert.equal(smaller.levels[0].data.buffer, ref.levels[0].data.buffer);
+  assert.equal(smaller.levels[0].data.length, (size - 8) * size);
+  assert.deepEqual(match(smaller, 73), match(pyramid(2, size - 8), 73));
+});
+
+test('rotating clean references reuses three pyramids without overwriting the active one', () => {
+  const tracker = new FusedTracker(64);
+  const buffers = new Set();
+  for (let i = 0; i < 16; i++) {
+    const pinned = tracker.reference?.pyr;
+    tracker.update(frame(), size, size, points);
+    const storage = tracker.pyr.levels[0].data.buffer;
+    assert.notEqual(storage, pinned?.levels[0].data.buffer);
+    buffers.add(storage);
+    tracker.remember(ref);
+  }
+  assert.equal(buffers.size, 3);
+});
 
 test('both sides follow the visible texture during a detector dropout', () => {
   const tracker = new FusedTracker(64);

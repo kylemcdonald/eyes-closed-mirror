@@ -8,22 +8,28 @@ const MAX_ITER = 12;
 const PRESERVE = 2;
 
 // ---------------------------------------------------------------- grayscale pyramid of a region of the frame
+// A small change in face size changes the crop dimensions. Reuse the
+// storage across those changes instead of reallocating every level.
+function levelData(old, size) {
+  if (old?.length === size) return old;
+  if (old && old.buffer.byteLength >= size * 4) return new Float32Array(old.buffer, 0, size);
+  const capacity = Math.ceil(size / 4096) * 4096;
+  return new Float32Array(new ArrayBuffer(4 * capacity), 0, size);
+}
 export function buildPyramid(rgba, w, h, x0, y0, reuse) {
   const levels = [];
-  let lw = w, lh = h;
-  let g = reuse?.levels[0]?.data.length === w * h ? reuse.levels[0].data : new Float32Array(w * h);
+  const g = levelData(reuse?.levels[0]?.data, w * h);
   // Keep contrast in saturated light. Standard luma throws away most of
   // the texture when a single colour channel carries nearly all the detail.
   for (let i = 0, j = 0; i < w * h; i++, j += 4) {
     const r = rgba[j], green = rgba[j + 1], b = rgba[j + 2];
     g[i] = Math.max(0.299 * r + 0.587 * green + 0.114 * b, 0.72 * Math.max(r, green, b));
   }
-  levels.push({ data: g, w: lw, h: lh });
+  levels.push({ data: g, w, h });
   for (let L = 1; L < LEVELS; L++) {
     const src = levels[L - 1];
     const nw = src.w >> 1, nh = src.h >> 1;
-    const prevBuf = reuse?.levels[L]?.data;
-    const d = prevBuf && prevBuf.length === nw * nh ? prevBuf : new Float32Array(nw * nh);
+    const d = levelData(reuse?.levels[L]?.data, nw * nh);
     const s = src.data, sw = src.w;
     for (let y = 0; y < nh; y++) {
       const r0 = 2 * y * sw, r1 = r0 + sw;
@@ -34,26 +40,7 @@ export function buildPyramid(rgba, w, h, x0, y0, reuse) {
     }
     levels.push({ data: d, w: nw, h: nh });
   }
-  for (let L = 0; L < LEVELS; L++) gradients(levels[L], reuse?.levels[L]);
   return { levels, x0, y0, w, h };
-}
-
-// Central-difference gradients of a level, once per frame (the LK template step used to recompute them
-// for every window pixel of every point).
-function gradients(l, reuse) {
-  const { data: d, w, h } = l, n = w * h;
-  const gx = reuse?.gx?.length === n ? reuse.gx : new Float32Array(n);
-  const gy = reuse?.gy?.length === n ? reuse.gy : new Float32Array(n);
-  for (let y = 0; y < h; y++) {
-    const r = y * w, up = y > 0 ? r - w : r, dn = y < h - 1 ? r + w : r;
-    const ky = y > 0 && y < h - 1 ? 0.5 : 1;
-    for (let x = 0; x < w; x++) {
-      const i = r + x;
-      gx[i] = x > 0 && x < w - 1 ? 0.5 * (d[i + 1] - d[i - 1]) : x === 0 ? d[i + 1] - d[i] : d[i] - d[i - 1];
-      gy[i] = ky * (d[dn + x] - d[up + x]);
-    }
-  }
-  l.gx = gx; l.gy = gy;
 }
 
 function sample(l, x, y) {
@@ -67,48 +54,115 @@ function sample(l, x, y) {
   return a + (b - a) * fy;
 }
 
-// Fill `out` with the (2HW+1)^2 window of `d` (a level's data, gx or gy) centred at (x, y), bilinear.
+// Fill `out` with the (2hw+1)^2 window of a level centred at (x, y), bilinear.
 // Every pixel of a window shares the same sub-pixel fraction, so the weights are computed once; only windows
 // that touch the border take the slow clamped path.
-function sampleWin(l, d, x, y, out) {
+function sampleWin(l, x, y, out, hw) {
+  const d = l.data;
   const w = l.w, h = l.h;
   const ix = Math.floor(x), iy = Math.floor(y);
-  if (ix - HW < 0 || iy - HW < 0 || ix + HW + 1 > w - 1 || iy + HW + 1 > h - 1) {
-    const src = { w, h, data: d };
+  if (ix - hw < 0 || iy - hw < 0 || ix + hw + 1 > w - 1 || iy + hw + 1 > h - 1) {
     let k = 0;
-    for (let wy = -HW; wy <= HW; wy++) for (let wx = -HW; wx <= HW; wx++) out[k++] = sample(src, x + wx, y + wy);
+    for (let wy = -hw; wy <= hw; wy++) for (let wx = -hw; wx <= hw; wx++) out[k++] = sample(l, x + wx, y + wy);
     return;
   }
   const fx = x - ix, fy = y - iy;
   const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
   let k = 0;
-  for (let wy = -HW; wy <= HW; wy++) {
-    let i = (iy + wy) * w + ix - HW;
-    for (let wx = -HW; wx <= HW; wx++, i++) out[k++] = w00 * d[i] + w10 * d[i + 1] + w01 * d[i + w] + w11 * d[i + w + 1];
+  for (let wy = -hw; wy <= hw; wy++) {
+    let i = (iy + wy) * w + ix - hw;
+    for (let wx = -hw; wx <= hw; wx++, i++) out[k++] = w00 * d[i] + w10 * d[i + 1] + w01 * d[i + w] + w11 * d[i + w + 1];
   }
 }
 
-// Same, but the window is warped by the 2x2 linear map A = [a, b, c, d] (sample at (x, y) + A (wx, wy)).
-function sampleWinAffine(l, d, x, y, A, out) {
-  const w = l.w, h = l.h, [a, b, c, e] = A;
-  const rx = HW * (Math.abs(a) + Math.abs(b)) + 1, ry = HW * (Math.abs(c) + Math.abs(e)) + 1;
-  const inside = x - rx >= 0 && y - ry >= 0 && x + rx < w - 1 && y + ry < h - 1;
-  const src = inside ? null : { w, h, data: d };
+// Every keyframe patch has the same projected rotation and scale.
+// Compute the offsets once for the whole search, across pyramid levels.
+function prepareWarp(A) {
   let k = 0;
-  for (let wy = -HW; wy <= HW; wy++) {
-    for (let wx = -HW; wx <= HW; wx++, k++) {
-      const px = x + a * wx + b * wy, py = y + c * wx + e * wy;
-      if (!inside) { out[k] = sample(src, px, py); continue; }
-      const ix = px | 0, iy = py | 0, fx = px - ix, fy = py - iy, i = iy * w + ix;
-      const top = d[i] + (d[i + 1] - d[i]) * fx, bot = d[i + w] + (d[i + w + 1] - d[i + w]) * fx;
-      out[k] = top + (bot - top) * fy;
+  for (let y = -HW; y <= HW; y++) for (let x = -HW; x <= HW; x++, k++) {
+    offsetX[k] = A[0] * x + A[1] * y;
+    offsetY[k] = A[2] * x + A[3] * y;
+  }
+  extentX = HW * (Math.abs(A[0]) + Math.abs(A[1])) + 1;
+  extentY = HW * (Math.abs(A[2]) + Math.abs(A[3])) + 1;
+}
+
+function sampleWarp(l, x, y, out) {
+  const w = l.w, d = l.data;
+  if (x < extentX || y < extentY || x + extentX >= w - 1 || y + extentY >= l.h - 1) {
+    for (let k = 0; k < N_WIN; k++) out[k] = sample(l, x + offsetX[k], y + offsetY[k]);
+    return;
+  }
+  for (let k = 0; k < N_WIN; k++) {
+    const px = x + offsetX[k], py = y + offsetY[k];
+    const ix = px | 0, iy = py | 0, fx = px - ix, fy = py - iy, i = iy * w + ix;
+    const top = d[i] + (d[i + 1] - d[i]) * fx, bot = d[i + w] + (d[i + w + 1] - d[i + w]) * fx;
+    out[k] = top + (bot - top) * fy;
+  }
+}
+
+let N_WIN, scratch, J, gradX, gradY, offsetX, offsetY, extentX, extentY;
+export function setWindow(hw) {
+  HW = hw;
+  N_WIN = (2 * HW + 1) ** 2;
+  scratch = newPatch();
+  J = new Float32Array(N_WIN);
+  offsetX = new Float64Array(N_WIN); offsetY = new Float64Array(N_WIN);
+  gradX = { data: new Float32Array((2 * HW + 2) ** 2) };
+  gradY = { data: new Float32Array((2 * HW + 2) ** 2) };
+}
+setWindow(HW);
+
+function newPatch() {
+  return { T: new Float32Array(N_WIN), GX: new Float32Array(N_WIN), GY: new Float32Array(N_WIN) };
+}
+
+// The clean keyframe is matched many times. Its pixels, gradients and
+// normal equations are fixed until the keyframe or window changes.
+// Previous-frame flow uses a single shared workspace instead.
+function templateAt(P, x0, y0, index) {
+  let patch = scratch;
+  if (index >= 0) {
+    const patches = P.patches ??= [];
+    patch = patches[index];
+    if (!patch || patch.T.length !== N_WIN) patch = patches[index] = newPatch();
+    else if (patch.x === x0 && patch.y === y0) return patch;
+    patch.x = x0; patch.y = y0;
+  }
+  const { T, GX, GY } = patch;
+  // Differentiate only the source pixels this patch samples, plus
+  // the extra row/column for interpolation. At a frame edge retain
+  // the one-sided derivatives, even if the rest of the patch is clipped.
+  const { w, h, data } = P;
+  const x1 = Math.max(0, Math.min(w - 2, Math.floor(x0) - HW));
+  const y1 = Math.max(0, Math.min(h - 2, Math.floor(y0) - HW));
+  const cols = gradX.w = gradY.w = Math.min(2 * HW + 2, w - x1);
+  const rows = gradX.h = gradY.h = Math.min(2 * HW + 2, h - y1);
+  for (let y = 0, j = 0; y < rows; y++) {
+    const up = y + y1 > 0 ? w : 0, down = y + y1 < h - 1 ? w : 0;
+    const sy = up && down ? 0.5 : 1;
+    let i = (y + y1) * w + x1;
+    for (let x = x1; x < x1 + cols; x++, i++, j++) {
+      gradX.data[j] = x === 0 ? data[i + 1] - data[i] : x === w - 1 ? data[i] - data[i - 1] : 0.5 * (data[i + 1] - data[i - 1]);
+      gradY.data[j] = sy * (data[i + down] - data[i - up]);
     }
   }
+  sampleWin(P, x0, y0, T, HW);
+  sampleWin(gradX, x0 - x1, y0 - y1, GX, HW);
+  sampleWin(gradY, x0 - x1, y0 - y1, GY, HW);
+  let g11 = 0, g12 = 0, g22 = 0, sumX = 0, sumY = 0;
+  for (let k = 0; k < N_WIN; k++) {
+    const ix = GX[k], iy = GY[k];
+    g11 += ix * ix; g12 += ix * iy; g22 += iy * iy;
+    sumX += ix; sumY += iy;
+  }
+  const det = g11 * g22 - g12 * g12;
+  patch.g11 = g11; patch.g12 = g12; patch.g22 = g22;
+  patch.sumX = sumX; patch.sumY = sumY; patch.det = det;
+  const tr = g11 + g22;
+  patch.minEig = (tr - Math.sqrt(Math.max(0, tr * tr - 4 * det))) / (2 * N_WIN);
+  return patch;
 }
-
-let N_WIN, T, GX, GY, J;
-export function setWindow(hw) { HW = hw; N_WIN = (2 * HW + 1) ** 2; T = new Float32Array(N_WIN); GX = new Float32Array(N_WIN); GY = new Float32Array(N_WIN); J = new Float32Array(N_WIN); }
-setWindow(HW);
 
 // Track n points (frame pixel coords in `pts`) from pyramid `prev` to `cur`.
 // guess: optional initial displacement per point. Writes positions to `out`, and per point
@@ -118,6 +172,7 @@ setWindow(HW);
 // corr: normalized texture correlation at the finest level. A skipped patch
 // is invalidated unless marked PRESERVE when combining two keyframes.
 export function lucasKanade(prev, cur, pts, n, guess, out, quality, residual, skip = null, eps2 = 1e-4, warp = null, corr = null, levels = LEVELS) {
+  if (warp) prepareWarp(warp);
   for (let i = 0; i < n; i++) {
     if (skip?.[i] === PRESERVE) continue;
     if (corr) corr[i] = 0;
@@ -132,46 +187,43 @@ export function lucasKanade(prev, cur, pts, n, guess, out, quality, residual, sk
       // Each pyramid pixel is centred on the block of pixels averaged into it.
       const ux = (px - prev.x0 + 0.5) * s - 0.5, uy = (py - prev.y0 + 0.5) * s - 0.5;
       const ox = (prev.x0 - cur.x0) * s, oy = (prev.y0 - cur.y0) * s;
-      sampleWin(P, P.data, ux, uy, T); sampleWin(P, P.gx, ux, uy, GX); sampleWin(P, P.gy, ux, uy, GY);
-      let g11 = 0, g12 = 0, g22 = 0, k = 0;
-      for (k = 0; k < N_WIN; k++) { const ix = GX[k], iy = GY[k]; g11 += ix * ix; g12 += ix * iy; g22 += iy * iy; }
-      const det = g11 * g22 - g12 * g12;
+      const patch = templateAt(P, ux, uy, warp ? i : -1);
+      const { T, GX, GY, g11, g12, g22, sumX, sumY, det } = patch;
       if (det < 1e-6) { ok = false; break; }
-      let meanT = 0;
-      for (let j = 0; j < N_WIN; j++) meanT += T[j];
-      meanT /= N_WIN;
-      if (L === 0) {
-        const tr = g11 + g22;
-        minEig = (tr - Math.sqrt(Math.max(0, tr * tr - 4 * det))) / 2 / N_WIN;
-      }
-      let vx = 0, vy = 0;
+      if (L === 0) minEig = patch.minEig;
+      let k;
+      let vx = 0, vy = 0, off = 0;
       for (let it = 0; it < MAX_ITER; it++) {
-        let bx = 0, by = 0, e = 0, meanJ = 0;
+        let bx = 0, by = 0, sum = 0;
         const cx = ux + gx + vx + ox, cy = uy + gy + vy + oy;
-        if (warp) sampleWinAffine(C, C.data, cx, cy, warp, J); else sampleWin(C, C.data, cx, cy, J);
-        for (k = 0; k < N_WIN; k++) meanJ += J[k];
-        // brightness offset compensation: camera auto-exposure shouldn't read as motion
-        const off = meanT - meanJ / N_WIN;
+        if (warp) sampleWarp(C, cx, cy, J); else sampleWin(C, cx, cy, J, HW);
+        // Factor the mean brightness offset out of the dot products so
+        // each iteration reads the current patch only once.
         for (k = 0; k < N_WIN; k++) {
-          const dI = T[k] - J[k] - off;
-          bx += dI * GX[k]; by += dI * GY[k]; e += Math.abs(dI);
+          const diff = T[k] - J[k];
+          bx += diff * GX[k]; by += diff * GY[k]; sum += diff;
         }
-        res = e / N_WIN;
+        off = sum / N_WIN;
+        bx -= off * sumX; by -= off * sumY;
         const ex = (g22 * bx - g12 * by) / det, ey = (g11 * by - g12 * bx) / det;
         // the step is in template coordinates; map it into the current image
         if (warp) { vx += warp[0] * ex + warp[1] * ey; vy += warp[2] * ex + warp[3] * ey; } else { vx += ex; vy += ey; }
         if (ex * ex + ey * ey < eps2) break;
       }
       if (L > 0) { gx = 2 * (gx + vx); gy = 2 * (gy + vy); } else { gx += vx; gy += vy; }
-      // A smooth finger can give a small absolute error on a dim patch.
-      // Require the original texture to be present too, allowing exposure changes.
-      if (corr && L === 0) {
-        let tt = 0, tj = 0, jj = 0, sum = 0;
-        for (k = 0; k < N_WIN; k++) {
-          const a = T[k] - meanT, b = J[k];
-          tt += a * a; tj += a * b; jj += b * b; sum += b;
+      // Only the final full-resolution residual is used for rejection.
+      if (L === 0) {
+        for (k = 0; k < N_WIN; k++) res += Math.abs(T[k] - J[k] - off);
+        res /= N_WIN;
+        if (corr) {
+          let tt = 0, tj = 0, jj = 0, st = 0, sj = 0;
+          for (k = 0; k < N_WIN; k++) {
+            const a = T[k], b = J[k];
+            tt += a * a; tj += a * b; jj += b * b; st += a; sj += b;
+          }
+          const energy = (tt - st * st / N_WIN) * (jj - sj * sj / N_WIN);
+          corr[i] = (tj - st * sj / N_WIN) / Math.sqrt(Math.max(1, energy));
         }
-        corr[i] = tj / Math.sqrt(Math.max(1, tt * (jj - sum * sum / N_WIN)));
       }
     }
     out[2 * i] = px + gx; out[2 * i + 1] = py + gy;
@@ -327,7 +379,7 @@ export class FusedTracker {
     this.q = new Float32Array(n); this.r = new Float32Array(n); this.w = new Float32Array(n);
     this.corr = new Float32Array(n);
     this.ignore = new Uint8Array(n);       // 1 = point is covered (e.g. by a hand): its flow follows the occluder
-    this.pyr = null; this.spare = null;
+    this.pyr = null; this.spare = null; this.retired = null;
     this.alpha = 0.1;    // detector weight per frame for small (noise-level) disagreements
     this.sigmaFrac = 0.012; // disagreement scale (fraction of eye-band width) above which the detector takes over
     this.snapPx = 12;    // if detection and prediction disagree by more than this (median), re-sync
@@ -346,7 +398,7 @@ export class FusedTracker {
     this.stats = {};
   }
   reset() {
-    this.pts = this.pyr = this.key = this.home = this.reference = null;
+    this.pts = this.pyr = this.key = this.home = this.reference = this.retired = null;
     this.rigid = this.rigidOk = this.head.valid = false;
     this.visible.fill(0);
   }
@@ -357,6 +409,9 @@ export class FusedTracker {
     if (!this.pyr || !this.pts || this.rigid || this.suspect || (this.reference && this.age % 5)) return;
     const r = this.reference ??= { xy: new Float32Array(2 * this.nRef), z: new Float32Array(this.nRef) };
     r.xy.set(ref3d.xy); r.xy.set(this.pts); r.z.set(ref3d.z);
+    // Pinning the current frame takes one buffer out of circulation.
+    // Return the old reference in its place on the next rotation.
+    if (r.pyr !== this.pyr) this.retired = r.pyr;
     r.pyr = this.pyr;
   }
 
@@ -458,7 +513,8 @@ export class FusedTracker {
     }
     // Keep active references out of the reusable pyramid buffers.
     const saved = this.pyr === this.key || this.pyr === this.home?.key || this.pyr === this.reference?.pyr;
-    this.spare = saved ? null : this.pyr;
+    this.spare = saved ? this.retired : this.pyr;
+    this.retired = null;
     this.pyr = cur;
     const t3 = performance.now(), ema = (k, v) => { this.stats[k] = this.stats[k] == null ? v : this.stats[k] + (v - this.stats[k]) * 0.05; };
     ema(this.rigid ? 'lkRigidAvg' : 'lkAvg', t2 - t1); ema('readAvg', t1 - t0); ema(this.rigid ? 'fitRigidAvg' : 'fitAvg', t3 - t2);
