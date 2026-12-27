@@ -35,9 +35,10 @@ export async function faceTriangles() {
 }
 
 // Occlusion: the multiclass selfie segmenter labels every pixel as background / hair / body-skin / face-skin /
-// clothes / other. A hand is body-skin, so "body-skin + clothes" over the eye region is what must stay in front.
+// clothes / other. The eyes are only drawn on face-skin, so whatever else is there (hand, hair, glasses frames, an
+// object) stays in front. "Body-skin + clothes" (a hand or sleeve) additionally tells the tracker what is covered.
 // (bench/occlusion.html compares this with a hand-landmarker polygon: IoU 0.82 vs 0.41, no false positives.)
-export const SEG_BODY_SKIN = 2, SEG_CLOTHES = 4;
+export const SEG_BODY_SKIN = 2, SEG_FACE_SKIN = 3, SEG_CLOTHES = 4;
 const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
 export async function createSegmenter() {
   const { mod, fileset } = await vision();

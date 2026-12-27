@@ -4,10 +4,10 @@
 // 3. Find landmarks in the returned image, triangulate the *stable* eye-region landmarks (not the lids).
 // 4. Every frame: warp the closed-eye image onto the live face with that mesh, then blend it with the
 //    FaceSubstitution clone trick: out = src + blur(live) - blur(src), with both blurs masked to the mesh.
-// 5. Occlusion: a segmenter finds hands (body skin) over the eye region; there the live frame stays on top.
+// 5. Occlusion: a segmenter labels the face skin; the eyes are drawn only there, so anything in front stays on top.
 // Startup is parallel: the tracker downloads while the camera opens, and the first frame is sent for editing
 // before the tracker is ready, so the mirror can open with the eyes already closed.
-import { createLandmarker, createSegmenter, SEG_BODY_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, EYE_R, EYE_L, eyesClosedScore, stableDrift, faceTriangles } from './face.js';
+import { createLandmarker, createSegmenter, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, EYE_R, EYE_L, eyesClosedScore, stableDrift, faceTriangles } from './face.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { FusedTracker, setWindow, setKeyEps } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap, occlusion mask every other frame
@@ -232,12 +232,12 @@ function drawDemoMesh(T) {
   g.drawElements(g.TRIANGLES, m.n, g.UNSIGNED_SHORT, 0);
   frameCtx.drawImage(m.canvas, 0, 0);
 }
-// Demo occluder (&hand=open|down): a real hand photo (bench/hands, cut out by bench/make-hands.py) that
+// Demo occluder (&hand=open|down|point): a real hand photo (bench/hands, cut out by bench/make-hands.py) that
 // periodically rises over one eye, slides across to the other and drops away. It is drawn in face-image
 // coordinates, so it moves with the head, and into handGT too: the ground truth for the occlusion benchmark.
 const demoHand = params.get('hand');
 let handImg = null, handGT = null, demoEyes = null;
-if (demoHand) { handImg = new Image(); handImg.src = `/bench/hands/${demoHand === 'down' ? 'down' : 'open'}.png`; }
+if (demoHand) { handImg = new Image(); handImg.src = `/bench/hands/${['down', 'point'].includes(demoHand) ? demoHand : 'open'}.png`; }
 const HAND_KEYS = [ // [phase, x, y, rot]: offsets from the right eye in inter-ocular distances
   [0.00, 0.1, 2.6, 0.2], [0.14, 0.0, 0.55, 0.15], [0.32, 0.1, 0.6, 0.1], [0.50, 1.0, 0.7, -0.15],
   [0.66, 1.05, 0.65, -0.1], [0.80, 0.9, 2.6, -0.2], [1.00, 0.1, 2.6, 0.2],
@@ -254,7 +254,21 @@ function drawDemoHand(c, t) {
   const [hx, hy, rot] = handPose(t), { r, iod } = demoEyes;
   const hh = 2.4 * iod, hw = hh * handImg.width / handImg.height;
   c.translate(r[0] + hx * iod, r[1] + hy * iod); c.rotate(rot);
+  // point: one raised finger, which is off-centre in the cutout; bring the fingertip onto the eye
+  if (demoHand === 'point') { c.drawImage(handTone ??= toneHand(), -hw * 0.72, -hh * 0.36, hw, hh); return; }
   c.drawImage(handImg, -hw / 2, -hh / 2, hw, hh);
+}
+// The pointing hand in the test face's own skin colour (from its cheek), the hard case: your own finger on your face.
+let handTone = null;
+function toneHand() {
+  const c = Object.assign(document.createElement('canvas'), { width: handImg.width, height: handImg.height }), x = c.getContext('2d');
+  const mean = (d) => { const m = [0, 0, 0]; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 200) { n++; for (let j = 0; j < 3; j++) m[j] += d[i + j]; } return m.map((v) => v / n); };
+  const [px, py] = demoEyes.cheek; x.drawImage(demoImg, px - 8, py - 8, 16, 16, 0, 0, 16, 16);
+  const skin = mean(x.getImageData(0, 0, 16, 16).data);
+  x.clearRect(0, 0, c.width, c.height); x.drawImage(handImg, 0, 0);
+  const img = x.getImageData(0, 0, c.width, c.height), hand = mean(img.data);
+  for (let i = 0; i < img.data.length; i += 4) for (let j = 0; j < 3; j++) img.data[i + j] *= skin[j] / hand[j];
+  x.putImageData(img, 0, 0); return c;
 }
 let noiseTiles = null;
 function drawDemo(t) {
@@ -302,16 +316,16 @@ const gl = canvas.getContext('webgl2', { premultipliedAlpha: false, preserveDraw
 canvas.addEventListener('webglcontextlost', (e) => e.preventDefault());
 canvas.addEventListener('webglcontextrestored', () => location.reload());
 
-// Occluder mask (hands etc.): the segmenter's output for a square crop around the eye region, sampled through
-// uOccRect (crop origin + size in normalized frame coords). The segmenter's soft edges spill into the gaps
-// between fingers, so the edge is placed fairly high: in the hand benchmark (&hand=open&bench=300) a 0.7 cut
-// gives IoU 0.79-0.81 at 94-95% recall, vs 0.71 at 0.2 (which covers nearly every hand pixel but also the gaps).
+// Occluder mask: 1 - face skin, from the segmenter's output for a square crop around the eye region, sampled through
+// uOccRect (crop origin + size in normalized frame coords). Where it is 1 the live frame is kept, and neither image
+// is sampled for the clone blur. The edge sits below 0.5 because a finger over the face is often labelled only
+// halfheartedly, and an eye showing through a finger looks far worse than a slightly wide edge.
 const OCC_GLSL = `
 uniform sampler2D uOcc; uniform vec4 uOccRect; uniform float uOccOn;
 float occAt(vec2 uv) {
   vec2 q = (uv - uOccRect.xy) / uOccRect.zw;
   if (uOccOn < 0.5 || q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) return 0.0;
-  return smoothstep(0.5, 0.8, texture(uOcc, q).r);
+  return smoothstep(0.25, 0.6, texture(uOcc, q).r);
 }`;
 
 const VS_QUAD = `#version 300 es
@@ -357,7 +371,7 @@ void main() {
     float g = exp(-float(i * i) / (2.0 * uSigma * uSigma));
     vec2 uv = vUv + float(i) * uStep;
     vec4 t = texture(uTex, uv);
-    // occluded pixels are left out too, or a hand's colour would bleed into the clone offset around it
+    // only face skin is sampled, or the colour of a hand or hair would bleed into the clone offset around it
     float m = uPass == 0 ? step(0.45, texture(uWarp, uv).a) * (1.0 - step(0.5, occAt(uv))) : t.a;
     sum += t.rgb * m * g; wsum += m * g; norm += g;
   }
@@ -575,13 +589,17 @@ function render(livePts, freshFrame) {
   return active;
 }
 
-// ---------------------------------------------------------------- occlusion (hands in front of the eyes)
+// ---------------------------------------------------------------- occlusion (anything in front of the eyes)
 // Each tracked frame, a square crop around the eye band is segmented at the model's native 256x256. Cropping
-// (instead of segmenting the whole frame) puts all 256 px where they matter: ~2 camera px per mask px.
-const OCC_N = 256;
+// (instead of segmenting the whole frame) puts the 256 px where they matter: ~2-3 camera px per mask px. But the
+// model needs to see that a finger belongs to a hand: with a crop 1.25x the band's width, a lone skin-coloured finger
+// was largely labelled face skin (66% found, sometimes none). 1.6x finds 97%+; much wider loses detail again.
+const OCC_N = 256, OCC_CROP = +(params.get('occcrop') ?? 1.6);
 const occ = {
   seg: null, loading: false, on: false, rect: new Float32Array([0, 0, 1, 1]), frac: 0, ms: 0,
-  canvas: null, ctx: null, buf: new Uint8Array(OCC_N * OCC_N),
+  canvas: null, ctx: null,
+  buf: new Uint8Array(OCC_N * OCC_N),  // hand or sleeve: steers the tracker and holds off captures
+  mask: new Uint8Array(OCC_N * OCC_N), // everything but face skin: where the live frame is kept
 };
 async function loadOcclusion() {
   if (occ.seg || occ.loading || !settings.occlusion) return;
@@ -598,8 +616,8 @@ function updateOcclusion(pts) {
   for (let i = 0; i < pts.length; i += 2) {
     x0 = Math.min(x0, pts[i]); x1 = Math.max(x1, pts[i]); y0 = Math.min(y0, pts[i + 1]); y1 = Math.max(y1, pts[i + 1]);
   }
-  // the band is wide and short; a square 1.25x its width also covers a hand's context below and above
-  const s = Math.max((x1 - x0) * W, (y1 - y0) * H) * 1.25, cx = (x0 + x1) / 2 * W, cy = (y0 + y1) / 2 * H;
+  // the band is wide and short; the square also covers a hand's context below and above
+  const s = Math.max((x1 - x0) * W, (y1 - y0) * H) * OCC_CROP, cx = (x0 + x1) / 2 * W, cy = (y0 + y1) / 2 * H;
   if (!occ.canvas) {
     occ.canvas = Object.assign(document.createElement('canvas'), { width: OCC_N, height: OCC_N });
     occ.ctx = occ.canvas.getContext('2d', { alpha: false });
@@ -609,7 +627,8 @@ function updateOcclusion(pts) {
   const t0 = performance.now();
   const r = occ.seg.segment(occ.canvas);
   const body = r.confidenceMasks[SEG_BODY_SKIN].getAsFloat32Array(), clothes = r.confidenceMasks[SEG_CLOTHES].getAsFloat32Array();
-  for (let i = 0; i < occ.buf.length; i++) occ.buf[i] = Math.min(1, body[i] + clothes[i]) * 255;
+  const face = r.confidenceMasks[SEG_FACE_SKIN].getAsFloat32Array();
+  for (let i = 0; i < occ.buf.length; i++) { occ.buf[i] = Math.min(1, body[i] + clothes[i]) * 255; occ.mask[i] = Math.max(0, Math.min(1, 1 - face[i])) * 255; }
   // share of the eye band's bounding box that is covered (gates captures, extends the face-lost grace)
   const toM = (v, c0) => Math.max(0, Math.min(OCC_N - 1, Math.round((v - c0) / s * OCC_N)));
   const bx0 = toM(x0 * W, cx - s / 2), bx1 = toM(x1 * W, cx - s / 2), by0 = toM(y0 * H, cy - s / 2), by1 = toM(y1 * H, cy - s / 2);
@@ -618,7 +637,7 @@ function updateOcclusion(pts) {
   r.close?.();
   occ.ms += (performance.now() - t0 - occ.ms) * 0.1;
   gl.bindTexture(gl.TEXTURE_2D, occTex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, OCC_N, OCC_N, 0, gl.RED, gl.UNSIGNED_BYTE, occ.buf);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, OCC_N, OCC_N, 0, gl.RED, gl.UNSIGNED_BYTE, occ.mask);
   occ.rect.set([(cx - s / 2) / W, (cy - s / 2) / H, s / W, s / H]);
   occ.frac = tot ? n / tot : 0;
   occ.on = true;
@@ -1206,7 +1225,9 @@ function loop(t) {
   requestAnimationFrame(loop);
 }
 
-// Occlusion benchmark (&hand=open&bench=N): IoU of the occluder mask vs the drawn hand, inside the eye band.
+// Occlusion benchmark (&hand=open&bench=N): the drawn mask (everything but face skin) vs the hand, inside
+// the eye band. Recall is the number to watch (what's missing is an eye showing through the hand); hair and glasses in
+// the band rightly count as occluders but lower the precision and IoU.
 function benchOcclusion(pts) {
   if (!handGT || !pts || !occ.on) return;
   const B = (bench.occ ??= { tp: 0, fp: 0, fn: 0, frames: 0, covered: 0, th: { 50: [0, 0, 0], 100: [0, 0, 0], 140: [0, 0, 0], 180: [0, 0, 0] } });
@@ -1218,7 +1239,7 @@ function benchOcclusion(pts) {
   let any = false;
   for (let y = 0; y < gh; y += 2) for (let x = 0; x < gw; x += 2) {
     const u = ((gx + x) / W - rx) / rw, v = ((gy + y) / H - ry) / rh;
-    const val = u >= 0 && v >= 0 && u < 1 && v < 1 ? occ.buf[Math.floor(v * OCC_N) * OCC_N + Math.floor(u * OCC_N)] : 0;
+    const val = u >= 0 && v >= 0 && u < 1 && v < 1 ? occ.mask[Math.floor(v * OCC_N) * OCC_N + Math.floor(u * OCC_N)] : 0;
     const p = val > 100;
     const g = gt[(y * gw + x) * 4 + 3] > 127;
     for (const [th, c] of Object.entries(B.th)) { const q = val > th; if (q && g) c[0]++; else if (q) c[1]++; else if (g) c[2]++; }
@@ -1250,7 +1271,7 @@ function showError(msg) {
       const r = imageLM.detect(demoImg).faceLandmarks[0];
       const P = (i) => [r[i].x * demoImg.width, r[i].y * demoImg.height, r[i].z * demoImg.width];
       if (params.get('motion') === 'turn') buildDemoMesh(r);
-      demoEyes = { r: [(P(33)[0] + P(133)[0]) / 2, (P(33)[1] + P(133)[1]) / 2], iod: Math.hypot(P(33)[0] - P(263)[0], P(33)[1] - P(263)[1]) };
+      demoEyes = { r: [(P(33)[0] + P(133)[0]) / 2, (P(33)[1] + P(133)[1]) / 2], iod: Math.hypot(P(33)[0] - P(263)[0], P(33)[1] - P(263)[1]), cheek: P(50) };
       if (bench) {
         bench.L0 = STABLE.map((i) => P(i));
         if (demoHand || params.has('cap')) { capture({ faceLandmarks: [r] }); await loadOcclusion(); }

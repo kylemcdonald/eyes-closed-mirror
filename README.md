@@ -3,8 +3,8 @@
 A browser mirror that shows you yourself with your eyes closed. When a new face arrives, one frame is sent to a fast
 image-edit model (GPT Image 2.6 Flare, "close the eyes", ~5 s). The closed eyelids are then grafted back onto the live
 video at 60 fps: MediaPipe Face Landmarker + pyramidal Lucas-Kanade optical flow for tracking, and a WebGL2 port of the
-[FaceSubstitution](https://github.com/arturoc/FaceSubstitution) clone shader for blending. Hands in front of the eyes
-stay in front: a MediaPipe multiclass segmenter marks body skin over the eye region and the live frame is kept there.
+[FaceSubstitution](https://github.com/arturoc/FaceSubstitution) clone shader for blending. Anything in front of the
+eyes stays in front: a MediaPipe multiclass segmenter labels the face skin, and the closed eyes are drawn only there.
 
 **Live:** https://eyes-closed.kylemcdonald.net/ · [camera-free demo](https://eyes-closed.kylemcdonald.net/?demo=synthetic-1)
 
@@ -22,10 +22,17 @@ dropped and the normal capture runs. On a 20 Mbps connection this cuts time-to-c
 
 ### Hand occlusion
 
+The closed eyes are drawn, and colours sampled for the blend, only on pixels labelled face skin, so hands, hair, glasses
+frames and objects all stay in front. Body skin + clothes (a hand or sleeve) separately tells the tracker which points
+are covered. The segmenter's crop is 1.6x the eye band's width: at the earlier 1.25x it couldn't see that a lone finger
+belongs to a hand and often called it face skin. In a static test (a pointing hand in each face's own skin colour, 5
+positions, 4 faces) the old crop and body-skin rule found 66% of the finger, in the worst case none; the new crop and
+face-skin rule find 97-99%. `&hand=point` shows that hand in the demo (`&occcrop=1.25` for the old crop). In the live
+benchmark precision and IoU now also count hair and glasses as "not hand", so recall is the number to compare.
+
 `bench/occlusion.html` composites real hand photos onto the synthetic faces and scores occluder masks against the
 known hand, inside the eye region: multiclass segmenter (body skin + clothes) IoU 0.82 / recall 0.93 / no false
-positives on clean faces, vs 0.41 for a polygon built from the hand landmarker. In the live demo
-(`?demo=synthetic-1&hand=open`, benchmark with `&bench=300`) the mask scores IoU ~0.8 at ~5 ms/frame. A hand over the
+positives on clean faces, vs 0.41 for a polygon built from the hand landmarker. The mask takes ~5 ms/frame. A hand over the
 face keeps the generated image for 10 s instead of 2 s so covering your eyes doesn't trigger a new (paid) edit.
 
 **Head lock.** The eye region is rigidly attached to the skull, so while anything covers part of the face the eye
