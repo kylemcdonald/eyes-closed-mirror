@@ -873,7 +873,11 @@ function updateDepth(lm) {
   }
   depth.on = true;
 }
-const resetFilters = () => { filters.forEach((f) => { f[0].x = null; f[1].x = null; }); tracker.reset(); };
+const resetFilters = () => {
+  filters.forEach((f) => { f[0].x = null; f[1].x = null; });
+  lastPts = null;
+  tracker.reset();
+};
 
 // ---------------------------------------------------------------- capture + generation state machine
 const state = {
@@ -1358,22 +1362,24 @@ function benchStep(lm, t) {
   }
 }
 
-let lastResult = null, lastT = performance.now(), fps = 0, trackMs = 0, trackLast = 0;
+let lastResult = null, lastPts = null, lastT = performance.now(), fps = 0, trackMs = 0, trackLast = 0;
 function loop(t) {
   if (bench) {
     if (window.__bench) return; // done
     t = bench.k * 1000 / 30;     // deterministic simulated 30 fps, independent of how fast the page runs
   }
-  let pts = null;
+  // The display often refreshes twice per camera frame. Reuse the *fused*
+  // result, including a valid head lock during a detector dropout.
+  let pts = lastPts;
   const fresh = dbg?.paused && !dbg.takeStep() ? false : grabFrame(t);
   if (fresh) {
     const t0 = performance.now();
     // synchronous: landmarks belong to exactly this snapshot
     lastResult = settings.detector === 'video' && videoLM ? videoLM.detectForVideo(frameSource, t) : imageLM?.detect(frameSource);
-    pts = imageLM ? update(lastResult, t) : null;
+    lastPts = pts = imageLM ? update(lastResult, t) : null;
     trackLast = performance.now() - t0; trackMs += (trackLast - trackMs) * 0.1;
     if (bench?.L0) benchStep(lastResult?.faceLandmarks?.[0], t);
-  } else if (lastResult?.faceLandmarks?.length) pts = livePts;
+  }
   if (fresh) {
     // segment only while something is (or is about to be) drawn over the eyes
     updateOcclusion(warpCount || state.phase === 'watching' ? pts : null);
