@@ -240,7 +240,7 @@ bounded only by the limits set on the OpenAI and OpenRouter accounts. A Durable 
 ## Edit archive
 
 Every crop sent to the image API is kept with the edit that came back (or the error), plus a small `meta.json`:
-time, model, early or normal capture, API time, token usage, country, whether the visitor had already left, and
+time, model, early or normal capture, API time, token usage, country, whether the browser disconnected, and
 a visitor tag (a hash that groups one IP within one UTC day; the IP itself is not stored).
 
 - Live site: R2 bucket `eyes-closed-mirror-pairs` (`wrangler r2 bucket create eyes-closed-mirror-pairs` once).
@@ -254,6 +254,24 @@ npm run console              # http://localhost:8418/  browse the pairs (not dep
 The console mirrors the bucket into `data/pairs/cloud/` through the Cloudflare API (`CLOUDFLARE_API_TOKEN` and
 `CLOUDFLARE_ACCOUNT_ID` from the environment, the same credentials as wrangler) on load, on Sync, and every
 minute while open. Click a pair to open it; arrows browse, F shows one big image and Space swaps sent/returned.
+
+### Investigating a missing overlay
+
+Each archive row represents an edit request. A disconnected request can still produce an archived result.
+New captures include a random ID for the current page, the attempt number and the trigger. A reload gets
+a new ID. The private viewer shows the first eight characters and the full ID is in the metadata.
+
+With the same credentials as the console and Workers Logs read access, run
+`node scripts/trace.mjs <edit-id>` for a recent edit. Append a UTC date in `YYYY-MM-DD` format for an
+older one. A full page ID also works. Reports are best effort and expire with the Worker logs.
+
+Follow `response` (HTTP status), `body` (bytes received), `installed` (texture and landmark checks),
+and `reveal` (first unblurred frame). An error includes the stage where it happened. Up to three
+`render` events per edit give the overlay amount, occlusion mask and WebGL status. Each eye's
+`Delta` is the mean absolute RGB difference between a small area of the rendered frame and the
+matching camera pixels. A nonzero value shows that pixels changed. It cannot establish that the
+eyelids were correctly placed or that the display presented the frame. The reports contain no
+images, face coordinates, free-form exception messages or persistent browser identifiers.
 
 ## Layout
 
