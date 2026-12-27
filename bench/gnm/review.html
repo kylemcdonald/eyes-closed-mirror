@@ -51,8 +51,10 @@ td button{padding:3px;background:none;border:0;min-height:26px;text-align:left;c
 td button:hover{background:none;color:var(--mint)}
 tr.current td:first-child button{color:var(--mint)}
 .overflow{overflow:auto;margin:10px 0 14px}
-#inspect:not([hidden]){display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:15px 0}
+.spots:not([hidden]){display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:15px 0}
 #inspect button{color:#f7c79c}
+#gain button{color:var(--mint)}
+@media(max-width:760px){.spots button{font-size:12px}td:first-child button{white-space:normal}}
 @media(max-width:760px){
   thead{display:none}
   table,tbody{display:block}
@@ -105,21 +107,28 @@ details p{margin-top:12px}
 <section>
 <h2>How closely did the overlay match the 3D lids?</h2>
 <p id="intro"></p>
-<div id="inspect" hidden></div>
+<div id="gain" class="spots" hidden></div>
+<div id="inspect" class="spots" hidden></div>
 <div class="overflow"><table>
-<thead><tr><th>Head and motion</th><th>Placement error</th><th>Visible eye coverage</th><th>Low coverage</th><th>Nose overlap</th><th>Clip</th></tr></thead>
+<thead><tr><th>Head and motion</th><th>Placement error</th><th>Visible eye coverage</th><th>Low coverage</th><th id="spill">Nose overlap</th><th>Step error · p95</th><th>Clip</th></tr></thead>
 <tbody></tbody></table></div>
 <details><summary>How the comparison works</summary>
-<p>Each face has a different GNM shape and MAI texture. The mirror gets the same frontal edit for both replays. The reference projects that edit onto a second 3D mesh with closed lids. The two meshes share the same motion, camera, light and timing. The detail crops follow the 3D head. Heads 05 and 06 repeat the movements of 01 and 04 with the mirror settings fixed.</p>
-<p>Placement error averages the screen distance between corresponding texture samples in the mirror warp and on the visible 3D lid. Each eye in each frame has equal weight. The warp is measured before masking, so even a small patch visible beyond the nose can have a large error.</p>
+<p>Each face has a different GNM shape and MAI texture. The mirror gets the same frontal edit for both replays. The reference projects that edit onto a second 3D mesh with closed lids. The two meshes share the same motion, camera, light and timing. The detail crops follow the 3D head. Heads 05 and 06 repeat the head movements of 01 and 04.</p>
+<p>Placement error averages the screen distance between corresponding texture samples in the mirror warp and on the visible 3D lid. Each visible eye in an active frame has equal weight. The warp is measured before masking, so even a small patch visible beyond the nose can have a large error.</p>
 <p>Coverage is mean overlay opacity on visible eyeball pixels. Low coverage counts eye views below 50% opacity. Both measures require at least 20 exposed eyeball pixels. Nose overlap measures average opacity on a narrow region of the 3D bridge. The full render still matters when an eye is completely hidden.</p>
-<p>This is a synthetic motion test. It isolates placement and blending with a shared edit. The projection does not reconstruct a real person's closed eyelids, and hidden parts of the texture are approximate. The clips contain no hands.</p>
+<p>Step error is the 95th percentile of the frame-to-frame change in placement error, after subtracting head motion. It includes changes in which part of a lid is visible.</p>
+<p id="scope">This is a synthetic motion test. It isolates placement and blending with a shared edit. The projection does not reconstruct a real person's closed eyelids, and hidden parts of the texture are approximate. All six standard clips have uncovered faces.</p>
 </details>
 </section>
 <script>
 const data=/*RESULTS*/;
 const $=s=>document.querySelector(s), movie=$('video'), bar=$('input');
 const count=data.clips.length*data.frames, fps=data.fps;
+if(data.stress){
+  document.title=$('h1').textContent='Eye tracking through shadows, glare and hands';
+  $('#spill').insertAdjacentHTML('afterend','<th>Hand overlap</th>');
+  $('#scope').textContent='These six scenes start after calibration with the same neutral photo and edit. Scenes 03 to 06 use one or two copies of an articulated GNM Body hand with a shared MAI texture. Depth testing removes covered pixels from the visibility scores. Hand overlap is average overlay opacity on fingers and palms covering the projected lids. Lower is better. A dash means no hand crossed the lids. Placement requires 20 exposed lid samples. This is a synthetic test and the single-view textures are approximate.';
+}
 const stamp=t=>Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0');
 const index=()=>Math.max(0,Math.min(count-1,Math.floor(movie.currentTime*fps+0.001)));
 const seek=k=>movie.currentTime=(Math.max(0,Math.min(count-1,k))+.1)/fps;
@@ -139,10 +148,19 @@ function view(n){
 for(const b of document.querySelectorAll('[data-view]'))b.onclick=()=>view(b.dataset.view);
 view(innerWidth<760?1:0);
 function metrics(x) {
-  const keys=['distance','coverage','low','nose'];
-  const formats=[v=>v.toFixed(2)+' px',v=>(v*100).toFixed(1)+'%',String,v=>(v*100).toFixed(1)+'%'];
-  const labels=['Placement error','Visible eye coverage','Low coverage','Nose overlap'];
-  return keys.map((k,i)=>'<td data-label="'+labels[i]+'">'+formats[i](x.before[k])+' → <b>'+formats[i](x.after[k])+'</b></td>').join('');
+  const pixels=v=>v.toFixed(2)+' px', percent=v=>(v*100).toFixed(2)+'%';
+  const columns=[
+    ['distance','Placement error',pixels],
+    ['coverage','Visible eye coverage',v=>(v*100).toFixed(1)+'%'],
+    ['low','Low coverage',String],
+    ['nose','Nose overlap',percent],
+  ];
+  if(data.stress)columns.push(['hand','Hand overlap',percent]);
+  columns.push(['step95','Step error · p95',pixels]);
+  return columns.map(([key,label,format])=>{
+    const value=x.after[key]==null?'—':format(x.before[key])+' → <b>'+format(x.after[key])+'</b>';
+    return '<td data-label="'+label+'">'+value+'</td>';
+  }).join('');
 }
 data.clips.forEach((x,i)=>{
   const jump=()=>{seek(i*data.frames);paint()};
@@ -151,13 +169,14 @@ data.clips.forEach((x,i)=>{
   const row=$('tbody').insertRow();
   row.innerHTML='<td><button>'+x.name+'　'+x.motion+'</button></td>'+metrics(x)+'<td><a download href="head-'+x.name+'.mp4">MP4 ↓</a></td>';
   row.querySelector('button').onclick=jump;
-  if(x.inspect!=null) {
-    const box=$('#inspect');
-    if(box.hidden){box.hidden=false;box.textContent='Inspect remaining misses'}
+  for(const key of ['gain','inspect']) {
+    if(x[key]==null)continue;
+    const box=$('#'+key);
+    if(box.hidden){box.hidden=false;box.textContent=key==='gain'?'Inspect recovered eyes':'Inspect remaining misses'}
     const button=document.createElement('button');
-    button.textContent='Head '+x.name+' · frame '+(x.inspect+1);
+    button.textContent='Head '+x.name+' · frame '+(x[key]+1);
     button.onclick=()=>{
-      movie.pause();seek(i*data.frames+x.inspect);paint();
+      movie.pause();seek(i*data.frames+x[key]);paint();
       $('#player').scrollIntoView({block:'center'});
     };
     box.appendChild(button);
@@ -165,6 +184,7 @@ data.clips.forEach((x,i)=>{
 });
 $('tbody').insertRow().innerHTML='<td><strong>All six</strong></td>'+metrics(data)+'<td></td>';
 $('#intro').textContent='Original → updated across '+count.toLocaleString()+' frames and '+data.after.tests.toLocaleString()+' measurable views of individual eyes.';
+if(data.stress)$('#intro').textContent+=' The mirror was inactive in '+data.before.inactive+' frames before and '+data.after.inactive+' after.';
 let last=-1;
 function paint(){
   const k=index(),i=Math.floor(k/data.frames);

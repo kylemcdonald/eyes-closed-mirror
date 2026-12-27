@@ -13,7 +13,9 @@ from PIL import Image, ImageDraw, ImageFont
 from render import SIZE, SUBJECTS, project
 from sequence import COUNT, FPS, motion
 
-REVIEW = ROOT / "review"
+DATASET = ROOT
+REVIEW = DATASET / "review"
+SCENARIOS = {name: spec["motion"] for name, spec in SUBJECTS.items()}
 WIDTH, HEIGHT = 1920, 912
 CELL = 456
 INSET = 24
@@ -34,7 +36,7 @@ def font(size, bold=False):
 def title(name):
     sheet = Image.new("RGB", (WIDTH, HEIGHT), INK)
     pen = ImageDraw.Draw(sheet)
-    pen.text((24, 17), f"{name}    {SUBJECTS[name]['motion']}", font=font(32, True), fill=WHITE)
+    pen.text((24, 17), f"{name}    {SCENARIOS[name]}", font=font(32, True), fill=WHITE)
     pen.text(
         (1894, 39),
         "EYES CLOSED MIRROR     /     GNM   +   MAI",
@@ -63,9 +65,10 @@ def camera(name):
 
 
 def film(name, before, after):
-    d = ROOT / name
-    cache = ROOT.parent / "replay" / f"gnm{name}.mp4"
-    src = [d / f"gnm{name}.mp4", cache / f"{before}.mp4", cache / f"{after}.mp4", d / "target.mp4"]
+    d = DATASET / name
+    stem = f"gnm-stress-{name}.mp4" if DATASET != ROOT else f"gnm{name}.mp4"
+    cache = ROOT.parent / "replay" / stem
+    src = [d / stem, cache / f"{before}.mp4", cache / f"{after}.mp4", d / "target.mp4"]
     caps = [cv2.VideoCapture(str(f)) for f in src]
     out = REVIEW / f"head-{name}.mp4"
     proc = subprocess.Popen(
@@ -156,23 +159,34 @@ def film(name, before, after):
 
 
 def stats(name, run):
-    return json.loads((ROOT / name / f"{run}-error.json").read_text())
+    return json.loads((DATASET / name / f"{run}-error.json").read_text())
 
 
 def gallery(before, after):
     entries = []
     total = [[], []]
-    for name, spec in SUBJECTS.items():
-        entry = {"name": name, "motion": spec["motion"]}
-        for k, run in enumerate([before, after]):
-            records = stats(name, run)
+    for name, scenario in SCENARIOS.items():
+        entry = {"name": name, "motion": scenario}
+        original, updated = stats(name, before), stats(name, after)
+        for k, records in enumerate([original, updated]):
             total[k].extend(records)
             entry[["before", "after"][k]] = summary(records)
-        failures = [r for r in records if r["size"] >= 20 and r["opacity"] < 0.5]
+        if DATASET != ROOT:
+            # Prefer examples with a substantial visible area. Keep a
+            # separate jump for the biggest remaining hole in each clip.
+            gains = [
+                ((b["opacity"] - a["opacity"]) * b["size"], b["frame"])
+                for a, b in zip(original, updated, strict=True)
+                if b["size"] >= 20 and a["opacity"] < 0.5 and b["opacity"] > 0.75
+            ]
+            if gains:
+                entry["gain"] = max(gains)[1]
+        failures = [r for r in updated if r["size"] >= 20 and r["opacity"] < 0.5]
         if failures:
-            entry["inspect"] = min(failures, key=lambda r: r["opacity"])["frame"]
+            entry["inspect"] = max(failures, key=lambda r: (1 - r["opacity"]) * r["size"])["frame"]
         entries.append(entry)
     data = {
+        "stress": DATASET != ROOT,
         "clips": entries,
         "before": summary(total[0]),
         "after": summary(total[1]),
@@ -181,9 +195,9 @@ def gallery(before, after):
     }
     html = Path(__file__).with_name("review.html").read_text()
     (REVIEW / "index.html").write_text(html.replace("/*RESULTS*/", json.dumps(data, allow_nan=False)))
-    (ROOT / "scores.json").write_text(json.dumps(data, indent=2))
-    playlist = ROOT / "playlist.txt"
-    playlist.write_text("".join(f"file 'review/head-{name}.mp4'\n" for name in SUBJECTS))
+    (DATASET / "scores.json").write_text(json.dumps(data, indent=2))
+    playlist = DATASET / "playlist.txt"
+    playlist.write_text("".join(f"file 'review/head-{name}.mp4'\n" for name in SCENARIOS))
     subprocess.run(
         [
             "ffmpeg",
@@ -213,11 +227,18 @@ if __name__ == "__main__":
     p.add_argument("after")
     p.add_argument("names", nargs="*")
     p.add_argument("--gallery-only", action="store_true")
+    p.add_argument("--stress", action="store_true")
     a = p.parse_args()
+    if a.stress:
+        from stress import SCENES
+
+        DATASET = ROOT / "stress"
+        REVIEW = DATASET / "review"
+        SCENARIOS = {name: spec[0] for name, spec in SCENES.items()}
     cv2.setNumThreads(2)
     REVIEW.mkdir(exist_ok=True)
     if not a.gallery_only:
-        for name in a.names or SUBJECTS:
+        for name in a.names or SCENARIOS:
             film(name, a.before, a.after)
     if not a.names or a.gallery_only:
         gallery(a.before, a.after)

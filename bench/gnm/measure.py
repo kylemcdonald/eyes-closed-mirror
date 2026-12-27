@@ -34,15 +34,18 @@ def residual(tri, q, screen, positions):
     return np.einsum("ij,ijk->ik", weights, positions[tri.simplices[face]]) - screen
 
 
-def evaluate(name, run):
+def evaluate(name, run, stress=False):
     d = ROOT / name
-    cache = ROOT.parent / "replay" / f"gnm{name}.mp4"
+    stem = f"gnm-stress-{name}.mp4" if stress else f"gnm{name}.mp4"
+    cache = ROOT.parent / "replay" / stem
+    scene = ROOT / "stress" / name if stress else d
+    hands = np.load(scene / "hand.npy") if stress else None
     rows = json.loads((cache / f"{run}.json").read_text())
     tri = projection(json.loads((cache / f"{run}.mapping.json").read_text()))
     motion = json.loads((d / "truth.json").read_text())
     if any(frame["eyeballSamples"] for frame in motion):
         raise ValueError(f"Eye geometry still visible in closed reference {name}")
-    target, video = [cv2.VideoCapture(str(p)) for p in (d / "target.mp4", cache / f"{run}.mp4")]
+    target, video = [cv2.VideoCapture(str(p)) for p in (scene / "target.mp4", cache / f"{run}.mp4")]
     masks = np.load(d / "masks.npz")
     refs = np.load(d / "visible.npz")
     ix, xy, uv = refs["offsets"], refs["xy"], refs["uv"].astype(float) / 65535
@@ -50,6 +53,8 @@ def evaluate(name, run):
     offset, regions = masks["offsets"], masks["samples"]
     if len(rows) != len(motion) or len(ix) != len(rows) + 1 or len(offset) != len(ix):
         raise ValueError("Mismatched frame count")
+    if stress and len(hands) != len(rows):
+        raise ValueError("Mismatched hand mask count")
     errors = []
     for i, row in enumerate(rows):
         gt = target.read()[1]
@@ -64,34 +69,49 @@ def evaluate(name, run):
             alpha = np.zeros(gt.shape[:2], np.uint8)
         x, y, region = regions[offset[i] : offset[i + 1]].T
         opacity = alpha[y, x] / 255.0
-        nose = np.mean(opacity[region == 0])
+        # These are the same cameras and poses as the clean sequences.
+        # Intersect the original visibility buffers with the new depth pass.
+        hand = np.unpackbits(hands[i], axis=1).astype(bool) if stress else None
+        occluded = hand[y, x] if stress else np.zeros_like(x, bool)
+        bridge = (region == 0) & ~occluded
+        nose = float(np.mean(opacity[bridge])) if bridge.any() else None
         area = slice(ix[i], ix[i + 1])
         pts = xy[area]
         x, y = pts.T
+        over = hand[y, x] if stress else np.zeros_like(x, bool)
+        hand_alpha = alpha[y, x] / 255.0
         delta = np.abs(gt[y, x].astype(float) - out[y, x]).mean(axis=1)
         err = None
         if row["xy"] and row["active"]:
             err = residual(tri, q[area], pts + 0.75, np.array(row["xy"]).reshape(-1, 2))
         for side in range(2):
-            eye = region == side + 1
+            eye = (region == side + 1) & ~occluded
             skin = (uv[area, 0] > 0.5) == side
             if not skin.any():
                 continue
-            shift = err[skin] if err is not None else None
+            exposed = skin & ~over
+            covered = skin & over
+            measurable = not stress or exposed.sum() >= 20
+            shift = err[exposed] if err is not None and measurable else None
             pitch, yaw, roll = motion[i]["rotation"]
             errors.append(
                 {
+                    "clip": name,
                     "frame": i,
                     "side": side,
                     "pitch": pitch,
                     "yaw": yaw,
                     "roll": roll,
                     "far": (yaw > 0) == bool(side),
-                    "nose": float(nose),
+                    "nose": nose,
+                    "covered": int(covered.sum()),
+                    "spill": float(hand_alpha[covered].sum()),
+                    "exposed": int(exposed.sum()),
+                    "detected": row["detected"],
                     "size": int(eye.sum()),
                     "samples": int(skin.sum()),
                     "opacity": float(np.mean(opacity[eye])) if eye.any() else None,
-                    "mae": float(delta[skin].mean()),
+                    "mae": float(delta[exposed].mean()) if measurable else None,
                     "active": row["active"],
                     "distance": float(np.linalg.norm(shift, axis=1).mean())
                     if shift is not None
@@ -101,7 +121,7 @@ def evaluate(name, run):
             )
     target.release()
     video.release()
-    (d / f"{run}-error.json").write_text(json.dumps(errors, allow_nan=False))
+    (scene / f"{run}-error.json").write_text(json.dumps(errors, allow_nan=False))
     return errors
 
 
@@ -114,14 +134,19 @@ def summary(rows):
     steps = []
     for r in dist:
         prev = last.get(r["side"])
-        if prev and r["frame"] == prev["frame"] + 1:
+        if prev and r.get("clip") == prev.get("clip") and r["frame"] == prev["frame"] + 1:
             steps.append(np.linalg.norm(np.subtract(r["bias"], prev["bias"])))
         last[r["side"]] = r
 
     def mean(data, key):
-        return float(np.mean([r[key] for r in data]))
+        values = [r[key] for r in data if r[key] is not None]
+        return float(np.mean(values)) if values else None
 
+    count = sum(r.get("covered", 0) for r in rows)
+    frames = {(r.get("clip"), r["frame"]): r for r in rows}.values()
     return {
+        "hand": sum(r.get("spill", 0) for r in rows) / count if count else None,
+        "missed": sum(not r.get("detected", True) for r in frames),
         "mae": mean(rows, "mae"),
         "distance": mean(dist, "distance"),
         "step95": float(np.percentile(steps, 95)) if steps else None,
@@ -129,18 +154,19 @@ def summary(rows):
         "coverage": mean(eyes, "opacity"),
         "low": sum(r["opacity"] < 0.5 for r in eyes),
         "tests": len(eyes),
-        "inactive": sum(not r["active"] for r in rows),
+        "inactive": sum(not r["active"] for r in frames),
     }
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
+    p.add_argument("--stress", action="store_true")
     p.add_argument("run")
     p.add_argument("names", nargs="*")
     a = p.parse_args()
     all_rows = []
     for name in a.names or SUBJECTS:
-        rows = evaluate(name, a.run)
+        rows = evaluate(name, a.run, a.stress)
         all_rows.extend(rows)
         for label, sample in [
             (name, rows),

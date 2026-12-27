@@ -38,3 +38,45 @@ Open `data/gnm/review/index.html` for an interactive player or watch `comparison
 - **Nose overlap** averages opacity on the projected central bridge. **RGB error** is mean absolute channel error against the visible closed-lid render on the 0–255 scale. It includes relighting and replay encoding differences.
 
 For the six cached heads, placement error fell from 7.25 to 5.56 px, RGB error from 23.01 to 16.28, and step error from 1.33 to 1.28 px. Low coverage fell from 196 to 28 of 2,855 views. The remaining low-coverage views are on heads 05 and 06, which were generated after fixing the mirror parameters. The improvement in temporal stability is smaller than the placement improvement. The separate real-video replay remains important for hands, camera noise and fast motion.
+
+## Harder scenes with hands and moving shadows
+
+Run the six neutral scenes first. The stress test reuses their exact identity, camera trajectory, frontal photo, MAI edit, closed mesh and UV correspondences. This isolates tracking and compositing after calibration. It skips startup, so it does not measure whether an edit taken in the difficult lighting would succeed.
+
+```sh
+# Only the first run needs the new synthetic MAI hand texture.
+REPLAY_VULKAN=1 bench/gnm/run-stress.sh --generate
+REPLAY_VULKAN=1 bench/gnm/run-stress.sh
+```
+
+The additional space requirement is approximately 3 GB. The first run downloads the [GNM Body viewer model](https://google.github.io/GNM/body/index.html) and three [CC0](https://polyhaven.com/license) panoramas from Poly Haven. The backgrounds use [Artist Workshop](https://polyhaven.com/a/artist_workshop), [Reading Room](https://polyhaven.com/a/reading_room) and [Modern Evening Street](https://polyhaven.com/a/modern_evening_street). With `--generate`, one billed MAI request textures the back of the synthetic hand if missing. The renderer poses the wrist and finger chains, uses the GNM skinning weights and mirrors the same mesh for the other hand. The hand motions are scripted. They do not simulate contact forces. The single-view texture has limited detail on the sides and underside.
+
+| Scene | Conditions |
+| --- | --- |
+| 01 | Moving window shadows across a turning face in the workshop |
+| 02 | Backlight, desaturation and exposure changes in the reading room |
+| 03 | One articulated hand sweeping over the eyes during a turn |
+| 04 | Two hands, roll and yaw against an evening street |
+| 05 | A quick reach across the face in direct sun with sharp shadows |
+| 06 | Two hands, glare and moving shadows together |
+
+A light-space depth pass casts the fingers' shadows on the face. Both renders use the same light, glare and grain. The renderer checks that the same hand pixels win the depth test in both renders. The evaluator removes those pixels from visible-eye, nose and placement measurements. It requires 20 exposed lid samples to score RGB and placement. It separately reports average overlay opacity on the hand pixels covering the projected 3D lids. A dash indicates a scene with no such pixels. Inactive frames contribute zero coverage and have no placement estimate. The viewer includes jumps to large coverage gains and remaining exposed eyes.
+
+Open `data/gnm/stress/review/index.html` or the combined `comparison.mp4`. The default baseline is `f5e6cf5`, the mirror after the first GNM benchmark. The original recordings and the render buffers never enter the production build. Keep the stress clips and their `data/replay/gnm-stress-NN.mp4/` caches together. As for the neutral sequences, start with fresh dataset paths after changing the cameras, lighting, rig or edits.
+
+### Observed results on this development set
+
+The six clips have 1,440 frames and 2,479 measurable views of individual eyes. The same 524 frames lacked detector landmarks in both runs.
+
+| Measure | Original | Updated |
+| --- | ---: | ---: |
+| Mean placement error | 38.20 px | 20.75 px |
+| Median placement error | 5.53 px | 5.57 px |
+| 95th percentile step error | 16.44 px | 7.99 px |
+| Mean visible eye coverage | 72.1% | 76.7% |
+| Eye views below 50% coverage | 669 | 545 |
+| Overlay opacity on hands over the lids | 0.107% | 0.075% |
+| Overlay opacity on nose strip | 1.80% | 1.82% |
+| Inactive frames | 44 | 40 |
+
+On frames where both versions were active, mean placement error went from 38.20 to 20.37 px. The largest improvement was the reduction in extreme drift. Scene 05 still had 222 low-coverage views out of 433. The detector sometimes reports an incorrect face during a turn behind the fingers. Scene 06 had slightly higher RGB error after the change. These are development cases, and the hand geometry and repeatable motions cover a limited range of real behaviour.

@@ -78,6 +78,7 @@ flat in float id;
 uniform sampler2D atlas, front;
 layout(location=0) out vec4 image;
 layout(location=1) out vec4 info;
+layout(location=2) out vec4 normalMap;
 """
     + PROJECTION
     + """
@@ -100,6 +101,7 @@ void main(){
     // This second attachment passes the same depth test as the colour pass.
     float roi=id==0. && bind.z>.075 ? 1.-smoothstep(.95,1.15,radius(bind)) : 0.;
     info=vec4(project(bind),id,roi);
+    normalMap=vec4(.5+.5*N,1.);
 }
 """
 )
