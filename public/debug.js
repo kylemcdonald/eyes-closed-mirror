@@ -444,7 +444,9 @@ export function createDebug(c) {
     const shapes = (lastResult?.faceBlendshapes?.[0]?.categories || []).filter((b) => b.categoryName !== '_neutral').sort((p, q) => q.score - p.score).slice(0, 5);
     return {
       'Ready for a photo?': {
-        'face found': gate(!!lm, lm ? 'yes' : 'no'), 'eyes at least 40 px apart': gate(m?.iod > 40, `${f(m?.iod, 0)} px`), 'facing the camera, under 0.18': gate(m && Math.abs(m.yaw) < 0.18, f(m?.yaw, 2)),
+        'face found': gate(!!lm, lm ? 'yes' : 'no'), 'eyes at least 40 px apart': gate(m?.iod > 40, `${f(m?.iod, 0)} px`),
+        'both eyes in frame': gate(m?.framed, m?.framed ? 'yes' : 'no'),
+        'facing the camera': gate(m?.facing, m?.facing ? 'yes' : 'no'),
         'eyes open, under 0.45': gate(blink != null && blink < 0.45, f(blink, 2)), 'hands down, under 5%': gate(!(occ.on && occ.frac > 0.05), occ.on ? `${f(occ.frac * 100, 0)}%` : 'not checked'),
         'exposure settled': gate(c.exposure.settled, c.exposure.settled ? `${c.exposure.frames} frames` : 'waiting'), 'not backing off': gate(now >= (state.retryAt || 0), now >= (state.retryAt || 0) ? 'yes' : `${f((state.retryAt - now) / 1000, 0)} s left`),
       },

@@ -11,11 +11,6 @@ function vision() {
     return { mod, fileset: await mod.FilesetResolver.forVisionTasks(`${MP}/wasm`) };
   })());
 }
-// Download everything the landmarker needs into the browser's cache, without starting any of it.
-export async function prefetchLandmarker() {
-  const wasm = ['vision_wasm_internal.js', 'vision_wasm_internal.wasm'].map((f) => `${MP}/wasm/${f}`);
-  await Promise.all([`${MP}/vision_bundle.mjs`, ...wasm, MODEL].map(async (u) => (await fetch(u)).arrayBuffer()));
-}
 async function withDelegate(make) {
   try { return await make('GPU'); } catch (e) { console.warn('GPU delegate failed, using CPU', e); return await make('CPU'); }
 }
@@ -96,6 +91,39 @@ export const HEAD = [
 export const EYE_R = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246];
 export const EYE_L = [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466];
 
+// Test the entire lid contours against the visible camera rectangle, including
+// the crop from object-fit: cover. A partial face can still have a full set
+// of predicted landmarks, even for an eye outside the sensor.
+export function capturePose(lm, w, h, viewW = w, viewH = h) {
+  const a = lm[33], b = lm[263];
+  const dx = (b.x - a.x) * w, dy = (b.y - a.y) * h;
+  const iod = Math.hypot(dx, dy);
+  const scale = Math.max(viewW / w, viewH / h);
+  const margin = Math.max(2, 0.05 * iod);
+  const xLimit = (w - viewW / scale) / 2 + margin;
+  const yLimit = (h - viewH / scale) / 2 + margin;
+  const inside = i => {
+    const x = lm[i].x * w, y = lm[i].y * h;
+    return x >= xLimit && x <= w - xLimit && y >= yLimit && y <= h - yLimit;
+  };
+  const framed = EYE_R.every(inside) && EYE_L.every(inside);
+  // Measure across the eye line so rolling the head doesn't masquerade as
+  // turning it. Depth catches turns where the model foreshortens the nose.
+  const nx = (lm[1].x - (a.x + b.x) / 2) * w, ny = (lm[1].y - (a.y + b.y) / 2) * h;
+  const yaw = (nx * dx + ny * dy) / (iod * iod);
+  const faceHeight = Math.hypot((lm[152].x - lm[10].x) * w, (lm[152].y - lm[10].y) * h);
+  const facing = Math.abs(yaw) < 0.16 && Math.abs(b.z - a.z) * w < 0.28 * iod &&
+    Math.abs(lm[152].z - lm[10].z) * w < 0.4 * faceHeight;
+  return { iod, yaw, framed, facing };
+}
+
+export function captureHint(pose) {
+  if (!pose?.framed) return 'Center your face';
+  if (!pose.facing) return 'Face the camera';
+  if (pose.iod <= 40) return 'Move closer';
+  return '';
+}
+
 export function blendshape(result, name) {
   const cats = result?.faceBlendshapes?.[0]?.categories;
   return cats?.find((c) => c.categoryName === name)?.score ?? null;
@@ -112,4 +140,45 @@ export function stableDrift(a, b) {
   let s = 0;
   for (const i of STABLE) s += Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y);
   return s / STABLE.length / iod;
+}
+
+// Project a rounded nose bridge in camera pixels. The face mesh often puts
+// the hidden eye corner on the visible side of the nose, so a depth test of
+// its triangles cannot recover this silhouette. 168 to 197 runs down the
+// ridge, 193 and 417 span its width. Use 3D distances to undo foreshortening.
+const OUTER_R = STABLE.indexOf(33) * 2, OUTER_L = STABLE.indexOf(263) * 2;
+const ROOT = STABLE.indexOf(168) * 2, RIDGE = STABLE.indexOf(197) * 2;
+const INNER_R = STABLE.indexOf(133) * 2, INNER_L = STABLE.indexOf(362) * 2;
+export function bridgePlane(depth, pts, w, h, dz, width, t) {
+  const out = depth.bridge;
+  const iod = Math.hypot((pts[OUTER_L] - pts[OUTER_R]) * w, (pts[OUTER_L + 1] - pts[OUTER_R + 1]) * h, dz);
+  const x = pts[ROOT] * w, y = pts[ROOT + 1] * h;
+  const dx = pts[RIDGE] * w - x, dy = pts[RIDGE + 1] * h - y;
+  const length = Math.hypot(dx, dy);
+  if (!(iod > 1 && length > 0.04 * iod)) return 0;
+  const side = Math.sign(dz);
+  const nx = side * dy / length, ny = -side * dx / length;
+  // Width relative to head size is stable even while turning. Smooth just
+  // this ratio, never the edge position, so quick motion is not delayed.
+  const ratio = Math.max(0.055, Math.min(0.095, 0.45 * width / iod));
+  const dt = t - depth.time;
+  depth.time = t;
+  if (!(dt >= 0 && dt < 300)) depth.radius = ratio;
+  else depth.radius += (ratio - depth.radius) * dt / (150 + dt);
+  // The distance from the far eye to the contour is sensitive to small
+  // changes of pose when switching between tracked patches and landmarks.
+  // Damp these changes in eye coordinates so translation has no lag.
+  const a = side > 0 ? OUTER_L : OUTER_R, b = side > 0 ? INNER_L : INNER_R;
+  const cx = (pts[a] + pts[b]) * w / 2, cy = (pts[a + 1] + pts[b + 1]) * h / 2;
+  const gap = (nx * (cx - x) + ny * (cy - y)) / iod - depth.radius;
+  const keep = side === depth.side && dt >= 0 && dt < 150 ? 40 / (40 + dt) : 0;
+  depth.gap = gap + (keep ? keep * Math.max(-0.02, Math.min(0.02, depth.gap - gap)) : 0);
+  depth.side = side;
+  out[0] = nx; out[1] = ny;
+  out[2] = nx * cx + ny * cy - depth.gap * iod;
+  out[3] = Math.max(1.5, 0.035 * iod);
+  // Blend in gradually between slight and moderate yaw. Positive means
+  // the subject's left eye (right in the unmirrored image) is farther away.
+  const blend = Math.max(0, Math.min(1, (Math.abs(dz) / iod - 0.2) / 0.3));
+  return side * blend * blend * (3 - 2 * blend);
 }

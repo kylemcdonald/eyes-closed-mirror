@@ -22,10 +22,13 @@
     box-shadow: 0 0 14px rgba(0,0,0,.25), inset 0 0 14px rgba(0,0,0,.15);
     opacity: 0; transition: opacity .4s; pointer-events: none; }
   body.loading #spinner { opacity: 1; }
-  /* loading bar: the page starts out dark, and is uncovered from left to right in the time an edit usually takes (see `bar` in mirror.js) */
+  /* Reveal the page slowly during framing, then at the pace of the edit. */
   #bar { position: fixed; inset: 0; background: rgba(0,0,0,.6); transform-origin: 100% 50%; opacity: 0;
     transition: opacity .5s; pointer-events: none; }
   body.loading #bar { opacity: 1; }
+  #guide { position: fixed; left: 0; right: 0; top: calc(50% + 46px); margin: 0 16px;
+    font-size: clamp(18px, 3vw, 23px); font-weight: 400; letter-spacing: .025em; text-align: center;
+    text-shadow: 0 1px 5px #000, 0 0 24px rgba(0,0,0,.75); pointer-events: none; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { #spinner { animation-duration: 2.4s; } #out { transition: none; } }
   #error { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: calc(100vw - 48px); padding: 10px 14px;
@@ -85,6 +88,7 @@
 <img id="thumb" hidden alt="generated eyes-closed image">
 <div id="bar" aria-hidden="true"></div>
 <div id="spinner" role="progressbar" aria-label="Loading"></div>
+<p id="guide" role="status" aria-live="polite" aria-atomic="true"></p>
 <div id="error" hidden></div>
 <div id="hud" hidden></div>
 <button id="info" aria-label="About this work" aria-haspopup="dialog" aria-controls="about">?</button>

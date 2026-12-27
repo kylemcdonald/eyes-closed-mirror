@@ -13,15 +13,20 @@ eyes stays in front: a MediaPipe multiclass segmenter labels the face skin, and 
 If the browser hasn't already granted camera access, the about card is shown first and the camera opens when the
 visitor presses **BEGIN** (the tracker downloads meanwhile). Otherwise the mirror opens directly.
 
-The first thing after BEGIN is the photo: camera, a moment for its exposure to settle (12 frames), and off it goes to be
-edited, ~0.5 s after the press. The graphics and the tracker are made ready behind the about card. If the camera opens
-without the card, the tracker starts only while the camera is still opening, or else after the photo is sent; the photo is
-then the centre of the frame (or the browser's `FaceDetector` box), and dropped if the face turns out not to be in it.
-The 16 MB segmenter loads while the edit is being made.
+The face tracker starts as the page loads. The first automatic photo waits
+for camera exposure to settle and for 250 ms of continuous, forward-facing
+detections. The tracker checks the nose position along the eye line and the
+depth differences across the eyes and from forehead to chin. Both eyelid
+contours must fit inside the camera image and the visible screen crop.
+A missing face or a clipped eye prompts **Center your face**. A turned head
+prompts **Face the camera**. The camera frame and its landmarks stay local
+until the pose is suitable. The editor receives one face crop.
 
-Meanwhile the feed is frosted, with a spinner, and the page starts out dark and is uncovered from left to right in the time an edit usually takes:
-4.8 s, or 9.1 s for the fallback. When OpenAI answers 429 the Worker switches to MAI-Image (and stays there for a minute),
-sends the model's name in the headers right away, and the bar covers the rest at the slower pace.
+While the visitor gets into position, the feed stays frosted and the loading
+bar slowly approaches 30%. At capture the bar continues from its current
+position using the estimated edit time (4.8 seconds for GPT Image, 9.1 for
+MAI-Image). The Worker signals a fallback in the response headers so the bar
+can change pace without jumping. The first rendered edit completes the bar.
 
 ### Hand occlusion
 
@@ -117,13 +122,19 @@ bilinear weights), so tracking the extra points still costs less per frame than 
 
 ### Self-occlusion (the nose in front of the far eye)
 
-The eye band is a flat 2D warp of the generated (frontal) image, so on its own it paints the far eye over the side of
-the nose when the head turns. Before the band is drawn, the whole 468-point face
-mesh (from the detector's depth, or the head pose under head lock) is drawn with a depth test, each pixel recording which
-part of the face is frontmost there. The band is hidden where that is the nose and a clearly different place from the
-band's own. (Comparing depths directly left small holes near the eye corners and the nose, where the band's flat triangles
-dip below the curved face.) `&selfocc=0` turns it off; in the demo, `&motion=turn&turnyaw=0.5&demoz=1.8` turns a face that
-is deeper than the detector assumes, so the nose covers the far eye.
+A turned face can have a hidden eye corner that the detector places on the
+nose. A depth test against that mesh can leave the far eyelid painted across
+the bridge. The warp now clips the far eye along a soft edge parallel to the
+tracked ridge (landmarks 168 and 197). The 3D distance between points 193 and
+417 gives the width of the bridge. The depth difference across the outer eye
+corners selects the far side and gradually enables clipping as the head turns.
+
+The filter smooths width and the gap to the eye in face coordinates so the
+edge follows whole-head motion. The same boundary excludes the nose from
+colour sampling. The rigid pose supplies depth when a hand hides the face.
+This approximates the silhouette, which varies with face shape and angle.
+Use `&selfocc=0` for comparison or `&motion=turn&turnyaw=0.5&demoz=1.8`
+with a demo portrait to exaggerate depth.
 
 ## Debug page
 
@@ -152,7 +163,7 @@ removal contact. The same card, with a BEGIN button, is the intro for visitors w
 
 Mirror controls are hidden by default: **double-tap** (or press `h`) to show them, `?ui=1` to start with them shown.
 Keys: space = capture now, r = reset, d = cycle debug view (`?view=occlusion` shows the hand mask), f = fullscreen.
-Demo params: `&lat=4800` simulated edit latency, `&motion=still|fast|turn`, `&occlusion=0`, `&early=0`.
+Demo params: `&lat=4800` simulated edit latency, `&motion=still|fast|turn`, `&occlusion=0`.
 Tracking benchmark: `/?demo=synthetic-3&bench=300&motion=fast` (results in the console, and `window.__bench`).
 
 ## Replay a local recording

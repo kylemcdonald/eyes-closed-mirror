@@ -8,7 +8,6 @@ window.replay = {
     frameSource = document.createElement('canvas');
     frameCtx = frameSource.getContext('2d', { alpha: false, willReadFrequently: true });
     setupGL();
-    markSent();
     await Promise.all([trackerReady, loadOcclusion()]);
     if (!occ.seg) throw new Error('Segmenter failed to load');
     frameCtx.drawImage(image, 0, 0);
