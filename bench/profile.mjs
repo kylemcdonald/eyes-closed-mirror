@@ -13,10 +13,9 @@ import { fileURLToPath } from 'node:url';
 
 const { values: opt } = parseArgs({ options: {
   port: { type: 'string', default: '8443' }, browser: { type: 'string' }, query: { type: 'string', default: '' },
-  src: { type: 'string' }, http: { type: 'boolean' }, label: { type: 'string', default: '' }, touch: { type: 'boolean' },
+  http: { type: 'boolean' }, label: { type: 'string', default: '' }, touch: { type: 'boolean' },
 } });
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const src = path.resolve(opt.src ?? path.join(root, 'public')); // --src: profile another version of the app
 const out = path.join(root, 'data', 'profile');
 fs.mkdirSync(out, { recursive: true });
 
@@ -53,9 +52,9 @@ async function handler(req, res) {
     return;
   }
   if (url.pathname === '/api/models') return res.writeHead(200, { ...headers, 'Content-Type': 'application/json' }).end('{"models":[]}');
-  // Anyone on the network can ask, so serve only the app, this profiler's scripts and the pictures the demo uses
+  // Anyone on the network can ask, so serve only the app and the pictures the demo uses
   const p = url.pathname === '/' ? '/index.html' : url.pathname;
-  const file = p === '/profile/face.mp4' ? clip : /^\/bench\/(profile-[\w-]+\.js|(faces|hands|out\/\w[\w.-]*)\/[\w-]+\.(jpg|png))$/.test(p) ? path.join(root, p) : /^(\/\w[\w.-]*)+$/.test(p) && !p.startsWith('/bench/') ? path.join(src, p) : null;
+  const file = p === '/profile/face.mp4' ? clip : /^\/bench\/(faces|hands|out\/\w[\w.-]*)\/[\w-]+\.(jpg|png)$/.test(p) ? path.join(root, p) : /^(\/\w[\w.-]*)+$/.test(p) && !p.startsWith('/bench/') ? path.join(root, 'public', p) : null;
   if (!file || !fs.existsSync(file) || fs.statSync(file).isDirectory()) return res.writeHead(404, headers).end();
   let body = fs.readFileSync(file);
   if (url.pathname === '/mirror.js') body = Buffer.concat([body, Buffer.from('\n'), fs.readFileSync(path.join(root, 'bench/profile-browser.js'))]);
@@ -72,28 +71,14 @@ async function handler(req, res) {
 
 function print(r) {
   const pad = (s, n) => String(s).padEnd(n), num = (v, n = 8) => (v == null ? '-' : v.toFixed(1)).padStart(n);
-  console.log(`\n${r.device} · ${r.agent}\n${r.width}x${r.height} camera frames${r.camera ? '' : ' (synthetic)'} · screen ${r.refresh?.toFixed(0)} Hz · camera ${r.cameraFps?.toFixed(0) ?? '-'} fps · timer ${r.timerUs?.toFixed(0)} us · ${r.renderer}`);
-  for (const [i, [name, p]] of Object.entries(r.phases).entries()) {
-    console.log(`\n${name}: ${p.fps.toFixed(1)} fps (${p.frames} camera frames, ${p.detected} with a face) · work ${p.work.toFixed(1)} ms + idle ${p.idle.toFixed(1)} ms per frame`);
-    for (const [what, m] of [['landmarks', p.landmarks], ['hand masks', p.mask]]) if (m) console.log(`  ${what}: ${m.perSecond.toFixed(1)} per second, ${m.ms?.toFixed(0)} ms each, ${m.age.toFixed(0)} ms old on arrival`);
-    if (!i) console.log(pad('  stage', 46) + '    mean  median     p90   share');
-    for (const [k, s] of Object.entries(p.stages)) {
-      const depth = k.split('>').length - 1;
-      if (i && depth) continue; // the full tree once, then the totals
-      console.log(pad('  ' + '  '.repeat(depth) + k.split('>').at(-1), 46) + num(s.mean) + num(s.median) + num(s.p90) + `${(100 * s.mean / p.work).toFixed(0)}%`.padStart(8));
-    }
+  console.log(`\n${r.device} · ${r.agent}\n${r.width}x${r.height} camera frames${r.camera ? '' : ' (synthetic)'} · screen ${r.refresh?.toFixed(0)} Hz · timer ${r.timerUs?.toFixed(0)} us · models on ${r.models}`);
+  for (const [name, p] of Object.entries(r.phases)) {
+    console.log(`\n${name}: ${p.fps.toFixed(1)} fps${p.camera ? ` of the camera's ${p.camera.toFixed(1)}` : ''} (${p.frames} frames, ${p.detected} with a face) · drawn ${p.behind.toFixed(1)} ms after it was copied, ${(p.waiting ?? 0).toFixed(1)} of that waiting for the GPU${p.looks ? ` · looked for the landmarks ${p.looks.toFixed(2)} times a frame` : ''} · ${p.late} frames drawn with results from another frame`);
+    console.log(pad('  stage', 46) + '    mean  median     p90');
+    for (const [k, s] of Object.entries(p.stages)) if (s.mean >= 0.05) console.log(pad('  ' + '  '.repeat(k.split('>').length - 1) + k.split('>').at(-1), 46) + num(s.mean) + num(s.median) + num(s.p90));
   }
-  for (const [task, calls] of Object.entries(r.gl || {})) {
-    console.log(`\nWebGL calls per frame, ${task}:`);
-    for (const [k, c] of Object.entries(calls).sort((a, b) => b[1].ms - a[1].ms).slice(0, 9)) console.log(pad('  ' + k, 34) + `${c.n.toFixed(1)}x`.padStart(9) + num(c.ms) + ' ms');
-  }
-  if (r.failed?.length) console.log('\nfailed here:', r.failed.join('\n  '));
-  if (r.sanity?.gpu) console.log(`\nLabels on the cheeks [background, hair, body, face, clothes, other]: GPU ${r.sanity.gpu.join(' ')} · CPU ${r.sanity.cpu?.join(' ')}`);
-  if (r.webgpu) console.log('\nWebGPU against WebGL, ms:', r.webgpu.error ?? `hand mask ${r.webgpu.maskWebGPU} against ${r.webgpu.maskWebGL} (same label on ${(100 * r.webgpu.sameLabel).toFixed(1)}% of pixels) · landmark model alone ${r.webgpu.landmarksWebGPU}`);
-  if (r.trials?.length) {
-    console.log('\n' + pad('Trials on one saved frame', 60) + '  median    mean     p90');
-    for (const t of r.trials) console.log(pad(`  ${t.group}: ${t.name}`, 60) + (t.error ? '  failed: ' + t.error : num(t.median) + num(t.mean) + num(t.p90)) + (t.note ? '   ' + t.note : ''));
-  }
+  const c = r.compared;
+  if (c) console.log('\nWebGPU against MediaPipe on this device:', c.error ?? `landmarks ${c.landmarks == null ? 'NOT FOUND' : `${(100 * c.landmarks).toFixed(2)}% of the eye distance apart`} · masks agree on ${c.masks.map((v) => (100 * v).toFixed(2) + '%').join(' and ')} of pixels`);
 }
 
 function selfSigned() { // the same throwaway certificate server.mjs makes
