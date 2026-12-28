@@ -235,7 +235,8 @@ export function createDebug(c) {
     watch('phase', state.phase, (v, o) => `${o} → ${v}`);
     watch('msg', state.message, (v) => (v ? `“${v}”` : 'message cleared'));
     watch('face', !!lm, (v) => (v ? 'face found' : 'face lost by the detector'));
-    watch('seg', !!occ.seg, () => 'segmenter ready');
+    watch('seg', occ.ready, () => 'segmenter ready');
+    watch('models', L.models, (v) => `models on ${v}`);
     watch('rigid', tracker.rigid, (v) => (v ? `head lock on (${(occ.frac * 100).toFixed(0)}% covered)` : 'head lock off'));
     watch('unsure', !!state.unsure, (v) => (v ? 'tracking unsure: eyes hidden' : 'tracking sure again'));
     watch('refresh', tracker.stats.refreshes || 0, () => 'head lock keyframe refreshed');
@@ -322,7 +323,7 @@ export function createDebug(c) {
   function drawSeg() {
     for (const n of ['tight', 'wide']) {
       const l = occ.on && occ[n] ? occ.layers[n] : null, x = T[n + 'In'];
-      if (!l?.classes) { put(n + 'In'); put(n + 'Cl'); put(n + 'Live'); text(note[n + 'Cl'], occ.seg ? 'not running' : settings.occlusion ? 'loading' : 'off'); continue; }
+      if (!l?.classes) { put(n + 'In'); put(n + 'Cl'); put(n + 'Live'); text(note[n + 'Cl'], occ.ready ? 'not running' : settings.occlusion ? 'loading' : 'off'); continue; }
       x.setTransform(settings.mirror ? -1 : 1, 0, 0, 1, settings.mirror ? 480 : 0, 0); x.drawImage(l.canvas, 0, 0, 480, 480);
       if (n === 'wide' && occ.layers.tight) { const t = occ.layers.tight, k = 480 / l.s; x.strokeStyle = COL.crops; x.lineWidth = 2; x.strokeRect((t.x - l.x) * k, (t.y - l.y) * k, t.s * k, t.s * k); }
       x.setTransform(1, 0, 0, 1, 0, 0);
@@ -332,7 +333,7 @@ export function createDebug(c) {
         share[b]++; const q = RGB[b], a = 0.35 + 0.65 * l.classes[b][i]; d[k] = q[0] * a; d[k + 1] = q[1] * a; d[k + 2] = q[2] * a; // darker = less sure
       });
       text(note[n + 'Cl'], `body skin ${(share[2] / 655.36).toFixed(0)}%, face skin ${(share[3] / 655.36).toFixed(0)}%; darker: less sure`);
-      put(n + 'Live', (i, d, k) => { d[k] = d[k + 1] = d[k + 2] = l.live[i] * 255; });
+      put(n + 'Live', (i, d, k) => { d[k] = d[k + 1] = d[k + 2] = l.live[i]; });
       text(note[n + 'In'], `${Math.round(l.s)} px of the frame, ${(l.s / OCC_N).toFixed(1)} px per mask px`);
     }
     if (!occ.on) { put('merged'); put('body'); return; }
@@ -470,7 +471,7 @@ export function createDebug(c) {
       },
       System: {
         camera: c.demo ? `demo ${c.demo}` : track?.label || '–', picture: `${W}x${H}${cam?.frameRate ? ` at ${f(cam.frameRate, 0)}` : ''}`, 'mean brightness': c.exposure.luma.length ? f(c.exposure.luma.at(-1), 0) : '–',
-        segmenter: occ.seg ? 'ready' : occ.loading ? 'loading' : 'not loaded', 'touch device': c.phone ? 'yes: smaller flow windows' : 'no', GPU: gpu, address: location.search,
+        models: L.models, segmenter: occ.ready ? 'ready' : occ.loading ? 'loading' : 'not loaded', 'touch device': c.phone ? 'yes: smaller flow windows' : 'no', GPU: gpu, address: location.search,
       },
     };
   }
@@ -489,7 +490,7 @@ export function createDebug(c) {
     const r3 = (a) => Array.from(a, (v) => Math.round(v * 1000) / 1000);
     return {
       time: new Date().toISOString(), ...plain(groups(state.amount > 0 && !!lastPts && !state.unsure)), settings: settingsNow(),
-      crops: Object.fromEntries(Object.entries(occ.layers).map(([k, l]) => [k, r3([l.x, l.y, l.s])])),
+      crops: Object.fromEntries(Object.entries(occ.layers).filter(([, l]) => l).map(([k, l]) => [k, r3([l.x, l.y, l.s])])),
       eyeBand: lastPts ? r3(lastPts) : null, landmarks: lm ? lm.map((p) => r3([p.x, p.y, p.z])) : null,
       history: Object.fromEntries(Object.entries(hist).map(([k, a]) => [k, r3(Array.from({ length: N }, (_, i) => a[(head + i) % N])).map((v) => (Number.isNaN(v) ? null : v))])), events: log,
     };

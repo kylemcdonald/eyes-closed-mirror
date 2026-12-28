@@ -1,11 +1,13 @@
 // Eyes Closed Mirror
-// 1. Track the live face with MediaPipe FaceLandmarker.
+// 1. Find the live face with MediaPipe FaceLandmarker, then follow it with the same model on WebGPU (see gpu.js).
 // 2. Wait for a forward-facing head with both eyes in view, then send the face crop to the editor.
 // 3. Find landmarks in the returned image, triangulate the *stable* eye-region landmarks (not the lids).
 // 4. Every frame: warp the closed-eye image onto the live face with that mesh, then blend it with the
 //    FaceSubstitution clone trick: out = src + blur(live) - blur(src), with both blurs masked to the mesh.
 // 5. Occlusion: a segmenter labels the face skin; the eyes are drawn only there, so anything in front stays on top.
+// A camera frame is drawn once everything about it is known, from that same frame. It may be late, but never out of step.
 import { createLandmarker, createSegmenter, capturePose, captureHint, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, eyesClosedScore, stableDrift, faceTriangles, bridgePlane, faceNormal, projectLids, EYE_BANDS } from './face.js';
+import { createGpuModels } from './gpu.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
@@ -34,6 +36,7 @@ const settings = {
   flow: params.get('flow') !== '0',
   smooth: +(params.get('smooth') ?? 0),
   occlusion: params.get('occlusion') !== '0',
+  gpu: params.get('gpu') !== '0', // both per-frame models on WebGPU, where that works; ?gpu=0 = all MediaPipe
 };
 // Start the tracker while the intro is visible or the camera is opening.
 // A detector result from the actual snapshot is required before capture.
@@ -44,6 +47,66 @@ const trackerReady = (async () => {
   return (imageLM = l);
 })();
 trackerReady.catch(() => {});
+
+// MediaPipe finds the face. After that the two models that run on every frame, landmarks and segmenter, run on WebGPU,
+// which is quicker and leaves the page free meanwhile. Without WebGPU, MediaPipe does it all.
+let gpu = null; // see gpu.js. `gpu.trusted` once it has agreed with MediaPipe on a live frame
+async function loadModels() {
+  if (occ.loading) return;
+  occ.loading = true;
+  if (settings.gpu && !gpu) {
+    try { gpu = Object.assign(await createGpuModels(), { trusted: false, tries: 0 }); } catch (e) {
+      settings.gpu = false; console.info(`models on MediaPipe: ${e.message}`);
+    }
+  }
+  if (!gpu && !occ.seg && settings.occlusion) {
+    try { occ.seg = await createSegmenter(); } catch (e) { trace?.note('segmenter-error'); console.warn('occlusion segmenter unavailable', e); }
+  }
+  occ.loading = false;
+}
+let drops = 0;
+function dropGpu(e) {
+  console.warn('WebGPU stopped, back to MediaPipe', e);
+  trace?.note('webgpu-error');
+  if (!gpu.trusted || ++drops > 3) settings.gpu = false; // otherwise it did work here: start it again
+  gpu.close(); gpu = null;
+  loadModels();
+}
+// Landmarks for the picture in frameSource, in MediaPipe's form.
+async function findFace(t) {
+  const last = lastResult?.faceLandmarks?.[0], video = settings.detector === 'video' && videoLM;
+  if (gpu?.trusted && last && !video) {
+    const lm = await gpu.face(frameSource, last);
+    // whether the eyes are open only matters for the next photo
+    const asked = debugOn || (state.revealed && (state.phase === 'idle' || state.phase === 'watching'));
+    const scores = lm && asked ? await gpu.shapes(lm, W, H) : [];
+    if (lm) return { faceLandmarks: [lm], faceBlendshapes: [{ categories: scores.map((score, i) => ({ categoryName: gpu.names[i], score })) }] };
+  }
+  const result = video ? videoLM.detectForVideo(frameSource, t) : imageLM?.detect(frameSource), lm = result?.faceLandmarks?.[0];
+  if (!gpu || !lm || video) return result;
+  const own = await gpu.face(frameSource, lm);
+  if (!gpu.trusted && await agrees(lm, own)) {
+    gpu.trusted = true; gpu.names = result.faceBlendshapes[0].categories.map((c) => c.categoryName);
+    trace?.note('webgpu'); console.info(`models on WebGPU after ${gpu.tries} frame${gpu.tries > 1 ? 's' : ''}`);
+  }
+  return gpu.trusted && own ? { ...result, faceLandmarks: [own] } : result;
+}
+// A browser can get a shader wrong and not say so. WebGPU takes over once it puts the landmarks where MediaPipe does, and
+// finds skin on that face and something else around it.
+async function agrees(lm, own) {
+  if (++gpu.tries > 60) throw new Error('its results differ from MediaPipe');
+  if (!own || stableDrift(lm, own) > 0.05) return false;
+  const [tight, wide] = await (await gpu.masks(frameSource, eyeBand(bandOf(lm)).crops)).read();
+  const skin = [1, 4, 5, 50, 280, 151].filter((i) => { // nose, cheeks, forehead
+    const u = Math.floor((lm[i].x * W - tight.x) / tight.s * OCC_N), v = Math.floor((lm[i].y * H - tight.y) / tight.s * OCC_N);
+    return tight.live[v * OCC_N + u] < 128;
+  });
+  return skin.length > 2 && (!wide || [0, OCC_N - 1, OCC_N * (OCC_N - 1), OCC_N * OCC_N - 1].some((i) => wide.live[i] > 128));
+}
+// Landmarks in a still, from the model that follows the live face: each has its own habits, and they should cancel out.
+async function measure(image, lm) {
+  try { return (lm && gpu?.trusted && await gpu.face(image, lm)) || lm; } catch { return lm; }
+}
 
 // ---------------------------------------------------------------- input source
 // Every new camera frame is copied ONCE into `frameSource` (a canvas). Tracking, the face crop and the
@@ -120,11 +183,15 @@ async function openCamera(deviceId) {
 }
 
 async function switchCamera(deviceId) {
-  const oldW = W, oldH = H;
-  const track = await openCamera(deviceId);
-  localStorage.setItem('ecm.camera', track.getSettings().deviceId || deviceId);
-  if (W !== oldW || H !== oldH) resizeTargets();
-  resetFilters(); newVideoFrame = false; lastResult = null;
+  await idle(); // the last frame of the old camera
+  busy = true;
+  try {
+    const oldW = W, oldH = H;
+    const track = await openCamera(deviceId);
+    localStorage.setItem('ecm.camera', track.getSettings().deviceId || deviceId);
+    if (W !== oldW || H !== oldH) resizeTargets();
+    resetFilters(); newVideoFrame = false; lastResult = null;
+  } finally { busy = false; }
   await refreshCameraList();
 }
 
@@ -140,7 +207,7 @@ async function refreshCameraList() {
 // Returns true when a new frame was snapshotted into frameSource.
 let lastVideoTime = -1;
 function grabFrame(t) {
-  if (demo) { drawDemo(t); exposure.observe(); return true; }
+  if (demo) { newVideoFrame = false; drawDemo(t); exposure.observe(); return true; }
   // phones rotate: the stream switches between landscape and portrait sizes
   if (video.videoWidth && (video.videoWidth !== W || video.videoHeight !== H)) {
     W = video.videoWidth; H = video.videoHeight;
@@ -652,102 +719,98 @@ function composite(view, active) {
 // counts as hand or sleeve when either says so. The wide crop (3.2x the band's width) shows the model the whole hand and
 // arm, without which it calls a finger face skin, above all when it is blurred by motion. The tight one (1.6x) keeps
 // the detail: ~2-3 camera px per mask px. On photos of a finger over an eye with blur, motion and dim light, the tight
-// crop alone finds 70% of the finger, the wide one 77%, both together 83%. They take turns, one per frame (~11 ms each
-// on a desktop GPU), so each is at most a frame old: the cost of one crop, and nearly the result of two.
+// crop alone finds 70% of the finger, the wide one 77%, both together 83%. Both are of the frame being drawn: taking turns
+// saves time, but then half of the evidence is about where the hand was.
 const OCC_N = 256;
-const OCC_BOTH = params.get('occboth') === '1'; // both crops every frame, for comparison
 const occ = {
-  seg: null, loading: false, on: false, rect: new Float32Array([0, 0, 1, 1]), frac: 0, ms: 0, last: 0, tick: 0,
+  seg: null, // MediaPipe's segmenter, when WebGPU isn't doing it
+  get ready() { return !!(gpu?.trusted || this.seg); },
+  loading: false, on: false, rect: new Float32Array([0, 0, 1, 1]), frac: 0, ms: 0, last: 0,
   tight: +(params.get('occcrop') ?? 1.6), wide: +(params.get('occwide') ?? 3.2), // crop sizes; wide 0 = off
   lo: 0.25, hi: 0.6, // where the mask's edge sits (smoothstep on 1 - face skin)
-  layers: {},        // tight / wide: the last segmentation of each crop
+  layers: {},        // tight / wide: the segmentation of each crop
   buf: new Uint8Array(OCC_N * OCC_N),  // hand or sleeve: steers the tracker and holds off captures
   mask: new Uint8Array(OCC_N * OCC_N), // everything but face skin: where the live frame is kept
 };
-async function loadOcclusion() {
-  if (occ.seg || occ.loading || !settings.occlusion) return;
-  occ.loading = true;
-  try { occ.seg = await createSegmenter(); } catch (e) { trace?.note('segmenter-error'); console.warn('occlusion segmenter unavailable', e); }
-  occ.loading = false;
+// The part of the picture the mesh covers, and the squares around it to segment ({ x, y, s } in frame px).
+const bandOf = (lm) => STABLE.flatMap((i) => [lm[i].x, lm[i].y]);
+function eyeBand(pts) {
+  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+  for (let i = 0; i < pts.length; i += 2) {
+    x0 = Math.min(x0, pts[i]); x1 = Math.max(x1, pts[i]); y0 = Math.min(y0, pts[i + 1]); y1 = Math.max(y1, pts[i + 1]);
+  }
+  const size = Math.max((x1 - x0) * W, (y1 - y0) * H), cx = (x0 + x1) / 2 * W, cy = (y0 + y1) / 2 * H;
+  const s = size * occ.tight, crops = [{ x: cx - s / 2, y: cy - s / 2, s }];
+  if (occ.wide) {
+    // slid back inside the frame where it fits, so the model sees picture instead of padding
+    const w = size * occ.wide, fit = (c, limit) => (w > limit ? (limit - w) / 2 : Math.max(0, Math.min(limit - w, c - w / 2)));
+    crops.push({ x: fit(cx, W), y: fit(cy, H), s: w });
+  }
+  return { x0, y0, x1, y1, crops };
 }
-// Segment the square (x, y, s) in frame px. Its result keeps its own rect, so it stays registered when reused later.
-function segmentCrop(name, x, y, s) {
-  const L = (occ.layers[name] ??= {
+// Segment the picture in frameSource around these points. `early`: crops the GPU was given before the points were final.
+// They do unless the points ended up somewhere else.
+async function segment(pts, early) {
+  const { crops } = eyeBand(pts);
+  if (!gpu?.trusted) return occ.seg ? crops.map(segmentCrop) : null;
+  const [a] = early?.rects ?? [], [b] = crops;
+  const fits = a && Math.hypot(a.x - b.x + (a.s - b.s) / 2, a.y - b.y + (a.s - b.s) / 2) < 0.1 * b.s && Math.abs(a.s / b.s - 1) < 0.2;
+  return (fits ? early : await gpu.masks(frameSource, crops, debugOn)).read();
+}
+// One crop with MediaPipe, in the same form as gpu.js: 0-255 for not face skin (live) and for hand or sleeve (body).
+const cropLayers = [];
+function segmentCrop({ x, y, s }, i) {
+  const L = (cropLayers[i] ??= {
     canvas: Object.assign(document.createElement('canvas'), { width: OCC_N, height: OCC_N }),
-    live: new Float32Array(OCC_N * OCC_N), body: new Float32Array(OCC_N * OCC_N),
+    live: new Uint8Array(OCC_N * OCC_N), body: new Uint8Array(OCC_N * OCC_N),
   });
   L.ctx ??= L.canvas.getContext('2d', { alpha: false });
   L.ctx.fillStyle = '#808080'; L.ctx.fillRect(0, 0, OCC_N, OCC_N);
   L.ctx.drawImage(frameSource, x, y, s, s, 0, 0, OCC_N, OCC_N);
   const r = occ.seg.segment(L.canvas), get = (c) => r.confidenceMasks[c].getAsFloat32Array();
   const body = get(SEG_BODY_SKIN), clothes = get(SEG_CLOTHES), face = get(SEG_FACE_SKIN);
-  for (let i = 0; i < L.live.length; i++) { L.body[i] = Math.min(1, body[i] + clothes[i]); L.live[i] = Math.max(0, Math.min(1, 1 - face[i])); }
+  for (let i = 0; i < L.live.length; i++) { L.body[i] = 255 * Math.min(1, body[i] + clothes[i]); L.live[i] = 255 * Math.max(0, Math.min(1, 1 - face[i])); }
   if (debugOn) L.classes = r.confidenceMasks.map((c) => c.getAsFloat32Array().slice());
   r.close?.();
-  Object.assign(L, { x, y, s });
+  return Object.assign(L, { x, y, s });
 }
 // Fuse both crops on the tight grid. Keep the stronger hand prediction.
 const resampleRow = { i: new Int32Array(OCC_N), f: new Float32Array(OCC_N) };
-function mergeLayers(x, y, s) {
-  occ.buf.fill(0); occ.mask.fill(0);
-  for (const name of ['tight', 'wide']) {
-    const L = occ.layers[name];
-    if (!L || !occ[name]) continue;
-    if (!L.dx && !L.dy && L.x === x && L.y === y && L.s === s) {
-      for (let i = 0; i < occ.buf.length; i++) { occ.buf[i] = Math.max(occ.buf[i], L.body[i] * 255); occ.mask[i] = Math.max(occ.mask[i], L.live[i] * 255); }
-      continue;
-    }
-    const { live, body } = L;
-    const k = s / L.s, { i: xi, f: xf } = resampleRow, max = OCC_N - 1.001;
-    for (let u = 0; u < OCC_N; u++) { const v = Math.max(0, Math.min(max, (x - L.x - L.dx) / L.s * OCC_N + (u + 0.5) * k - 0.5)); xi[u] = v; xf[u] = v - xi[u]; }
-    for (let j = 0, o = 0; j < OCC_N; j++) {
-      const v = Math.max(0, Math.min(max, (y - L.y - L.dy) / L.s * OCC_N + (j + 0.5) * k - 0.5)), r = (v | 0) * OCC_N, fy = v - (v | 0);
-      for (let u = 0; u < OCC_N; u++, o++) {
-        const a = r + xi[u], fx = xf[u], w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
-        const m = (live[a] * w00 + live[a + 1] * w10 + live[a + OCC_N] * w01 + live[a + OCC_N + 1] * w11) * 255;
-        const b = (body[a] * w00 + body[a + 1] * w10 + body[a + OCC_N] * w01 + body[a + OCC_N + 1] * w11) * 255;
-        // Hair-like shadows often affect only one crop. Require agreement
-        // for those, keeping either crop's evidence of a finger or sleeve.
-        // Give ambiguous hand boundaries a soft safety margin. Keep the
-        // original probabilities in buf for pose fitting and capture.
-        const tight = occ.mask[o], hand = 1.4 * Math.max(occ.buf[o], b);
-        occ.mask[o] = name === 'wide' ? Math.min(255, Math.max(hand, (tight + m) * 0.5)) : m;
-        if (b > occ.buf[o]) occ.buf[o] = b;
-      }
+function mergeLayers({ tight, wide }) {
+  occ.buf.set(tight.body); occ.mask.set(tight.live);
+  if (!wide) return;
+  const { live, body } = wide, { i: xi, f: xf } = resampleRow, k = tight.s / wide.s, max = OCC_N - 1.001;
+  const at = (from, to, u) => Math.max(0, Math.min(max, (from - to) / wide.s * OCC_N + (u + 0.5) * k - 0.5));
+  for (let u = 0; u < OCC_N; u++) { const v = at(tight.x, wide.x, u); xi[u] = v; xf[u] = v - xi[u]; }
+  for (let j = 0, o = 0; j < OCC_N; j++) {
+    const v = at(tight.y, wide.y, j), r = (v | 0) * OCC_N, fy = v - (v | 0);
+    for (let u = 0; u < OCC_N; u++, o++) {
+      const a = r + xi[u], fx = xf[u], w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+      const m = live[a] * w00 + live[a + 1] * w10 + live[a + OCC_N] * w01 + live[a + OCC_N + 1] * w11;
+      const b = body[a] * w00 + body[a + 1] * w10 + body[a + OCC_N] * w01 + body[a + OCC_N + 1] * w11;
+      // Hair-like shadows often affect only one crop. Require agreement
+      // for those, keeping either crop's evidence of a finger or sleeve.
+      // Give ambiguous hand boundaries a soft safety margin. Keep the
+      // original probabilities in buf for pose fitting and capture.
+      occ.mask[o] = Math.min(255, Math.max(1.4 * Math.max(occ.buf[o], b), (occ.mask[o] + m) * 0.5));
+      if (b > occ.buf[o]) occ.buf[o] = b;
     }
   }
 }
 const eyeTemplates = [new EyeTemplate(), new EyeTemplate()];
-function updateOcclusion(pts, both = OCC_BOTH) {
-  if (!settings.occlusion || !occ.seg || !pts) {
+// `layers`: the crops of this frame, or null when there is no mask to be had.
+function updateOcclusion(pts, layers) {
+  if (!pts || !layers) {
     occ.on = false; occ.layers = {};
     for (const eye of eyeTemplates) eye.reset();
     return;
   }
-  // After a large relock the cached crops and per-pixel history describe
-  // another part of the image. Keep the learned eyes, refresh both masks.
-  if (tracker.rigid && tracker.source === 'detector' && tracker.farDet >= 2) {
-    both = true;
-    for (const eye of eyeTemplates) eye.previous = false;
-  }
-  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
-  for (let i = 0; i < pts.length; i += 2) {
-    x0 = Math.min(x0, pts[i]); x1 = Math.max(x1, pts[i]); y0 = Math.min(y0, pts[i + 1]); y1 = Math.max(y1, pts[i + 1]);
-  }
-  const band = Math.max((x1 - x0) * W, (y1 - y0) * H), cx = (x0 + x1) / 2 * W, cy = (y0 + y1) / 2 * H;
-  const s = band * occ.tight, x = cx - s / 2, y = cy - s / 2;
-  const t0 = performance.now();
-  occ.tick++;
-  const turn = both || !occ.wide || !occ.layers.tight || !occ.layers.wide ? 'both' : occ.tick % 2 ? 'tight' : 'wide';
-  if (turn !== 'wide') segmentCrop('tight', x, y, s);
-  if (occ.wide && turn !== 'tight') {
-    // slid back inside the frame where it fits, so the model sees picture instead of padding
-    const w = band * occ.wide, fit = (c, size) => (w > size ? (size - w) / 2 : Math.max(0, Math.min(size - w, c - w / 2)));
-    segmentCrop('wide', fit(cx, W), fit(cy, H), w);
-  }
-  // the crop from the previous frame moves along with the head (and with a hand held to the face)
-  for (const n in occ.layers) { const L = occ.layers[n]; if (n === turn || turn === 'both') { L.cx = cx; L.cy = cy; } L.dx = cx - L.cx; L.dy = cy - L.cy; }
-  mergeLayers(x, y, s);
+  // After a large relock the per-pixel history describes another part of
+  // the image. Keep the learned eyes.
+  if (tracker.rigid && tracker.source === 'detector' && tracker.farDet >= 2) for (const eye of eyeTemplates) eye.previous = false;
+  const { x0, y0, x1, y1 } = eyeBand(pts), [{ x, y, s }] = layers;
+  occ.layers = { tight: layers[0], wide: layers[1] };
+  mergeLayers(occ.layers);
   // share of the eye band's bounding box that is covered (gates captures, extends the face-lost grace)
   const toM = (v, c0) => Math.max(0, Math.min(OCC_N - 1, Math.round((v - c0) / s * OCC_N)));
   const bx0 = toM(x0 * W, x), bx1 = toM(x1 * W, x), by0 = toM(y0 * H, y), by1 = toM(y1 * H, y);
@@ -758,7 +821,6 @@ function updateOcclusion(pts, both = OCC_BOTH) {
       occ.mask, occ.buf, x, y, s / OCC_N, OCC_N, !tracker.rigid || tracker.rigidOk,
       tracker.rigid && tracker.source === 'holding' && tracker.coast > 3);
   });
-  occ.last = performance.now() - t0; occ.ms += (occ.last - occ.ms) * 0.1;
   gl.bindTexture(gl.TEXTURE_2D, occTex);
   gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, OCC_N, OCC_N, gl.RED, gl.UNSIGNED_BYTE, occ.mask);
   occ.rect.set([x / W, y / H, s / W, s / H]);
@@ -939,7 +1001,7 @@ function cropCanvas(src, crop) {
   ctx.drawImage(src, crop.x, crop.y, crop.s, crop.s, 0, 0, N, N);
   return c;
 }
-const cropPts = (lm, crop) => STABLE.map((i) => [(lm[i].x * W - crop.x) / crop.s, (lm[i].y * H - crop.y) / crop.s]);
+const cropLandmarks = (lm, crop) => lm.map((p) => ({ x: (p.x * W - crop.x) / crop.s, y: (p.y * H - crop.y) / crop.s, z: p.z * W / crop.s }));
 
 // Animate the dark part of the page on the compositor, even while the
 // tracker is starting up. Each new stage takes over at the visible position.
@@ -998,12 +1060,6 @@ async function requestEdit(cropC, id, ticket) {
   trace?.note('body', { bytes: blob.size }, ticket);
   return { blob, apiMs: Number(r.headers.get('X-Api-Ms')) || null, model };
 }
-// The cached demo output is an edit of the whole test image, so its reference points come from that image.
-function demoCapturePts() {
-  const lm0 = imageLM.detect(demoImg).faceLandmarks[0];
-  return STABLE.map((i) => [lm0[i].x, lm0[i].y]);
-}
-
 function failed(id, e) {
   if (id !== state.genId || e.name === 'AbortError') return;
   nextCapture = 'retry';
@@ -1026,13 +1082,14 @@ async function capture(result, cause = 'manual') {
   const ticket = trace?.begin(cause, W, H);
   const crop = faceCrop(lm);
   const c = cropCanvas(frameSource, crop);
-  const capturePts = demo ? null : cropPts(lm, crop);
+  // The cached demo output is an edit of the whole test image, so it is compared with that image.
+  const photo = demo ? { image: demoImg, lm: imageLM.detect(demoImg).faceLandmarks[0] } : { image: c, lm: cropLandmarks(lm, crop) };
   state.phase = 'generating'; state.message = `sending to ${settings.model}…`;
   const t0 = performance.now();
   try {
     const edit = await requestEdit(c, id, ticket);
     if (id !== state.genId) { trace?.note('discarded', {}, ticket); return; }
-    await applyEdit(edit.blob, capturePts || demoCapturePts(), t0, edit.apiMs, edit.model, demo ? demoImg : c, ticket);
+    await applyEdit(edit.blob, photo, t0, edit.apiMs, edit.model, ticket);
   } catch (e) { trace?.error(e, ticket); failed(id, e); }
 }
 
@@ -1044,14 +1101,15 @@ function editPyramid(image) {
   return buildPyramid(ctx.getImageData(0, 0, size, size).data, size, size, 0, 0);
 }
 
-// Install a generated image: landmarks in it, mesh, texture.
-async function applyEdit(blob, capturePts, t0, apiMs, model = settings.model, original, ticket) {
+// Install a generated image: landmarks in it, mesh, texture. `photo`: what it was made from, and the landmarks in that.
+async function applyEdit(blob, photo, t0, apiMs, model = settings.model, ticket) {
   state.failures = 0;
   if (ticket) ticket.stage = 'decode';
   const bmp = await createImageBitmap(blob);
   if (ticket) ticket.stage = 'landmarks';
   const det = imageLM.detect(bmp);
-  const genLm = det.faceLandmarks?.[0];
+  const genLm = await measure(bmp, det.faceLandmarks?.[0]), photoLm = await measure(photo.image, photo.lm);
+  const capturePts = STABLE.map((i) => [photoLm[i].x, photoLm[i].y]);
   depth.normal = [0, 0];
   let srcPts = genLm ? STABLE.map((i) => [genLm[i].x, genLm[i].y]) : capturePts;
   const closed = eyesClosedScore(det);
@@ -1064,9 +1122,9 @@ async function applyEdit(blob, capturePts, t0, apiMs, model = settings.model, or
     drift = stableDrift(fake, g);
     // A mild edit should preserve the skin surrounding the eyes. Keep
     // some local landmark influence for small changes in expression.
-    if (original && drift < 0.08) {
+    if (drift < 0.08) {
       const corners = EYE_BANDS.map(([i]) => capturePts[i]);
-      const map = registerEdit(editPyramid(original), editPyramid(bmp), corners);
+      const map = registerEdit(editPyramid(photo.image), editPyramid(bmp), corners);
       if (map) {
         const aligned = capturePts.map(map);
         const span = Math.hypot(corners[0][0] - corners[1][0], corners[0][1] - corners[1][1]);
@@ -1244,9 +1302,9 @@ function drawHud(fps) {
   hud.innerHTML = `<b>${state.phase}</b>${state.message ? ' · ' + state.message : ''}<br>` +
     (l ? `${l.model} · ${(l.total / 1000).toFixed(1)}s round trip${l.apiMs ? ` (${(l.apiMs / 1000).toFixed(1)}s API)` : ''}` +
       ` · eyes-closed ${l.closed == null ? '?' : l.closed.toFixed(2)} · drift ${l.drift == null ? 'n/a' : (l.drift * 100).toFixed(1) + '% IOD'}<br>` : '') +
-    `${fps.toFixed(0)} fps · tracking ${trackMs.toFixed(0)} ms/frame (display delayed by this)` +
+    `${fps.toFixed(0)} fps · ${behind.toFixed(0)} ms behind the camera · models on ${gpu?.trusted ? 'WebGPU' : 'MediaPipe'} · tracking ${trackMs.toFixed(0)} ms` +
     (settings.flow && tracker.stats.lkMs != null ? ` · optical flow ${tracker.stats.lkMs.toFixed(1)} ms` : '') +
-    (occ.seg ? ` · occlusion ${occ.ms.toFixed(1)} ms${occ.on ? `, ${(occ.frac * 100).toFixed(0)}% covered` : ''}` : settings.occlusion ? ' · occlusion loading' : '') +
+    (occ.ready ? ` · occlusion ${occ.ms.toFixed(1)} ms${occ.on ? `, ${(occ.frac * 100).toFixed(0)}% covered` : ''}` : settings.occlusion ? ' · occlusion loading' : '') +
     (tracker.rigid ? `<br><b>head lock</b> · ${tracker.stats.inliers ?? 0} points agree, ${(tracker.stats.rms ?? 0).toFixed(1)} px rms` +
       `${state.unsure ? ' · <b>unsure: overlay hidden</b>' : tracker.rigidOk ? '' : ' · detector fallback'}` : '') +
     ` · view: ${settings.view}`;
@@ -1305,9 +1363,12 @@ async function setupUI() {
   if (!demo) navigator.mediaDevices.addEventListener('devicechange', refreshCameraList);
   $('#auto').onchange = (e) => { settings.auto = e.target.checked; };
   $('#occlusion').checked = settings.occlusion;
-  $('#occlusion').onchange = (e) => { settings.occlusion = e.target.checked; if (settings.occlusion) loadOcclusion(); };
+  $('#occlusion').onchange = (e) => { settings.occlusion = e.target.checked; if (settings.occlusion) loadModels(); };
   $('#mirror').onchange = (e) => { settings.mirror = e.target.checked; };
-  $('#capture').onclick = () => { if (lastResult?.faceLandmarks?.length) capture(lastResult); };
+  $('#capture').onclick = async () => {
+    await idle(); // so that the landmarks are of the picture that is sent
+    if (lastResult?.faceLandmarks?.length) capture(lastResult);
+  };
   $('#reset').onclick = reset;
   addEventListener('keydown', (e) => {
     if (!$('#about').hidden) { if (e.key === 'Escape') showAbout(false); return; }
@@ -1392,40 +1453,46 @@ function benchStep(lm, t) {
   }
 }
 
-let lastResult = null, lastPts = null, lastT = performance.now(), fps = 0, trackMs = 0, trackLast = 0;
-// A display refresh without a new camera frame usually needs no GPU
-// work. Still repaint fades, a newly arrived edit and controls immediately.
-const displayed = {};
-function loop(t) {
-  if (bench) {
-    if (window.__bench) return; // done
-    t = bench.k * 1000 / 30;     // deterministic simulated 30 fps, independent of how fast the page runs
-  }
-  // The display often refreshes twice per camera frame. Reuse the *fused*
-  // result, including a valid head lock during a detector dropout.
-  let pts = lastPts;
-  const fresh = dbg?.paused && !dbg.takeStep() ? false : grabFrame(t);
-  if (fresh) {
-    const t0 = performance.now();
-    // synchronous: landmarks belong to exactly this snapshot
-    lastResult = settings.detector === 'video' && videoLM ? videoLM.detectForVideo(frameSource, t) : imageLM?.detect(frameSource);
-    lastPts = pts = imageLM ? update(lastResult, t) : null;
-    trackLast = performance.now() - t0; trackMs += (trackLast - trackMs) * 0.1;
+let lastResult = null, lastPts = null, lastT = performance.now(), trackMs = 0, trackLast = 0;
+let fps = 0, freshAt = 0, gap = 0; // new camera frames shown per second
+let behind = 0; // ms from copying a camera frame to drawing it
 
-    // segment only while something is (or is about to be) drawn over the eyes
-    updateOcclusion(warpCount || state.phase === 'watching' || state.phase === 'generating' ? pts : null);
-    if (pts && lastResult?.faceLandmarks?.length && !dropped(t) && (!occ.on || occ.frac < 0.01)
-        && (!tracker.wantRigid || FORCE_RIGID)) tracker.remember(ref3d);
-    if (occ.on && occ.frac > 0.1) state.occludedAt = t;
-    if (bench?.L0) {
-      if (demoHand && bench.k >= bench.warm) benchOcclusion(pts);
-      benchStep(lastResult?.faceLandmarks?.[0], t);
-    }
+// Everything there is to know about the picture in frameSource. This waits for the GPU twice, and nothing is drawn in the
+// meantime: the eyes and the hand mask belong to the frame they are drawn on, never to the one before.
+async function see(t) {
+  const t0 = performance.now();
+  lastResult = await findFace(t);
+  // segment only while something is (or is about to be) drawn over the eyes
+  const wanted = settings.occlusion && (warpCount || state.phase === 'watching' || state.phase === 'generating');
+  const lm = lastResult?.faceLandmarks?.[0], near = lm ? bandOf(lm) : lastPts;
+  // the GPU can start on the masks while the points are tracked
+  const early = wanted && near && gpu?.trusted ? await gpu.masks(frameSource, eyeBand(near).crops, debugOn) : null;
+  const pts = lastPts = imageLM ? update(lastResult, t) : null;
+  const t1 = performance.now();
+  trackLast = t1 - t0; trackMs += (trackLast - trackMs) * 0.1;
+
+  updateOcclusion(pts, wanted && pts ? await segment(pts, early) : null);
+  if (occ.on) { occ.last = performance.now() - t1; occ.ms += (occ.last - occ.ms) * 0.1; }
+  if (pts && lm && !dropped(t) && (!occ.on || occ.frac < 0.01) && (!tracker.wantRigid || FORCE_RIGID)) tracker.remember(ref3d);
+  if (occ.on && occ.frac > 0.1) state.occludedAt = t;
+  if (bench?.L0) {
+    if (demoHand && bench.k >= bench.warm) benchOcclusion(pts);
+    benchStep(lm, t);
   }
-  else if (dbg?.retune()) updateOcclusion(pts, true); // paused: re-segment the frozen frame with the new settings
+}
+
+// The display often refreshes twice per camera frame. Without a new one it usually needs no GPU work, reusing the
+// *fused* result, including a valid head lock during a detector dropout. Still repaint fades, a newly arrived edit and
+// controls immediately.
+const displayed = {};
+function paint(t, fresh) {
+  const pts = lastPts;
   // fade in/out
   const dt = (t - lastT) / 1000; lastT = t;
-  fps += (1 / Math.max(dt, 1e-3) - fps) * 0.05;
+  if (fresh) {
+    if (freshAt) gap += (Math.min(1000, t - freshAt) - gap) * (gap ? 0.05 : 1);
+    freshAt = t; fps = gap ? 1000 / gap : 0;
+  }
   state.amount += Math.sign(state.target - state.amount) * Math.min(Math.abs(state.target - state.amount), dt / 0.8);
   state.sure = Math.max(0, Math.min(1, state.sure + (state.unsure ? -dt / 0.2 : dt / 0.3)));
   if (state.amount === 0 && state.target === 0 && state.phase === 'idle') warpCount = 0;
@@ -1442,7 +1509,40 @@ function loop(t) {
   if (redraw) trace?.frame(t, active, !!lastResult?.faceLandmarks?.length, gl, frameCtx, holeData, settings, occ);
   if (dbg) dbg.frame({ pts: pts && projected, fresh, active, t, redraw });
   else { drawOverlay(pts); drawHud(fps); }
+}
+
+let busy = false, waiting = 0; // a camera frame is with the models: the screen keeps the last finished one
+// For whoever needs the moment between two frames, when lastResult and frameSource belong together. A device that can't
+// keep up with its camera goes from one frame straight to the next, so ask for it.
+async function idle() {
+  waiting++;
+  while (busy) await new Promise(requestAnimationFrame);
+  waiting--;
+}
+async function loop(t) {
   requestAnimationFrame(loop);
+  if (busy || waiting) return;
+  busy = true;
+  try {
+    let fresh;
+    do {
+      const from = performance.now();
+      if (bench) {
+        if (window.__bench) return; // done
+        t = bench.k * 1000 / 30;     // deterministic simulated 30 fps, independent of how fast the page runs
+      } else t = Math.max(t, lastT);
+      fresh = !(dbg?.paused && !dbg.takeStep()) && grabFrame(t);
+      if (fresh) await see(t);
+      else if (dbg?.retune()) updateOcclusion(lastPts, lastPts && await segment(lastPts)); // paused: re-segment the frozen frame with the new settings
+      paint(t, fresh);
+      t = performance.now();
+      if (fresh) behind += (t - from - behind) * 0.1;
+    } while (fresh && newVideoFrame && !waiting); // the next one is here already: don't leave the GPU idle until the screen refreshes
+  } catch (e) {
+    if (!gpu) throw e;
+    dropGpu(e);
+    newVideoFrame = true; lastVideoTime = -1; // this frame is half done: don't draw anything before a whole one
+  } finally { busy = false; }
 }
 
 // Occlusion benchmark (&hand=open&bench=N): the drawn mask (everything but face skin) vs the hand, inside
@@ -1497,7 +1597,7 @@ function showError(msg) {
         gl, canvas, overlay, settings, state, tracker, occ, depth, exposure, params, demo, phone, video, OCC_N,
         STABLE, HEAD, TRACK, WEIGHTS, detPx, livePts: projected, holeData, eyeAspect, composite, faceMetrics, faceCrop, eyesClosedScore, reset,
         capture: () => $('#capture').click(),
-        live: () => ({ W, H, fps, trackMs, trackLast, lastResult, frameSource, warpCount }),
+        live: () => ({ W, H, fps, trackMs, trackLast, lastResult, frameSource, warpCount, models: gpu?.trusted ? 'WebGPU' : 'MediaPipe' }),
       });
     }
     if (!bench) requestAnimationFrame(loop);  // the camera is on screen (frosted) from here
@@ -1506,10 +1606,12 @@ function showError(msg) {
     const trackerAt = performance.now();
     if (state.phase === 'loading') state.phase = 'idle';
     trace?.note('tracker');
-    if (!bench) loadOcclusion();
+    if (!bench) loadModels();
+    else if (settings.gpu || demoHand || params.has('cap')) await loadModels();
     console.info(`tracker ready ${Math.round(trackerAt - cameraAt)} ms after the camera opened`);
     if (demo) {
-      const r = imageLM.detect(demoImg).faceLandmarks[0];
+      let r = imageLM.detect(demoImg).faceLandmarks[0];
+      if (bench && gpu) r = await gpu.face(demoImg, r); // the truth, from the model under test
       const P = (i) => [r[i].x * demoImg.width, r[i].y * demoImg.height, r[i].z * demoImg.width];
       if (params.get('motion') === 'turn') buildDemoMesh(r);
       demoEyes = { r: [(P(33)[0] + P(133)[0]) / 2, (P(33)[1] + P(133)[1]) / 2], iod: Math.hypot(P(33)[0] - P(263)[0], P(33)[1] - P(263)[1]), cheek: P(50) };
@@ -1517,13 +1619,13 @@ function showError(msg) {
         bench.L0 = STABLE.map((i) => P(i)); bench.Leye = [P(263), P(362)];
         if (demoHand) await handImg.decode();
         if (demoHand || params.has('cap')) {
-          await Promise.all([capture({ faceLandmarks: [r] }), loadOcclusion()]);
+          await capture({ faceLandmarks: [r] });
         }
         lastT = 0;
         requestAnimationFrame(loop);
       }
     }
-    window.__ecm = { state, settings, tracker, occ, depth, selfOccDiff }; // for debugging / automated screenshots
+    window.__ecm = { state, settings, tracker, occ, depth, selfOccDiff, get gpu() { return gpu; } }; // for debugging / automated screenshots
   } catch (e) {
     trace?.error(e);
     console.error(e);

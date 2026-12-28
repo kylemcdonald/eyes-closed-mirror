@@ -1,10 +1,11 @@
 # Eyes Closed Mirror
 
 A browser mirror that shows you yourself with your eyes closed. When a new face arrives, one frame is sent to a fast
-image-edit model (GPT Image 2.6 Flare, "close the eyes", ~5 s; while OpenAI rate limits us, MAI-Image-2.7 Flash via OpenRouter, ~9 s). The closed eyelids are then grafted back onto the live
-video at 60 fps: MediaPipe Face Landmarker + pyramidal Lucas-Kanade optical flow for tracking, and a WebGL2 port of the
+image-edit model (GPT Image 2.6 Flare, "close the eyes", ~5 s; while OpenAI rate limits us, MAI-Image-2.7 Flash via OpenRouter, ~9 s). The closed eyelids are then grafted back onto every
+frame of the live video: MediaPipe Face Landmarker + pyramidal Lucas-Kanade optical flow for tracking, and a WebGL2 port of the
 [FaceSubstitution](https://github.com/arturoc/FaceSubstitution) clone shader for blending. Anything in front of the
 eyes stays in front: a MediaPipe multiclass segmenter labels the face skin, and the closed eyes are drawn only there.
+Both models run on WebGPU where the browser has it.
 
 **Live:** https://eyes-closed.kylemcdonald.net/ · [camera-free demo](https://eyes-closed.kylemcdonald.net/?demo=synthetic-1)
 
@@ -28,22 +29,35 @@ position using the estimated edit time (4.8 seconds for GPT Image, 9.1 for
 MAI-Image). The Worker signals a fallback in the response headers so the bar
 can change pace without jumping. The first rendered edit completes the bar.
 
+### Every frame
+
+A camera frame is drawn once its own landmarks and its own hand mask are in, never with those of an earlier frame. Until
+then the screen keeps the last finished one. So a slow device shows fewer frames, not eyes or hands in the wrong place.
+
+MediaPipe finds the face. After that the two models that run on every frame, landmarks and segmenter, run on WebGPU
+(`public/gpu.js`): the same model files, through Google's LiteRT.js, about 2.5 MB more to download once. WebGPU takes over
+as soon as it puts the landmarks of a live frame where MediaPipe does. Without WebGPU, or when it stops working, MediaPipe
+runs both models with WebGL: the same picture, but nearly twice the time per frame. `?gpu=0` forces that, for comparison.
+
+Over twelve scenes of the live benchmark (`&bench=260`, moving and turning faces, hands in front) the eyes are 1.3 px off on
+average with WebGPU and 1.6 px with MediaPipe, on a 1280 x 720 picture, and both find 99.9% of the hand.
+
 ### Hand occlusion
 
 The closed eyes are drawn, and colours sampled for the blend, only on pixels labelled face skin, so hands, hair, glasses
 frames and objects all stay in front. Body skin + clothes (a hand or sleeve) separately tells the tracker which points
-are covered. Two square crops around the eyes take turns each frame. Either can protect a hand or sleeve. The mirror
+are covered. Two square crops around the eyes are segmented for every frame. Either can protect a hand or sleeve. The mirror
 averages other non-face predictions to reduce false positives from sharp shadows. The wide crop (3.2x the eye band's width) shows the model the whole hand and arm. Without
 that it calls a finger face skin, above all when motion blurs it. The tight one (1.6x) keeps the edges sharp. On generated
 photos of people holding a finger over one eye, degraded with blur, motion and dim light, the tight crop alone finds 70% of
 the finger, the wide one 77%, both 83%. In the live benchmark (`&hand=point`, a pointing hand in the face's own skin colour)
-the finger found goes from 96.9-99.6% to 99.5-99.9%. `&occwide=0` turns the wide crop off, `&occboth=1` runs both every
-frame. Hair and glasses count as "not hand" there, so recall is the number to compare, not precision or IoU.
+the finger found goes from 96.9-99.6% to 99.5-99.9%. `&occwide=0` turns the wide crop off.
+Hair and glasses count as "not hand" there, so recall is the number to compare, not precision or IoU.
 
 `bench/occlusion.html` composites real hand photos onto the synthetic faces and scores occluder masks against the
 known hand, inside the eye region: multiclass segmenter (body skin + clothes) IoU 0.82 / recall 0.93 / no false
-positives on clean faces, vs 0.41 for a polygon built from the hand landmarker. The mask takes ~5 ms/frame. A hand over the
-face keeps the generated image for 10 s instead of 2 s so covering your eyes doesn't trigger a new (paid) edit.
+positives on clean faces, vs 0.41 for a polygon built from the hand landmarker. Both crops take ~8 ms per frame with WebGPU on
+a laptop, ~20 ms with MediaPipe. A hand over the face keeps the generated image for 10 s instead of 2 s so covering your eyes doesn't trigger a new (paid) edit.
 
 ### Tracking during hand movement
 
@@ -235,14 +249,16 @@ npx playwright install webkit               # once, for the next line
 node bench/profile.mjs --browser webkit     # the same on this computer, with a synthetic face (or chromium)
 ```
 
-The page is the real app with `bench/profile-browser.js` appended to `mirror.js`. It times the loop as it is, then the
-same loop with parts swapped (the hand mask less often, models in workers, both models on WebGPU), then single stages
-done other ways on one saved frame. Hold the phone up for about a minute, until the page says to put it down. The "edit" is the visitor's own photo, unedited, so the eyes stay open, nothing goes to an image model and no
-picture leaves the phone. Timings are printed and saved in `data/profile/`, which is ignored.
+The page is the real app with `bench/profile-browser.js` appended to `mirror.js`. It times the mirror as it is, then with
+both models on MediaPipe: once with the hand crops taking turns, as they did before WebGPU, and once with both in every
+frame. It also counts frames drawn with results from another frame, and checks that WebGPU and MediaPipe agree on that
+device. Hold the phone up for about a minute, until the page says to put it down. The "edit" is the visitor's own photo,
+unedited, so the eyes stay open, nothing goes to an image model and no picture leaves the phone. Timings are printed and
+saved in `data/profile/`, which is ignored.
 
-Heat, Low Power Mode and other apps change the speed from run to run, so compare versions within one run. Add `?quick`
-to the address (or `--query quick`) to skip the single-frame tests, or `--src <folder>` to profile another copy of
-`public/`.
+Heat, Low Power Mode and other apps change the speed from run to run, so compare versions within one run. A screen at
+30 Hz in the results means Low Power Mode. `?seconds=20` on the address (or `--query seconds=20`) measures for longer.
+The synthetic face on this computer arrives with the screen's refresh, so compare its milliseconds, not its fps.
 
 ## Deploy (Cloudflare Workers)
 
@@ -313,4 +329,5 @@ images, face coordinates, free-form exception messages or persistent browser ide
 - `public/debug.js`: the debug page
 - `public/flow.js`: pyramidal Lucas-Kanade + fused optical-flow/detector tracker
 - `public/face.js`: MediaPipe loaders (face landmarker, occlusion segmenter) and the "stable" landmark sets (eyelids excluded)
+- `public/gpu.js`: the same two models on WebGPU
 - `bench/`: latency benchmark + results, synthetic test faces, hand cutouts, occlusion comparison page, phone profiler
