@@ -2,10 +2,8 @@
 // while the optical flow keeps following the face. Its answer says how far off the tracked points were on the frame it
 // looked at, and that correction still holds for wherever the points are by now.
 //   detectNow(frame)   the ordinary blocking detector, used only when there is nothing to follow yet
-//   send(ImageData)    -> promise of x, y, z per landmark (0..1 in that image), or null if it saw no face
-export function lateLandmarks({ tracker, track, faceCrop, detectNow, send, size = 320 }) {
-  const near = Object.assign(document.createElement('canvas'), { width: size, height: size });
-  const ctx = near.getContext('2d', { alpha: false, willReadFrequently: true });
+//   find(frame, last)  -> promise of the landmarks in this frame, or null. last = about where they are, if known
+export function lateLandmarks({ tracker, track, detectNow, find }) {
   const update = tracker.update, normal = tracker.trackNormal;
   let found = null; // the newest landmarks, with the tracked points of the frame they were found in
   let sent = null, landed = null, correction = null, frames = 0;
@@ -41,14 +39,8 @@ export function lateLandmarks({ tracker, track, faceCrop, detectNow, send, size 
       lm = lm.map((p) => ({ x: (m.c * p.x * W - m.s * p.y * H + m.x) / W, y: (m.s * p.x * W + m.c * p.y * H + m.y) / H, z: p.z * m.k }));
     }
     if (!sent) {
-      const all = Math.max(W, H), { x, y, s } = lm ? faceCrop(lm) : { x: (W - all) / 2, y: (H - all) / 2, s: all };
-      ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, size, size); ctx.drawImage(frame, x, y, s, s, 0, 0, size, size);
       const job = (sent = { pts: null });
-      send(ctx.getImageData(0, 0, size, size)).then((a) => {
-        if (sent !== job) return;
-        sent = null;
-        landed = { pts: job.pts, lm: a && Array.from({ length: a.length / 3 }, (_, i) => ({ x: (x + a[3 * i] * s) / W, y: (y + a[3 * i + 1] * s) / H, z: a[3 * i + 2] * s / W })) };
-      });
+      find(frame, lm).then((lm) => { if (sent === job) { sent = null; landed = { pts: job.pts, lm }; } });
     }
     return { faceLandmarks: lm ? [lm] : [] };
   }

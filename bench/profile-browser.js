@@ -51,12 +51,19 @@ import { MP_VERSION } from './face.js';
   mp.then((m) => wrap(m.MPMask.prototype, 'getAsFloat32Array', 'mask readback'));
 
   const loop0 = loop;
-  let last = null;
-  loop = (t) => {
+  let last = null, before = null; // before: what a version has to wait for ahead of the mirror's own loop
+  loop = async (t) => {
     if (rec.halt) return; // the trials have the page to themselves
     const start = now();
     if (last) { last.gap = start - last.end; last = null; }
-    rec.cur = rec.on ? {} : null; rec.fresh = false;
+    const stages = (rec.cur = rec.on ? {} : null); rec.fresh = false;
+    if (before) {
+      const answer = before(t), sent = now();
+      rec.cur = null; rec.stack.length = 0;
+      if (answer) await answer;
+      if (stages) stages['waiting for both models (page is free)'] = now() - sent;
+      rec.cur = stages;
+    }
     loop0(t);
     const row = rec.cur; rec.cur = null; rec.stack.length = 0;
     if (!row) return;
@@ -242,102 +249,106 @@ import { MP_VERSION } from './face.js';
     return { ask: (image) => ask({ image }, [image.data.buffer]), stop: () => w.terminate() };
   }
   async function runVariants(report, seconds) {
-    const as = { imageLM, segmentCrop, mergeLayers, grabFrame, upload: gl.texSubImage2D };
+    const as = { imageLM, segmentCrop, mergeLayers, grabFrame };
     say('Loading other versions. You can rest your arm for a few seconds…');
     // whatever this browser can't run is left out, and the reason reported
     const failed = (report.failed = []), attempt = (p) => p.catch((e) => { failed.push(String(e?.message || e).slice(0, 300)); return null; });
-    const cpuLM = await attempt(landmarker('IMAGE', true, 'CPU'));
     const maskWorker = await attempt(segModel().then((m) => startWorker('mask', m.slice())));
     const faceWorker = await attempt(faceModel().then((m) => startWorker('face', m.slice())));
-    const faceWorkerCPU = await attempt(faceModel().then((m) => startWorker('face', m.slice(), 'CPU')));
-    const maskOnGpu = await attempt(import('/bench/profile-webgpu.js').then(async ({ gpuModel }) => gpuModel((await segModel()).slice())));
+    const webgpu = await attempt(import('/bench/profile-webgpu.js').then(async (m) => ({ mask: await m.gpuModel((await segModel()).slice()), face: await m.gpuLandmarks(await faceModel()) })));
 
+    // ---- the hand mask: the crop goes in, and out comes [time in the model, a function that fills in the layer]
+    const input = surface(256, 256, true), masks = [], faces = []; // [age on arrival, time in the model]
+    const cut = (x, y, s) => { input.ctx.fillStyle = '#808080'; input.ctx.fillRect(0, 0, 256, 256); input.ctx.drawImage(frameSource, x, y, s, s, 0, 0, 256, 256); return input.ctx.getImageData(0, 0, 256, 256); };
+    const maskInWorker = async (image) => {
+      const { out, ms } = await maskWorker.ask(image);
+      return [ms, ({ live, body }) => { for (let i = 0, k = 0; i < live.length; i++, k += 4) { live[i] = 1 - out[k] / 255; body[i] = out[k + 1] / 255; } }];
+    };
+    const maskOnWebGPU = async (image) => {
+      const t = now(), [p] = await webgpu.mask(image);
+      return [now() - t, ({ live, body }) => { for (let i = 0, k = 0; i < live.length; i++, k += 6) { live[i] = 1 - p[k + SEG_FACE_SKIN]; body[i] = Math.min(1, p[k + SEG_BODY_SKIN] + p[k + SEG_CLOTHES]); } }];
+    };
     // Each crop keeps the head position it was taken at, and mergeLayers slides it to where the head is now, which is
     // what the mirror already does with the crop from the frame before.
     let sent = '', busy = false, count = 0;
-    const place = {}, input = surface(256, 256, true), masks = [], faces = []; // [age on arrival, time in the model]
-    const middle = () => { let a = 1, b = 0, c = 1, d = 0; for (let i = 0; i < livePts.length; i += 2) { a = Math.min(a, livePts[i]); b = Math.max(b, livePts[i]); c = Math.min(c, livePts[i + 1]); d = Math.max(d, livePts[i + 1]); } return { cx: (a + b) / 2 * W, cy: (c + d) / 2 * H }; };
+    const place = {};
+    const middle = () => { let a = 1, b = 0, c = 1, d = 0; for (let i = 0; i < livePts.length; i += 2) { a = Math.min(a, livePts[i]); b = Math.max(b, livePts[i]); c = Math.min(c, livePts[i + 1]); d = Math.max(d, livePts[i + 1]); } return { cx: (a + b) / 2 * W, cy: (c + d) / 2 * H, band: Math.max((b - a) * W, (d - c) * H) }; };
     const slide = (x, y, s) => { for (const [n, m] of Object.entries(place)) if (occ.layers[n]) Object.assign(occ.layers[n], m, { dx: x + s / 2 - m.cx, dy: y + s / 2 - m.cy }); as.mergeLayers(x, y, s); };
     const sparse = (every) => (name, x, y, s) => { if (occ.layers[name] && (++count < every || name === sent)) return; count = 0; sent = name; as.segmentCrop(name, x, y, s); place[name] = { x, y, s, ...middle() }; };
     const later = (mask) => span('send crop', (name, x, y, s) => { // crop now, use the mask when it comes
       if (busy || name === sent) return;
-      input.ctx.fillStyle = '#808080'; input.ctx.fillRect(0, 0, 256, 256); input.ctx.drawImage(frameSource, x, y, s, s, 0, 0, 256, 256);
       const where = { x, y, s, ...middle() }, at = now();
       busy = true; sent = name;
-      mask(input.ctx.getImageData(0, 0, 256, 256)).then(({ ms, put }) => {
-        const L = occ.layers[name]; if (L) { put(L.live, L.body); place[name] = where; masks.push([now() - at, ms]); }
-      }).catch((e) => failed.push(`mask: ${e?.message || e}`)).finally(() => { busy = false; });
+      attempt(mask(cut(x, y, s))).then((r) => {
+        busy = false;
+        const L = occ.layers[name]; if (r && L) { r[1](L); place[name] = where; masks.push([now() - at, r[0]]); }
+      });
     });
-    const inWorker = async (image) => {
-      const { out, ms } = await maskWorker.ask(image);
-      return { ms, put(live, body) { for (let i = 0, k = 0; i < live.length; i++, k += 4) { live[i] = 1 - out[k] / 255; body[i] = out[k + 1] / 255; } } };
-    };
-    const onWebGPU = async (image) => {
-      const t = now(), [p] = await maskOnGpu(image);
-      return { ms: now() - t, put(live, body) { for (let i = 0, k = 0; i < live.length; i++, k += 6) { live[i] = 1 - p[k + SEG_FACE_SKIN]; body[i] = Math.min(1, p[k + SEG_BODY_SKIN] + p[k + SEG_CLOTHES]); } } };
-    };
-    // The same camera frame for tracking and for the screen, without going through the CPU canvas for the screen
-    let snap = null;
-    const direct = () => {
-      grabFrame = (t) => {
-        if (!newVideoFrame) return as.grabFrame(t);
-        const f = new VideoFrame(video, { timestamp: Math.round(t * 1000) }), draw = frameCtx.drawImage;
-        snap?.close(); snap = f;
-        frameCtx.drawImage = (_, ...a) => draw.call(frameCtx, f, ...a);
-        try { return as.grabFrame(t); } finally { delete frameCtx.drawImage; }
-      };
-      gl.texSubImage2D = (...a) => as.upload.apply(gl, a.at(-1) === frameSource && snap ? [...a.slice(0, -1), snap] : a);
-    };
-    // Look for the face in a 320 px crop around where it last was, not in the whole frame. The model sees 256 px either
-    // way. (Shrinking the whole frame instead costs more than it saves: Safari scales CPU canvases in software.)
+
+    // ---- the landmarks: look only around where the face last was
     const near = surface(320, 320, true);
-    const aroundFace = (lm) => { let last = null; return { detect: span('face landmarks', (c) => {
-      const r0 = c === frameSource && last ? null : lm.detect(c);
-      if (r0) { last = r0.faceLandmarks[0]; return r0; }
-      const { x, y, s } = faceCrop(last);
-      near.ctx.fillStyle = '#808080'; near.ctx.fillRect(0, 0, 320, 320); near.ctx.drawImage(c, x, y, s, s, 0, 0, 320, 320);
-      const r = lm.detect(near); last = r.faceLandmarks[0];
-      for (const p of last || []) { p.x = (x + p.x * s) / W; p.y = (y + p.y * s) / H; p.z *= s / W; }
-      return r;
-    }) }; };
-    // Neither model on this thread: landmarks and mask both arrive when they are ready (see profile-late.js)
+    const faceInWorker = async (frame, last) => {
+      const all = Math.max(W, H), { x, y, s } = last ? faceCrop(last) : { x: (W - all) / 2, y: (H - all) / 2, s: all }, at = now();
+      near.ctx.fillStyle = '#808080'; near.ctx.fillRect(0, 0, 320, 320); near.ctx.drawImage(frame, x, y, s, s, 0, 0, 320, 320);
+      const { out, ms } = await faceWorker.ask(near.ctx.getImageData(0, 0, 320, 320));
+      faces.push([now() - at, ms]);
+      return out && Array.from({ length: out.length / 3 }, (_, i) => ({ x: (x + out[3 * i] * s) / W, y: (y + out[3 * i + 1] * s) / H, z: out[3 * i + 2] * s / W }));
+    };
+    let lost = 0;
+    const faceOnWebGPU = async (frame, last) => {
+      const at = now(), lm = last && await webgpu.face(frame, last);
+      if (lm) faces.push([now() - at, now() - at]); else lost++;
+      return lm || as.imageLM.detect(frame).faceLandmarks[0] || null; // only MediaPipe can find a new face
+    };
+
+    // ---- not waiting: landmarks and mask arrive when they are ready (see profile-late.js)
     const { lateLandmarks } = await import('/bench/profile-late.js');
     let late = null;
-    const background = (worker) => {
-      late = lateLandmarks({ tracker, track: TRACK, faceCrop, detectNow: (c) => as.imageLM.detect(c), send: async (image) => {
-        const at = now(), { out, ms } = await worker.ask(image).catch((e) => { failed.push(String(e?.message || e)); return {}; });
-        faces.push([now() - at, ms]); return out ?? null;
-      } });
-      imageLM = { detect: span('face landmarks', late.detect) };
-      segmentCrop = later(inWorker); mergeLayers = slide;
+    const background = (find, mask) => {
+      late = lateLandmarks({ tracker, track: TRACK, detectNow: (c) => as.imageLM.detect(c), find: (...a) => attempt(find(...a)) });
+      imageLM = { detect: span('face landmarks', late.detect) }; segmentCrop = later(mask); mergeLayers = slide;
     };
+    // ---- waiting: both models start on the frame just taken, and it is drawn when both are done. Nothing is late.
+    const together = () => {
+      let lm = null, mask = null;
+      const cropAndSend = { face: span('face landmarks', (last) => faceOnWebGPU(frameSource, last)), mask: span('hand mask', (x, y, s) => maskOnWebGPU(cut(x, y, s))) };
+      before = (t) => {
+        const fresh = as.grabFrame(t); grabFrame = () => fresh;
+        if (!fresh) return null;
+        // the crop updateOcclusion is about to ask for, around where the eyes were a frame ago
+        const name = occ.tick % 2 ? 'wide' : 'tight', { cx, cy, band } = middle(), s = band * occ[name];
+        const fit = (c, size) => (name === 'tight' ? c - s / 2 : s > size ? (size - s) / 2 : Math.max(0, Math.min(size - s, c - s / 2))), x = fit(cx, W), y = fit(cy, H);
+        const at = now();
+        return attempt(Promise.all([cropAndSend.face(lm), cropAndSend.mask(x, y, s)]).then(([found, [ms, fill]]) => { lm = found; mask = { name, x, y, s, fill }; masks.push([now() - at, ms]); }));
+      };
+      imageLM = { detect: () => ({ faceLandmarks: lm ? [lm] : [] }) };
+      segmentCrop = (name, ...a) => { if (mask?.name !== name) return as.segmentCrop(name, ...a); const { x, y, s, fill } = mask; mask = null; fill(occ.layers[name]); Object.assign(occ.layers[name], { x, y, s }); };
+    };
+
     const all = [
-      ['landmarks from a face crop', true, () => { imageLM = aroundFace(as.imageLM); }],
-      ['landmarks on the CPU, face crop', cpuLM, () => { imageLM = aroundFace(cpuLM); }],
       ['hand mask every 3rd frame', true, () => { segmentCrop = sparse(3); mergeLayers = slide; }],
-      ['hand mask in a worker', maskWorker, () => { segmentCrop = later(inWorker); mergeLayers = slide; }],
-      ['hand mask on WebGPU', maskOnGpu, () => { segmentCrop = later(onWebGPU); mergeLayers = slide; }],
-      ['both models in workers', maskWorker && faceWorker, () => background(faceWorker)],
-      ['both models in workers, landmarks on the CPU', maskWorker && faceWorkerCPU, () => background(faceWorkerCPU)],
-      ['both models in workers + camera straight to the screen', maskWorker && faceWorker && !demo && globalThis.VideoFrame, () => { background(faceWorker); direct(); }],
+      ['hand mask in a worker', maskWorker, () => { segmentCrop = later(maskInWorker); mergeLayers = slide; }],
+      ['both models in workers', maskWorker && faceWorker, () => background(faceInWorker, maskInWorker)],
+      ['both models on WebGPU, every frame', webgpu, together],
+      ['both models on WebGPU, not waiting', webgpu, () => background(faceOnWebGPU, maskOnWebGPU)],
+      ['the mirror as it is, again', true, () => {}],
     ].filter(([, possible]) => possible);
     for (const [i, [name, , swap]] of all.entries()) {
       say(`Keep holding the phone up… ${i + 1} of ${all.length}: ${name}`);
       for (const n in occ.layers) { const { x, y, s, cx, cy } = occ.layers[n]; place[n] = { x, y, s, cx, cy }; }
       swap();
-      await sleep(800); masks.length = faces.length = 0;
+      await sleep(800); masks.length = faces.length = lost = 0;
       const p = report.phases[name] = await collect(seconds, 1e9);
       const rate = (a) => (a.length ? { perSecond: a.length / seconds, ms: stats(a.map((v) => v[1])).median, age: stats(a.map((v) => v[0])).median } : undefined);
-      p.mask = rate(masks); p.landmarks = rate(faces);
-      late?.stop(); late = null;
-      ({ imageLM, segmentCrop, mergeLayers, grabFrame } = as); gl.texSubImage2D = as.upload; snap?.close(); snap = null;
+      p.mask = rate(masks); p.landmarks = rate(faces); if (lost) failed.push(`${name}: WebGPU lost the face ${lost} times, and MediaPipe had to find it`);
+      late?.stop(); late = before = null;
+      ({ imageLM, segmentCrop, mergeLayers, grabFrame } = as);
       while (busy) await sleep(20); // let the last mask arrive before timing the next version
       post('partial', JSON.stringify(report));
       await sleep(300);
     }
-    for (const w of [maskWorker, faceWorker, faceWorkerCPU]) w?.stop();
-    cpuLM?.close();
-    return maskOnGpu;
+    maskWorker?.stop(); faceWorker?.stop();
+    return webgpu?.mask;
   }
 
   // ---------------------------------------------------------------- without a camera, frame the test face like a selfie
@@ -362,22 +373,24 @@ import { MP_VERSION } from './face.js';
     { let a = now(), b, step = Infinity; for (let i = 0; i < 200; i++) { while ((b = now()) === a); step = Math.min(step, b - a); a = b; if (step < 0.01) break; } r.timerUs = step * 1000; }
     const S = +(params.get('seconds') ?? 8);
     if (phone) awake();
-    say('Hold the phone as you normally would, for a little over a minute…');
+    say('Hold the phone as you normally would, for about a minute…');
     await sleep(1500);
     r.phases['the mirror as it is'] = await collect(S, 1e9);
     r.gl = await traceGL(40);
     post('partial', JSON.stringify(r));
     let maskOnGpu = null;
     if (params.get('variants') !== '0') try { maskOnGpu = await runVariants(r, +(params.get('each') ?? 3)); } catch (e) { post('log', 'variants stopped: ' + (e.stack || e)); }
-    say('Trying alternatives… you can put the phone down.');
+    say('You can put the phone down.');
     rec.halt = true; await sleep(300);
     { const t = []; for (let i = 0; i < 60; i++) t.push(await new Promise((k) => requestAnimationFrame(k))); r.refresh = 1000 / stats(t.slice(1).map((v, i) => v - t[i])).median; } // 30 means Low Power Mode
     if (!demo) { const from = video.getVideoPlaybackQuality?.().totalVideoFrames, t = now(); await sleep(2000); const to = video.getVideoPlaybackQuality?.().totalVideoFrames; if (to > from) r.cameraFps = (to - from) / (now() - t) * 1000; }
-    if (params.get('trials') !== '0') try { await runTrials(); } catch (e) { post('log', 'trials stopped: ' + (e.stack || e)); }
+    const all = !params.has('quick') && params.get('trials') !== '0';
+    if (all) try { await runTrials(); } catch (e) { post('log', 'trials stopped: ' + (e.stack || e)); }
     r.trials = trials; r.sanity = sanity;
-    if (maskOnGpu) try { say('Comparing WebGL with WebGPU…'); r.webgpu = await (await import('/bench/profile-webgpu.js')).compare({ now, raf, ...cropped(), maskOnGpu, faceTask: await faceModel() }); } catch (e) { r.webgpu = { error: String(e?.message || e) }; }
+    if (all && maskOnGpu) try { say('Comparing WebGL with WebGPU…'); r.webgpu = await (await import('/bench/profile-webgpu.js')).compare({ now, raf, ...cropped(), maskOnGpu, faceTask: await faceModel() }); } catch (e) { r.webgpu = { error: String(e?.message || e) }; }
+    // how this browser hands over camera frames: on phones the pixels can be sideways, with the turn noted beside them
+    if (!demo && globalThis.VideoFrame) { const f = new VideoFrame(video, { timestamp: 0 }); r.videoFrame = Object.fromEntries(['format', 'codedWidth', 'codedHeight', 'displayWidth', 'displayHeight', 'rotation', 'flip'].map((k) => [k, f[k]])); f.close(); }
     rec.halt = false; requestAnimationFrame(loop);
-    if (params.get('tail') !== '0') { say('Last part: hold the phone up again for a few seconds.'); await sleep(2500); r.phases['again, after a minute of load'] = await collect(6, 1e9); }
     await post('result', JSON.stringify(r));
     const a = Object.values(r.phases)[0];
     box.textContent = `Done, results sent. Thank you.\n\n${a.fps.toFixed(1)} fps, ${a.work.toFixed(0)} ms per camera frame\n` +

@@ -236,13 +236,13 @@ node bench/profile.mjs --browser webkit     # the same on this computer, with a 
 ```
 
 The page is the real app with `bench/profile-browser.js` appended to `mirror.js`. It times the loop as it is, then the
-same loop with parts swapped (landmarks from a face crop, models in workers, the hand mask on WebGPU), then single
-stages done other ways on one saved frame. Hold the phone up for a little over a minute, until the page says to put it
-down. The "edit" is the visitor's own photo, unedited, so the eyes stay open, nothing goes to an image model and no
+same loop with parts swapped (the hand mask less often, models in workers, both models on WebGPU), then single stages
+done other ways on one saved frame. Hold the phone up for about a minute, until the page says to put it down. The "edit" is the visitor's own photo, unedited, so the eyes stay open, nothing goes to an image model and no
 picture leaves the phone. Timings are printed and saved in `data/profile/`, which is ignored.
 
-Heat and other apps change the speed from run to run, so compare versions within one run. Add
-`--query "trials=0"` to skip the single-frame tests, or `--src <folder>` to profile another copy of `public/`.
+Heat, Low Power Mode and other apps change the speed from run to run, so compare versions within one run. Add `?quick`
+to the address (or `--query quick`) to skip the single-frame tests, or `--src <folder>` to profile another copy of
+`public/`.
 
 ## Deploy (Cloudflare Workers)
 
