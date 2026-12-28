@@ -185,7 +185,9 @@ node bench/bench.mjs 3 [re]  # latency benchmark, optional model-id regex
 The **?** button (top right) opens the credits card: title, artist, a note on the photo archive with a
 removal contact. The same card, with a BEGIN button, is the intro for visitors who haven't allowed the camera yet.
 
-Mirror controls are hidden by default: **double-tap** (or press `h`) to show them, `?ui=1` to start with them shown.
+Mirror controls are hidden by default: **double-tap the bottom right corner** (or press `h`) to show them, `?ui=1` to start with them shown.
+**Double-tap the top left corner** for the live camera in a small picture, like your own in a video call. It is drawn with the mirror, from the
+same camera frame, so the two always show the same moment. With a mouse, double-click instead.
 Keys: space = capture now, r = reset, d = cycle debug view (`?view=occlusion` shows the hand mask), f = fullscreen.
 Demo params: `&lat=4800` simulated edit latency, `&motion=still|fast|turn`, `&occlusion=0`.
 Tracking benchmark: `/?demo=synthetic-3&bench=300&motion=fast` (results in the console, and `window.__bench`).

@@ -28,7 +28,8 @@ const captureKind = testing ? 'testing' : 'user-submitted';
 const settings = {
   model: params.get('model') || localStorage.getItem('ecm.model') || 'gpt-image-2.6-flare@low-816',
   view: params.get('view') || 'final', blur: 20, auto: !params.has('bench'), mirror: true,
-  hud: params.get('ui') === '1', // settings + HUD hidden by default; double-tap or press H to show
+  hud: params.get('ui') === '1', // settings + HUD hidden by default; double-tap the bottom right corner or press H to show
+  pip: false, // the live camera in the top left corner; double-tap there to show
   // Tracking. 'image' = MediaPipe IMAGE mode every frame (no internal smoothing, so no lag; noisy on its own).
   // 'video' = VIDEO mode (MediaPipe smooths landmarks internally, which lags fast motion).
   // flow = lock points to the image with Lucas-Kanade optical flow, detector only corrects drift.
@@ -1293,6 +1294,17 @@ function drawOverlay(pts) {
     octx.fillRect(tx(pts[i * 2]) - 2, pts[i * 2 + 1] * H - 2, 4, 4);
   });
 }
+// The camera as it came, in the corner. Drawn together with the mirror and from the same snapshot, so that both always
+// show the same moment; the <video> itself would run ahead of the mirror. At exactly half the size, plain smoothing averages
+// every four pixels, which is as good as the slow kind.
+const pip = $('#pip'), pipCtx = pip.getContext('2d', { alpha: false });
+function drawPip() {
+  const k = Math.max(W, H) > 640 ? 0.5 : 1, w = Math.round(W * k), h = Math.round(H * k);
+  if (pip.width !== w || pip.height !== h) { pip.width = w; pip.height = h; }
+  pipCtx.setTransform(settings.mirror ? -1 : 1, 0, 0, 1, settings.mirror ? w : 0, 0);
+  pipCtx.drawImage(frameSource, 0, 0, w, h);
+  pip.hidden = false;
+}
 function drawHud(fps) {
   const hud = $('#hud');
   hud.hidden = !settings.hud;
@@ -1320,12 +1332,27 @@ $('#info').onclick = () => showAbout(true);
 $('#about .close').onclick = () => showAbout(false);
 $('#about').onclick = (e) => { if (!e.target.closest('.card') && !document.body.classList.contains('intro')) showAbout(false); };
 function toggleUI(show = !settings.hud) { if (debugOn) return; settings.hud = show; $('#panel').hidden = !show; }
-// double-tap anywhere (touch or mouse) toggles the settings
-let lastTap = 0;
+function togglePip() { if (debugOn) return; settings.pip = !settings.pip; if (!settings.pip) pip.hidden = true; } // paint() shows it
+// Double-tap (touch or mouse) near a corner: bottom right toggles the settings, top left the live camera.
+let lastTap = {};
 function onTap(e) {
   if (e.target.closest('#panel, #info, #about')) return;
-  const now = performance.now();
-  if (now - lastTap < 350) { toggleUI(); lastTap = 0; } else lastTap = now;
+  const { clientWidth: w, clientHeight: h } = document.documentElement, near = Math.max(120, Math.min(w, h) / 4);
+  const toggle = e.target === pip || (e.clientX < near && e.clientY < near) ? togglePip
+    : e.clientX > w - near && e.clientY > h - near ? toggleUI : null;
+  const twice = toggle && toggle === lastTap.toggle && e.timeStamp - lastTap.at < 350;
+  lastTap = twice ? {} : { toggle, at: e.timeStamp };
+  if (twice) toggle();
+}
+// An iPhone zooms in on whatever is under a double tap (the picture that just appeared, the settings), whatever the
+// viewport and touch-action say. Only cancelling the second tap stops it. Not on controls: there both taps should count.
+let lifted = -1000, second = false;
+if (!debugOn) {
+  addEventListener('touchstart', (e) => { second = e.timeStamp - lifted < 500; }, { passive: true });
+  addEventListener('touchend', (e) => {
+    lifted = e.timeStamp;
+    if (second && e.cancelable && !e.target.closest('button, select, input, label, a')) e.preventDefault();
+  }, { passive: false });
 }
 // keep a phone/tablet mirror from dimming and locking
 let wakeLock = null;
@@ -1498,11 +1525,12 @@ function paint(t, fresh) {
   if (state.amount === 0 && state.target === 0 && state.phase === 'idle') warpCount = 0;
   const mix = state.amount * state.sure;
   const redraw = fresh || debugOn || displayed.pts !== pts || displayed.mix !== mix || displayed.edit !== state.thumb ||
-    displayed.view !== settings.view || displayed.mirror !== settings.mirror || displayed.blur !== settings.blur;
+    displayed.view !== settings.view || displayed.mirror !== settings.mirror || displayed.blur !== settings.blur || displayed.pip !== settings.pip;
   if (redraw) {
     displayed.active = render(pts && projected, fresh);
+    if (settings.pip) drawPip();
     displayed.pts = pts; displayed.mix = mix; displayed.edit = state.thumb;
-    displayed.view = settings.view; displayed.mirror = settings.mirror; displayed.blur = settings.blur;
+    displayed.view = settings.view; displayed.mirror = settings.mirror; displayed.blur = settings.blur; displayed.pip = settings.pip;
   }
   const active = displayed.active;
   maybeReveal(active);
