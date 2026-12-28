@@ -40,7 +40,7 @@ as soon as it puts the landmarks of a live frame where MediaPipe does. Without W
 runs both models with WebGL: the same picture, but nearly twice the time per frame. `?gpu=0` forces that, for comparison.
 
 Over twelve scenes of the live benchmark (`&bench=260`, moving and turning faces, hands in front) the eyes are 1.3 px off on
-average with WebGPU and 1.6 px with MediaPipe, on a 1280 x 720 picture, and both find 99.9% of the hand.
+average with WebGPU and 1.6 px with MediaPipe, on a 1280 x 720 picture, and both find 99.8% of the hand or more.
 
 ### Hand occlusion
 
