@@ -1,7 +1,7 @@
 // Shared MediaPipe helpers + landmark sets for the eye-region swap.
 export const MP_VERSION = '0.10.14';
 const MP = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
-const MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+export const MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 
 // One WASM fileset shared by every task (the ~9 MB wasm is downloaded and compiled once).
 let filesetPromise = null;
@@ -39,7 +39,7 @@ export async function faceTriangles() {
 // object) stays in front. "Body-skin + clothes" (a hand or sleeve) additionally tells the tracker what is covered.
 // (bench/occlusion.html compares this with a hand-landmarker polygon: IoU 0.82 vs 0.41, no false positives.)
 export const SEG_BODY_SKIN = 2, SEG_FACE_SKIN = 3, SEG_CLOTHES = 4;
-const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
+export const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
 export async function createSegmenter() {
   const { mod, fileset } = await vision();
   return withDelegate((delegate) => mod.ImageSegmenter.createFromOptions(fileset, {

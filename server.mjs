@@ -33,12 +33,13 @@ const TYPES = {
   '.webp': 'image/webp', '.log': 'text/plain; charset=utf-8',
 };
 
-// URL -> file. "/" and pages come from public/, benchmark data from bench/.
+// URL -> file. "/" and pages come from public/, benchmark data from bench/, and nothing from outside those two: the API
+// keys are in .env right next to them, and an encoded slash (/bench/..%2F) gets past the URL parser.
 function resolve(urlPath) {
-  const p = decodeURIComponent(urlPath.split('?')[0]);
-  const base = p.startsWith('/bench/') ? root : path.join(root, 'public');
-  const file = path.normalize(path.join(base, p === '/' ? 'index.html' : p));
-  if (!file.startsWith(base)) return null;
+  const p = decodeURIComponent(urlPath.split('?')[0]), bench = p.startsWith('/bench/');
+  const base = path.join(root, bench ? 'bench' : 'public');
+  const file = path.join(base, bench ? p.slice(6) : p === '/' ? 'index.html' : p);
+  if (!file.startsWith(base + path.sep)) return null;
   // clean URLs like Cloudflare's assets: /page -> page.html
   if (!path.extname(file) && fs.existsSync(file + '.html')) return file + '.html';
   return file;

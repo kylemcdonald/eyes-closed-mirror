@@ -8,35 +8,37 @@ window.replay = {
     frameSource = document.createElement('canvas');
     frameCtx = frameSource.getContext('2d', { alpha: false, willReadFrequently: true });
     setupGL();
-    await Promise.all([trackerReady, loadOcclusion()]);
-    if (!occ.seg) throw new Error('Segmenter failed to load');
+    await Promise.all([trackerReady, loadModels()]);
     frameCtx.drawImage(image, 0, 0);
     image.close();
-    const lm = imageLM.detect(frameSource).faceLandmarks[0];
+    // From here on the same models as in the app: WebGPU, if this browser has it and it agrees with MediaPipe.
+    const lm = (await findFace(0)).faceLandmarks[0];
     if (!lm) throw new Error('No face in reference photo. Pick a different --at time.');
     const crop = faceCrop(lm);
     this.crop = crop;
     this.landmarks = lm;
-    this.reference = cropPts(lm, crop);
+    this.reference = cropLandmarks(lm, crop);
     this.original = cropCanvas(frameSource, crop);
+    if (!gpu?.trusted) { if (gpu) dropGpu(new Error('no agreement on the reference photo')); settings.gpu = false; while (occ.loading) await new Promise((r) => setTimeout(r, 20)); }
+    if (!occ.ready) throw new Error('Segmenter failed to load');
     return this.original.toDataURL('image/jpeg', 0.9).split(',')[1];
   },
 
   async install(url, model) {
     this.url = url;
-    await applyEdit(await (await fetch(url)).blob(), this.reference, performance.now(), null, model, this.original);
+    await applyEdit(await (await fetch(url)).blob(), { image: this.original, lm: this.reference }, performance.now(), null, model);
     settings.auto = settings.mirror = false;
     state.revealed = true;
     lastT = 0;
     dbg = { frame: (f) => { this.last = f; }, retune: () => false };
-    return state.last;
+    return { ...state.last, models: gpu ? 'WebGPU' : 'MediaPipe' };
   },
 
   // Capture the static projection separately from the per-frame trace. The
   // 3D benchmark registers its texture using points outside the eye band.
   async mapping() {
     const image = await createImageBitmap(await (await fetch(this.url)).blob());
-    const edited = imageLM.detect(image).faceLandmarks[0];
+    const edited = await measure(image, imageLM.detect(image).faceLandmarks[0]);
     image.close();
     if (!edited) throw new Error('No face found in the edited texture');
     const coords = lm => lm.map(p => [p.x, p.y]);
@@ -53,7 +55,7 @@ window.replay = {
     video.getContext('2d', { alpha: false }).putImageData(new ImageData(new Uint8ClampedArray(bytes), W, H), 0, 0);
     video.currentTime = t / 1000;
     const start = performance.now();
-    loop(t);
+    await loop(t);
     // Wait for the compositor before recording the time. Exclude the
     // replay's JPEG encoding, mask inspection and extra display refresh.
     if (profile) gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
@@ -91,7 +93,7 @@ window.replay = {
       row.depth = STABLE.map((_, i) => ref3d.z[i]);
       row.irises = lm && [468, 473].map(i => [lm[i].x * W, lm[i].y * H]);
     }
-    loop(t + dt / 2);
+    await loop(t + dt / 2);
     if (this.last.fresh || gl.getError() !== gl.NO_ERROR) throw new Error(`Invalid redraw at frame ${n}`);
     row.refreshDrop = !!active && !this.last.active;
     row.refreshRedraw = this.last.redraw;

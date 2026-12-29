@@ -63,7 +63,7 @@ try {
       return route.fulfill({ contentType: 'text/html', body: html.replace('<script type="module"',
         '<script>window.asked = new Promise(() => {}); window.requestAnimationFrame = () => 0;</script><script type="module"') });
     }
-    if (!['mirror.js', 'face.js', 'flow.js'].includes(file)) return route.abort();
+    if (!['mirror.js', 'face.js', 'flow.js', 'gpu.js'].includes(file)) return route.abort();
     const body = fs.readFileSync(path.join(src, file), 'utf8') +
       (file === 'mirror.js' ? '\n' + fs.readFileSync('bench/replay-browser.js', 'utf8') : '');
     return route.fulfill({ contentType: 'text/javascript', body });
