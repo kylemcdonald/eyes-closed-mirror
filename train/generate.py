@@ -45,8 +45,14 @@ LIGHT = ['warm dim indoor lamp light from one side', 'warm ceiling light at nigh
 PLACE = ['a living room', 'a bedroom', 'a home office', 'a kitchen', 'a cafe', 'an open-plan office', 'a dark gallery', 'a train', 'a hallway', 'a studio with cluttered shelves', 'a street', 'a plain wall', 'a car interior', 'a park']
 
 
+WIDE_FROM = 1200  # people from here on have the eyes the first network got wrong: wide open and staring, on detailed skin
+WIDE = ['with wide-open staring eyes, white visible above the iris', 'with very large wide-open eyes', 'with raised eyelids and a startled stare', 'with bright wide eyes and clear white sclera']
+DETAIL = ['with dense freckles across the eyelids and cheeks', 'with fair, slightly pink skin', 'with visible pores and fine lines on the eyelids', 'with many small moles', 'with bare skin, no makeup', 'with uneven skin tone']
+
+
 def person(i):
     r = random.Random(f'eyelid-{i}')
+    EYES, SKIN, MAKEUP = (WIDE, DETAIL, ['']) if i >= WIDE_FROM else (globals()['EYES'], globals()['SKIN'], globals()['MAKEUP'])
     who = r.choice(['man', 'woman'] * 9 + ['androgynous person', 'person'])
     bits = [b for b in (r.choice(EYES), r.choice(MAKEUP) if who != 'man' or r.random() < 0.15 else '', r.choice(SKIN), r.choice(GLASSES)) if b]
     if who == 'woman':

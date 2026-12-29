@@ -27,11 +27,30 @@ def crop(a, b, size, jitter):
     return f(a), f(b)
 
 
+def disguise(a):
+    """Change the open eye in the input only: how wide it is, and the color and brightness of what shows in the opening.
+    The answer stays the same, so the network has to take the eyelid's color from the skin around it. Without this,
+    lids on staring eyes came out bluish, tinted by the white of the eye."""
+    n, _, s, _ = a.shape; dev = a.device
+    r = (torch.arange(s, device=dev) + 0.5) / s * 2 - 1
+    y, x = torch.meshgrid(r, r, indexing='ij')
+    bump = lambda w, h, soft: ((1 - ((x / w) ** 2 + (y / h) ** 2).sqrt()) / soft).clamp(0, 1)
+    # stretch or squeeze the middle vertically by up to about a third
+    k = rnd(n, -0.35, 0.3, dev)[:, 0] * (torch.rand(n, 1, 1, device=dev) < 0.6)
+    g = torch.stack([x.expand(n, s, s), y * (1 + k * bump(0.85, 0.6, 0.6))], -1)
+    a = F.grid_sample(a, g, mode='bilinear', padding_mode='border', align_corners=False)
+    # recolor bright, unsaturated pixels (the white of the eye) more than the rest of the opening
+    grey = 1 - (a.amax(1, keepdim=True) - a.amin(1, keepdim=True)) / (a.amax(1, keepdim=True) + 0.05)
+    m = bump(0.7, 0.32, 0.35)[None, None] * (0.35 + 0.65 * grey) * (torch.rand(n, 1, 1, 1, device=dev) < 0.7)
+    tint = torch.exp(torch.randn(n, 3, 1, 1, device=dev) * 0.12 + torch.randn(n, 1, 1, 1, device=dev) * 0.18)
+    return (a * (1 + m * (tint - 1))).clamp(0, 1)
+
+
 def camera(a, b):
     """Make both look like they came through the same poor camera: exposure, color cast, softness, side light, noise.
     The noise on the target is much weaker: the network should not learn to paint noise."""
     n, _, s, _ = a.shape; dev = a.device
-    gain = torch.exp(torch.randn(n, 3, 1, 1, device=dev) * 0.12) * torch.exp(torch.randn(n, 1, 1, 1, device=dev) * 0.3)
+    gain = torch.exp(torch.randn(n, 3, 1, 1, device=dev) * 0.08) * torch.exp(torch.randn(n, 1, 1, 1, device=dev) * 0.22 - 0.05)
     gamma = torch.exp(torch.randn(n, 1, 1, 1, device=dev) * 0.2)
     ramp = torch.linspace(-1, 1, s, device=dev)
     light = 1 + torch.randn(n, 1, 1, 1, device=dev) * 0.15 * ramp[None, None, None] + torch.randn(n, 1, 1, 1, device=dev) * 0.1 * ramp[None, None, :, None]
@@ -54,7 +73,7 @@ def camera(a, b):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--name', required=True); p.add_argument('--size', type=int, default=128); p.add_argument('--steps', type=int, default=30000)
-    p.add_argument('--batch', type=int, default=64); p.add_argument('--lr', type=float, default=4e-4); p.add_argument('--gan', type=float, default=0.04)
+    p.add_argument('--batch', type=int, default=64); p.add_argument('--lr', type=float, default=4e-4); p.add_argument('--gan', type=float, default=0.08)
     p.add_argument('--gan-start', type=float, default=0.25); p.add_argument('--minutes', type=float, default=1e9)
     a = p.parse_args()
     dev = 'cuda'; torch.manual_seed(0); torch.backends.cudnn.benchmark = True
@@ -98,7 +117,8 @@ def main():
             validate(step)
             if step == a.steps or time.time() - t0 > a.minutes * 60: break
         i = torch.randint(len(A), (a.batch,), device=dev)
-        x, y = camera(*crop(A[i].float() / 255, B[i].float() / 255, a.size, True))
+        x, y = crop(A[i].float() / 255, B[i].float() / 255, a.size, True)
+        x, y = camera(disguise(x), y)
         with torch.autocast(dev, torch.bfloat16):
             g = net(x.to(memory_format=torch.channels_last))
         g = g.float()
