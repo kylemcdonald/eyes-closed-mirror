@@ -49,10 +49,21 @@ WIDE_FROM = 1200  # people from here on have the eyes the first network got wron
 WIDE = ['with wide-open staring eyes, white visible above the iris', 'with very large wide-open eyes', 'with raised eyelids and a startled stare', 'with bright wide eyes and clear white sclera']
 DETAIL = ['with dense freckles across the eyelids and cheeks', 'with fair, slightly pink skin', 'with visible pores and fine lines on the eyelids', 'with many small moles', 'with bare skin, no makeup', 'with uneven skin tone']
 
+DEEP_FROM = 1500  # and from here on the ones the second network left half open: deep-set eyes close under the brows, phone light, turned heads
+DEEP = ['with deep-set eyes close under low, straight, heavy eyebrows', 'with deep-set eyes in the shadow of a strong brow ridge', 'with hooded eyes and thick low eyebrows',
+        'with narrow, slightly squinting deep-set eyes', 'with small eyes close under dark bushy eyebrows', 'with a furrowed brow pressing down on the eyes', 'with heavy-lidded, tired, half-lowered eyes']
+PHONE = ['phone selfie held at arm\'s length, front camera'] * 3 + ['phone selfie held low, seen slightly from below', 'dim phone selfie with visible sensor noise', 'phone selfie held close, wide-angle distortion', 'laptop webcam photo, soft and slightly noisy']
+SIDE = ['bright window light from one side, the other half of the face dark', 'direct sun on one side of the face, almost burnt out', 'a single warm lamp from one side in a dark room',
+        'the glow of a phone screen from below in a dark room', 'overhead light casting shadows in the eye sockets', 'even indoor light', 'soft window light', 'red neon light', 'flat office lighting']
+TURN = ['facing the camera'] * 3 + ['head turned about 20 degrees to the left', 'head turned about 20 degrees to the right', 'head turned about 30 degrees to the left', 'head turned about 30 degrees to the right',
+        'head tilted to one side', 'chin lowered, looking up at the camera', 'chin raised, looking down at the camera']
+
 
 def person(i):
     r = random.Random(f'eyelid-{i}')
-    EYES, SKIN, MAKEUP = (WIDE, DETAIL, ['']) if i >= WIDE_FROM else (globals()['EYES'], globals()['SKIN'], globals()['MAKEUP'])
+    EYES, SKIN, MAKEUP, CAMERA, LIGHT, POSE = (globals()[k] for k in ('EYES', 'SKIN', 'MAKEUP', 'CAMERA', 'LIGHT', 'POSE'))
+    if i >= DEEP_FROM: EYES, MAKEUP, CAMERA, LIGHT, POSE = DEEP, [''], PHONE, SIDE, TURN
+    elif i >= WIDE_FROM: EYES, SKIN, MAKEUP = WIDE, DETAIL, ['']
     who = r.choice(['man', 'woman'] * 9 + ['androgynous person', 'person'])
     bits = [b for b in (r.choice(EYES), r.choice(MAKEUP) if who != 'man' or r.random() < 0.15 else '', r.choice(SKIN), r.choice(GLASSES)) if b]
     if who == 'woman':
