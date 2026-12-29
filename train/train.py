@@ -102,6 +102,12 @@ class Covers:
         return put(a), put(b), alpha
 
 
+def hue(v):
+    """The color without the brightness, blurred. LPIPS hardly sees soft purple or green clouds on a lid; the eye does."""
+    k = v.shape[-1] // 16; v = F.avg_pool2d(v, k, k // 2); grey = v.mean(1, keepdim=True)
+    return (v - grey) / (grey + 0.08)
+
+
 def camera(a, b):
     """Make both look like they came through the same poor camera: exposure, color cast, softness, side light, noise.
     The noise on the target is much weaker: the network should not learn to paint noise."""
@@ -137,6 +143,7 @@ def main():
     p.add_argument('--gan-start', type=float, default=0.25); p.add_argument('--minutes', type=float, default=1e9); p.add_argument('--check', type=int, default=1000)
     p.add_argument('--covers', type=float, default=0.5, help='share of patches with a hand or object in front')
     p.add_argument('--shut', type=float, default=0.1, help='share of patches where the eye is closed already')
+    p.add_argument('--hue', type=float, default=1.5, help='weight of the loss against patches of wrong color')
     p.add_argument('--resume', help='start from the weights of this run')
     a = p.parse_args()
     dev = 'cuda'; torch.manual_seed(0); torch.backends.cudnn.benchmark = True
@@ -157,7 +164,7 @@ def main():
     va, vb = crop(VA.float() / 255, VB.float() / 255, a.size, False)
     if covers: ca, cb, _ = covers.lay(va, vb, 1); va, vb = torch.cat([va, ca]), torch.cat([vb, cb])  # half without, half with something in front
     best = [9]
-    W = 0.15 + net.window
+    W = 0.15 + net.window; hue_w = F.avg_pool2d(W, a.size // 16, a.size // 32)
     out = ROOT / 'runs' / a.name; out.mkdir(parents=True, exist_ok=True)
     up = lambda v: v if a.size >= 128 else F.interpolate(v, scale_factor=2, mode='bilinear')
 
@@ -194,6 +201,7 @@ def main():
             g = net(x.to(memory_format=torch.channels_last))
         g = g.float()
         loss = ((g - y).abs() * W).mean() * 4 + percep(up(g) * 2 - 1, up(y) * 2 - 1).mean() * 0.8
+        loss = loss + ((hue(g) - hue(y)).abs() * hue_w).mean() * a.hue
         if step >= gan_from:
             loss = loss - a.gan * critic(x, g).mean()
         og.zero_grad(set_to_none=True); loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0); og.step(); sched.step()

@@ -76,7 +76,8 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers) {
   // Half precision is quicker and gives the same mask. The landmark model has to run in full: in half precision LiteRT
   // 2.6 writes a uniform array<vec4<f16>> for it, which Safari rejects.
   const mesh = await compile(fixBatch(unzip(task, 'face_landmarks_detector.tflite')), 'fp32');
-  const labels = segmenter && await compile(segmenter, 'fp16'), closer = eyelids && await compile(eyelids, 'fp32');
+  const labels = segmenter && await compile(segmenter, 'fp16');
+  let closer = eyelids && await compile(eyelids, 'fp16');
 
   // A 256x256 picture to draw on, and its way into a model, whose metadata says what black and white should be. The
   // buffers are made once and used for every frame.
@@ -188,7 +189,10 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers) {
     device.queue.submit([encoder.finish()]); out.delete();
     return { n, before: data, after: new Uint8Array(await read(staging)) };
   }
-  if (closer) await prepareLids();
+  // Half precision is off by less than one brightness step. If this device gets it wrong, it tries once more in full.
+  if (closer) await prepareLids().catch(async (e) => {
+    console.warn(e.message); closer = await compile(eyelids, 'fp32'); await prepareLids();
+  });
 
   // Segment two square crops of one frame ({ x, y, s } in frame px). Resolves as soon as the GPU has the work; read()
   // then waits for the crops with their `live` (not face skin) and `body` (hand or sleeve), 0-255.

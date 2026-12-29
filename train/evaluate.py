@@ -25,5 +25,8 @@ for run in sys.argv[1:]:
     pale = light > np.percentile(light, 60)
     show = lambda m: 'L %+.1f  a* %+.1f  b* %+.1f  (spread a* %.1f b* %.1f)' % (*dc[m].mean(0), dc[m, 1].std(), dc[m, 2].std())
     print(f'\n{run}: {n}px\n  all eyes   {show(slice(None))}\n  pale skin  {show(pale)}\n  dark skin  {show(~pale)}\n  lid texture kept: {np.mean(tex(P)) / np.mean(tex(T)):.0%} of the target')
+    # clouds of wrong color: how much the blurred color error varies across one lid
+    soft = np.stack([cv2.GaussianBlur(e[..., 1:], (0, 0), n / 24) for e in P - T])[:, lid]
+    print(f'  color clouds on the lid: {np.hypot(*soft.std(1).T).mean():.2f} (0 = none)')
     s = O[:, lid].mean(1); ring = ~((xx / 0.95) ** 2 + (yy / 0.95) ** 2 < 1)
     print('  target lid vs. surrounding skin on pale faces: a* %+.1f b* %+.1f' % tuple((T[:, lid].mean(1) - T[:, ring].mean(1))[pale][:, 1:].mean(0)))

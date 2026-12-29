@@ -79,6 +79,7 @@ def main():
     a.add_argument('--start', type=int, default=0); a.add_argument('--count', type=int, default=8)
     a.add_argument('--batch', type=int, default=1); a.add_argument('--size', type=int, default=1024)
     a.add_argument('--vram', type=float, default=0.8, help='largest share of the GPU memory to take')
+    a.add_argument('--small', action='store_true', help='the image model in 4 bits too: slower to load, about half the memory')
     a.add_argument('--out', type=Path, default=OUT)
     a = a.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -88,8 +89,14 @@ def main():
     text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
         MODEL, subfolder='text_encoder', dtype=torch.bfloat16, device_map={'': 0}, 
         quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=torch.bfloat16))
-    pipe = QwenImage21Pipeline.from_pretrained(MODEL, text_encoder=text_encoder, torch_dtype=torch.bfloat16)
-    pipe.transformer.to('cuda'); pipe.vae.to('cuda')
+    parts = {}
+    if a.small:
+        from diffusers import AutoModel, BitsAndBytesConfig as Bits
+        parts['transformer'] = AutoModel.from_pretrained(MODEL, subfolder='transformer', torch_dtype=torch.bfloat16, device_map={'': 0},
+            quantization_config=Bits(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=torch.bfloat16))
+    pipe = QwenImage21Pipeline.from_pretrained(MODEL, text_encoder=text_encoder, torch_dtype=torch.bfloat16, **parts)
+    if not a.small: pipe.transformer.to('cuda')
+    pipe.vae.to('cuda')
     pipe.vae.enable_slicing()  # decode one image at a time, in large overlapping tiles
     pipe.vae.enable_tiling(640, 640, 384, 384)
     torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
