@@ -943,7 +943,7 @@ const cropPts = (lm, crop) => STABLE.map((i) => [(lm[i].x * W - crop.x) / crop.s
 
 // Animate the dark part of the page on the compositor, even while the
 // tracker is starting up. Each new stage takes over at the visible position.
-const EDIT_MS = { 'gpt-image-2.6-flare@low-816': 4800, 'mai-image-2.7-flash': 9100 };
+const EDIT_MS = { local: 300, 'gpt-image-2.6-flare@low-816': 4800, 'mai-image-2.7-flash': 9100 };
 const bar = {
   el: $('#bar'),
   play(steps) {
@@ -967,10 +967,22 @@ const bar = {
   },
   finish() { this.play([[0, 0], [220, 1]]); },
 };
-async function requestEdit(cropC, id, ticket) {
+// ?model=local: close the eyes with a small network in this browser (eyelids.js). The photo isn't sent anywhere.
+let eyelids = null;
+const loadEyelids = () => (eyelids ??= import('./eyelids.js').then((m) => m.loadEyelids()).catch((e) => { eyelids = null; throw e; }));
+if (settings.model === 'local') loadEyelids().catch(() => {}); // a failure is reported at the first photo
+async function localEdit(cropC, cropLm) {
+  const net = await loadEyelids();
+  const { canvas: closed, ms } = await net.close(cropC, cropLm);
+  console.info(`eyes closed on this device in ${Math.round(ms)} ms (${net.backend})`);
+  return { blob: await new Promise((res) => closed.toBlob(res, 'image/jpeg', 0.95)), apiMs: Math.round(ms), model: 'local' };
+}
+
+async function requestEdit(cropC, id, ticket, cropLm) {
   if (debugOn) state.sent = { canvas: cropC, kind: captureKind, at: performance.now() };
   bar.edit(settings.model);
   console.info(`photo taken ${Math.round(performance.now() - begunAt)} ms after ${demo ? 'start' : 'BEGIN'}`);
+  if (settings.model === 'local') return localEdit(cropC, cropLm);
   if (demo && params.get('gen') !== 'api') {
     await new Promise((r) => setTimeout(r, +(params.get('lat') ?? 0)));
     const r = await fetch(`/bench/out/mai-image-2.7-flash/${demo}-0.jpg`);
@@ -1026,13 +1038,15 @@ async function capture(result, cause = 'manual') {
   const ticket = trace?.begin(cause, W, H);
   const crop = faceCrop(lm);
   const c = cropCanvas(frameSource, crop);
-  const capturePts = demo ? null : cropPts(lm, crop);
+  const whole = demo && settings.model !== 'local'; // cached demo edits are of the whole test image, not of this crop
+  const capturePts = whole ? null : cropPts(lm, crop);
   state.phase = 'generating'; state.message = `sending to ${settings.model}…`;
   const t0 = performance.now();
   try {
-    const edit = await requestEdit(c, id, ticket);
+    const cropLm = lm.map((p) => ({ x: (p.x * W - crop.x) / crop.s, y: (p.y * H - crop.y) / crop.s }));
+    const edit = await requestEdit(c, id, ticket, cropLm);
     if (id !== state.genId) { trace?.note('discarded', {}, ticket); return; }
-    await applyEdit(edit.blob, capturePts || demoCapturePts(), t0, edit.apiMs, edit.model, demo ? demoImg : c, ticket);
+    await applyEdit(edit.blob, capturePts || demoCapturePts(), t0, edit.apiMs, edit.model, whole ? demoImg : c, ticket);
   } catch (e) { trace?.error(e, ticket); failed(id, e); }
 }
 
@@ -1282,6 +1296,7 @@ async function setupUI() {
   const sel = $('#model');
   try {
     const { models } = await (await fetch('/api/models')).json();
+    models.push({ id: 'local', label: 'On this device', vendor: 'eyelid network' });
     sel.innerHTML = models.map((m) => `<option value="${m.id}">${m.label}</option>`).join('');
     if (!models.find((m) => m.id === settings.model) && models[0]) settings.model = models[0].id;
   } catch { sel.innerHTML = `<option>${settings.model}</option>`; }

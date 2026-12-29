@@ -1,0 +1,98 @@
+// Close the eyes in a face photo on this device, with a small network (train/) instead of an image-edit API.
+// The photo is never uploaded. WebGPU when the browser has it, otherwise WebAssembly on the CPU.
+//
+//   const net = await loadEyelids();
+//   const { canvas, ms } = await net.close(photoCanvas, landmarks);   // landmarks: 478 {x, y} in 0..1 of the photo
+//
+// A patch around each eye is cut out level and at a fixed scale, redrawn with the lid down, and laid back over the photo.
+// The geometry must stay identical to train/eyes.py.
+const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+const SPAN = 0.55; // patch side / distance between the outer eye corners
+const EYES = [{ out: 33, in: 133, flip: 1 }, { out: 263, in: 362, flip: -1 }]; // the subject's right eye, left eye (mirrored)
+
+function canvas(n) {
+  const c = document.createElement('canvas'); c.width = c.height = n;
+  return c;
+}
+
+// Canvas transform from photo pixels to patch pixels.
+function patchMatrix(lm, eye, w, h, n) {
+  const p = (i) => [lm[i].x * w, lm[i].y * h];
+  const a = p(33), b = p(263), dist = Math.hypot(b[0] - a[0], b[1] - a[1]);
+  const ux = (b[0] - a[0]) / dist, uy = (b[1] - a[1]) / dist, s = n / (SPAN * dist), f = eye.flip * s;
+  const o = p(eye.out), i = p(eye.in), cx = (o[0] + i[0]) / 2, cy = (o[1] + i[1]) / 2;
+  return new DOMMatrix([ux * f, -uy * s, uy * f, ux * s, n / 2 - f * (ux * cx + uy * cy), n / 2 - s * (-uy * cx + ux * cy)]);
+}
+
+// The network only changes the middle of the patch. Outside that, keep the photo's own (sharper) pixels.
+function feather(n) {
+  const a = new Uint8ClampedArray(n * n);
+  for (let j = 0, k = 0; j < n; j++) for (let i = 0; i < n; i++, k++) {
+    const x = ((i + 0.5) / n * 2 - 1) / 0.97, y = ((j + 0.5) / n * 2 - 1 + 0.04) / 0.86;
+    const t = Math.max(0, Math.min(1, (1 - Math.hypot(x, y)) / 0.14));
+    a[k] = 255 * t * t * (3 - 2 * t);
+  }
+  return a;
+}
+
+export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null } = {}) {
+  const t0 = performance.now();
+  const ort = await import(`${ORT}ort.webgpu.min.mjs`);
+  ort.env.wasm.wasmPaths = ORT;
+  ort.env.wasm.numThreads = 1; // more would need cross-origin isolation headers
+  ort.env.logLevel = 'error';
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`eyelid model: HTTP ${res.status}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  let session, used, why;
+  const wanted = backend ? [backend] : [...(navigator.gpu ? ['webgpu'] : []), 'wasm'];
+  for (const ep of wanted) {
+    try {
+      session = await ort.InferenceSession.create(bytes, { executionProviders: [ep] });
+      used = ep; break;
+    } catch (e) { why = e; console.warn(`eyelids: ${ep} unavailable`, e); }
+  }
+  if (!session) throw why;
+  const n = session.inputMetadata?.[0]?.shape?.[2] ?? 128, plane = n * n;
+  const alpha = feather(n), patch = canvas(n), px = patch.getContext('2d', { willReadFrequently: true });
+  const input = new Float32Array(2 * 3 * plane);
+  const run = async () => {
+    const r = await session.run({ open: new ort.Tensor('float32', input, [2, 3, n, n]) });
+    return r.closed.getData();
+  };
+  await run(); // compiles the shaders, so the first photo isn't slow
+  const loadMs = performance.now() - t0;
+
+  return {
+    backend: used, size: n, bytes: bytes.length, loadMs,
+    async close(photo, lm) {
+      const start = performance.now(), w = photo.width, h = photo.height;
+      const mats = EYES.map((eye) => patchMatrix(lm, eye, w, h, n));
+      // Canvas skips pixels when it shrinks an image a lot, so halve the photo first where needed.
+      let src = photo, k = 1;
+      while (Math.hypot(mats[0].a, mats[0].b) / k < 0.5 && k > 1 / 8) {
+        const half = document.createElement('canvas'); half.width = src.width >> 1; half.height = src.height >> 1;
+        const c = half.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(src, 0, 0, half.width, half.height);
+        src = half; k /= 2;
+      }
+      mats.forEach((m, e) => {
+        px.setTransform(m); px.imageSmoothingQuality = 'high'; px.drawImage(src, 0, 0, w, h); px.resetTransform();
+        const d = px.getImageData(0, 0, n, n).data, o = e * 3 * plane;
+        for (let i = 0; i < plane; i++) for (let c = 0; c < 3; c++) input[o + c * plane + i] = d[i * 4 + c] / 255;
+      });
+      const t1 = performance.now(), y = await run(), inferMs = performance.now() - t1;
+      const out = document.createElement('canvas'); out.width = w; out.height = h;
+      const ctx = out.getContext('2d'); ctx.drawImage(photo, 0, 0); ctx.imageSmoothingQuality = 'high';
+      mats.forEach((m, e) => {
+        const img = px.createImageData(n, n), o = e * 3 * plane;
+        for (let i = 0; i < plane; i++) {
+          for (let c = 0; c < 3; c++) img.data[i * 4 + c] = y[o + c * plane + i] * 255;
+          img.data[i * 4 + 3] = alpha[i];
+        }
+        px.putImageData(img, 0, 0);
+        ctx.setTransform(m.inverse()); ctx.drawImage(patch, 0, 0); ctx.resetTransform();
+      });
+      return { canvas: out, ms: performance.now() - start, inferMs };
+    },
+  };
+}

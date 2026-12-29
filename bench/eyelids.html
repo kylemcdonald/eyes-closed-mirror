@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>On-device eyelids test</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.45 system-ui, sans-serif; }
+  body { margin: 0 auto; max-width: 900px; padding: 16px; background: #111; color: #eee; }
+  h1 { font-size: 1.25rem; margin: 0 0 4px; } p { margin: 4px 0 12px; color: #bbb; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
+  button, select, label.file { font: inherit; padding: 10px 14px; border-radius: 8px; border: 1px solid #555; background: #222; color: #eee; cursor: pointer; }
+  button:focus-visible, select:focus-visible, label.file:focus-within { outline: 2px solid #8bf; }
+  .samples img { width: 64px; height: 64px; object-fit: cover; border-radius: 6px; display: block; } .samples button { padding: 2px; }
+  .pics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } .pics canvas, video { width: 100%; border-radius: 8px; background: #222; display: block; }
+  figure { margin: 0; } figcaption { color: #bbb; font-size: .9rem; margin-top: 4px; }
+  #status { min-height: 1.5em; } table { border-collapse: collapse; margin-top: 12px; } td { padding: 4px 14px 4px 0; vertical-align: top; } td:first-child { color: #bbb; }
+</style></head><body>
+<h1>On-device eyelids test</h1>
+<p>Closes the eyes in a photo with a small network running in this browser. Nothing is uploaded.</p>
+<div class="row samples" id="samples"></div>
+<div class="row">
+  <button id="camera">Use camera</button>
+  <label class="file">Choose a photo<input id="file" type="file" accept="image/*" hidden></label>
+  <select id="backend" aria-label="Run on"><option value="">Run on: automatic</option><option value="webgpu">WebGPU</option><option value="wasm">CPU (WebAssembly)</option></select>
+</div>
+<div id="status" role="status">Loading…</div>
+<video id="video" playsinline muted hidden></video>
+<div class="pics"><figure><canvas id="before"></canvas><figcaption>Photo</figcaption></figure><figure><canvas id="after"></canvas><figcaption>Eyes closed on this device</figcaption></figure></div>
+<table id="stats"></table>
+<script type="module">
+import { createLandmarker, eyesClosedScore } from '/face.js';
+import { loadEyelids } from '/eyelids.js';
+const $ = (id) => document.getElementById(id), params = new URLSearchParams(location.search);
+const status = (t) => { $('status').textContent = t; };
+let faces, net, last;
+
+async function start(backend) {
+  net = null; status('Loading the network…');
+  net = await loadEyelids({ url: params.get('model') || undefined, backend: backend || params.get('backend') });
+  status(`Ready on ${net.backend === 'webgpu' ? 'WebGPU' : 'the CPU'}. Pick a face or use the camera.`);
+}
+
+// The same square crop as the mirror sends to the API: 1.8x the face, 1024 px.
+function faceCrop(src, w, h, lm) {
+  const xs = lm.map((p) => p.x * w), ys = lm.map((p) => p.y * h);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys), s = Math.max(x1 - x0, y1 - y0) * 1.8;
+  const x = (x0 + x1 - s) / 2, y = (y0 + y1 - s) / 2, c = $('before'); c.width = c.height = 1024;
+  const ctx = c.getContext('2d'); ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, 1024, 1024); ctx.drawImage(src, x, y, s, s, 0, 0, 1024, 1024);
+  return { canvas: c, lm: lm.map((p) => ({ x: (p.x * w - x) / s, y: (p.y * h - y) / s })) };
+}
+
+async function process(src, w, h) {
+  last = [src, w, h];
+  const c = document.createElement('canvas'); c.width = w; c.height = h; c.getContext('2d').drawImage(src, 0, 0, w, h);
+  const lm = faces.detect(c).faceLandmarks[0];
+  if (!lm) { status('No face found. Try another photo.'); return null; }
+  const crop = faceCrop(c, w, h, lm), runs = [];
+  let r; for (let i = 0; i < 5; i++) { r = await net.close(crop.canvas, crop.lm); runs.push(r); }
+  const a = $('after'); a.width = a.height = 1024; a.getContext('2d').drawImage(r.canvas, 0, 0);
+  const mid = (k) => runs.map((x) => x[k]).sort((p, q) => p - q)[2];
+  const result = { backend: net.backend, size: net.size, modelMB: +(net.bytes / 1e6).toFixed(1), loadMs: Math.round(net.loadMs), firstMs: +runs[0].ms.toFixed(1),
+    ms: +mid('ms').toFixed(1), inferMs: +mid('inferMs').toFixed(1), closed: +(eyesClosedScore(faces.detect(a)) ?? 0).toFixed(2) };
+  $('stats').innerHTML = [['Both eyes, start to finish', `${result.ms} ms (first time ${result.firstMs} ms)`], ['of that, the network', `${result.inferMs} ms`], ['Ran on', result.backend === 'webgpu' ? 'WebGPU' : 'CPU (WebAssembly)'],
+    ['Network', `${result.modelMB} MB, ${result.size}×${result.size} px per eye`], ['Loading and warming up', `${(result.loadMs / 1000).toFixed(1)} s`], ['Eyes detected as closed', `${Math.round(result.closed * 100)}%`]]
+    .map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+  status('Done.'); return result;
+}
+async function load(url) { const i = new Image(); i.src = url; await i.decode(); return process(i, i.naturalWidth, i.naturalHeight); }
+
+for (let i = 1; i <= 4; i++) {
+  const b = document.createElement('button'); b.innerHTML = `<img src="/bench/faces/synthetic-${i}.jpg" alt="Synthetic face ${i}">`;
+  b.onclick = () => load(`/bench/faces/synthetic-${i}.jpg`).catch(fail); $('samples').append(b);
+}
+const fail = (e) => { console.error(e); status(`Something went wrong: ${e.message}`); };
+$('file').onchange = async (e) => { const f = e.target.files[0]; if (f) load(URL.createObjectURL(f)).catch(fail); };
+$('backend').onchange = async (e) => { try { await start(e.target.value); if (last) await process(...last); } catch (x) { fail(x); } };
+$('camera').onclick = async () => {
+  try {
+    const v = $('video');
+    if (v.hidden) {
+      if (!navigator.mediaDevices) throw new Error('the camera needs an https:// address');
+      v.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 } } });
+      await v.play(); v.hidden = false; $('camera').textContent = 'Take photo'; return;
+    }
+    const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0);
+    await process(c, c.width, c.height);
+  } catch (e) { fail(e); }
+};
+globalThis.test = { load, start, get net() { return net; } };
+try { [faces] = await Promise.all([createLandmarker('IMAGE'), start()]); globalThis.ready = true; if (!location.search.includes('quiet')) await load('/bench/faces/synthetic-1.jpg'); } catch (e) { fail(e); globalThis.ready = e; }
+</script></body></html>
