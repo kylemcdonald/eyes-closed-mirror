@@ -29,6 +29,7 @@
 import { createLandmarker, eyesClosedScore } from '/face.js';
 import { loadEyelids } from '/eyelids.js';
 const $ = (id) => document.getElementById(id), params = new URLSearchParams(location.search);
+globalThis.test = {};
 const status = (t) => { $('status').textContent = t; };
 let faces, net, last;
 
@@ -44,6 +45,7 @@ function faceCrop(src, w, h, lm) {
   const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys), s = Math.max(x1 - x0, y1 - y0) * 1.8;
   const x = (x0 + x1 - s) / 2, y = (y0 + y1 - s) / 2, c = $('before'); c.width = c.height = 1024;
   const ctx = c.getContext('2d'); ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, 1024, 1024); ctx.drawImage(src, x, y, s, s, 0, 0, 1024, 1024);
+  test.crop = { x, y, s };
   return { canvas: c, lm: lm.map((p) => ({ x: (p.x * w - x) / s, y: (p.y * h - y) / s })) };
 }
 
@@ -84,6 +86,6 @@ $('camera').onclick = async () => {
     await process(c, c.width, c.height);
   } catch (e) { fail(e); }
 };
-globalThis.test = { load, start, get net() { return net; } };
+Object.assign(test, { load, start });
 try { [faces] = await Promise.all([createLandmarker('IMAGE'), start()]); globalThis.ready = true; if (!location.search.includes('quiet')) await load('/bench/faces/synthetic-1.jpg'); } catch (e) { fail(e); globalThis.ready = e; }
 </script></body></html>

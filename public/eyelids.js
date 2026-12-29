@@ -35,6 +35,33 @@ function feather(n) {
   return a;
 }
 
+// How much of the network's picture to use at each pixel: all of it where it changed something, nothing where it
+// just copied the photo. The photo is sharper than a patch, so this keeps eyebrows, hair and glasses crisp. The eye and
+// lid always come from the network, or the crease of the open lid shines through.
+function changed(x, y, o, n, border) {
+  const plane = n * n, r = Math.max(2, Math.round(n / 32));
+  let a = new Float32Array(plane), b = new Float32Array(plane);
+  for (let i = 0; i < plane; i++) for (let c = 0; c < 3; c++) a[i] = Math.max(a[i], Math.abs(x[o + c * plane + i] - y[o + c * plane + i]));
+  // widen, then soften: the changed area must be covered completely, with a gradual edge around it
+  const pass = (step, stride, f) => {
+    for (let l = 0; l < n; l++) for (let i = 0; i < n; i++) {
+      let v = 0;
+      for (let k = -r; k <= r; k++) v = f(v, a[l * stride + Math.max(0, Math.min(n - 1, i + k)) * step]);
+      b[l * stride + i * step] = v;
+    }
+    [a, b] = [b, a];
+  };
+  const max = Math.max, mean = (v, w) => v + w / (2 * r + 1);
+  pass(1, n, max); pass(n, 1, max);
+  for (let i = 0; i < plane; i++) a[i] = Math.max(0, Math.min(1, (a[i] - 0.04) / 0.06));
+  pass(1, n, mean); pass(n, 1, mean);
+  return a.map((v, i) => {
+    const px = (i % n + 0.5) / n * 2 - 1, py = (Math.floor(i / n) + 0.5) / n * 2 - 1 + 0.1;
+    const lid = Math.max(0, Math.min(1, (1 - Math.hypot(px / 0.8, py / 0.5)) / 0.25));
+    return Math.max(v, lid) * border[i];
+  });
+}
+
 export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null } = {}) {
   const t0 = performance.now();
   const ort = await import(`${ORT}ort.webgpu.min.mjs`);
@@ -92,10 +119,10 @@ export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null
       const out = document.createElement('canvas'); out.width = w; out.height = h;
       const ctx = out.getContext('2d'); ctx.drawImage(photo, 0, 0); ctx.imageSmoothingQuality = 'high';
       mats.forEach((m, e) => {
-        const img = px.createImageData(n, n), o = e * 3 * plane;
+        const img = px.createImageData(n, n), o = e * 3 * plane, mix = changed(input, y, o, n, alpha);
         for (let i = 0; i < plane; i++) {
           for (let c = 0; c < 3; c++) img.data[i * 4 + c] = y[o + c * plane + i] * 255;
-          img.data[i * 4 + 3] = alpha[i];
+          img.data[i * 4 + 3] = mix[i];
         }
         px.putImageData(img, 0, 0);
         ctx.setTransform(m.inverse()); ctx.drawImage(patch, 0, 0); ctx.resetTransform();
