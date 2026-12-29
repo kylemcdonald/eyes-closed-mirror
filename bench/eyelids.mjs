@@ -1,11 +1,11 @@
 // Run the on-device eyelid network in a real browser over the test faces: is it right, and how fast?
-//   node bench/eyelids.mjs [--backend wasm|webgpu] [--throttle 4] [--model /models/eyelids.onnx] [--out DIR] [--identity]
+//   node bench/eyelids.mjs [--backend wasm|webgpu]  (default: whichever is faster) [--throttle 4] [--model /models/eyelids.onnx] [--out DIR] [--identity]
 // --throttle slows the CPU down (4-6x is roughly a phone). --identity checks an untrained network, which must change nothing.
 import fs from 'node:fs';
 import { chromium } from 'playwright';
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i < 0 ? d : process.argv[i + 1]; };
-const backend = arg('backend', 'wasm'), base = arg('url', 'https://localhost:8427'), out = arg('out'), throttle = +arg('throttle', 1), model = arg('model');
-const gpu = backend === 'webgpu' ? ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan', '--ignore-gpu-blocklist'] : [];
+const backend = arg('backend', ''), base = arg('url', 'https://localhost:8427'), out = arg('out'), throttle = +arg('throttle', 1), model = arg('model');
+const gpu = backend === 'wasm' ? [] : ['--enable-unsafe-webgpu', '--enable-features=Vulkan'];
 const browser = await chromium.launch({ channel: 'chromium', args: gpu });
 const page = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
 page.on('console', (m) => { if (['error', 'warning'].includes(m.type()) && /eyelid|Error:|failed/i.test(m.text())) console.log('  [page]', m.text().slice(0, 300)); });

@@ -60,10 +60,12 @@ def person(i):
 def main():
     a = argparse.ArgumentParser()
     a.add_argument('--start', type=int, default=0); a.add_argument('--count', type=int, default=8)
-    a.add_argument('--batch', type=int, default=2); a.add_argument('--size', type=int, default=1024)
+    a.add_argument('--batch', type=int, default=1); a.add_argument('--size', type=int, default=1024)
+    a.add_argument('--vram', type=float, default=0.8, help='largest share of the GPU memory to take')
     a.add_argument('--out', type=Path, default=OUT)
     a = a.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
+    torch.cuda.set_per_process_memory_fraction(a.vram)
     # Both networks at full size just miss 32 GB. In 4 bits the text encoder fits next to the image model, which is much
     # faster than moving them on and off the GPU.
     text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
@@ -71,7 +73,9 @@ def main():
         quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=torch.bfloat16))
     pipe = QwenImage21Pipeline.from_pretrained(MODEL, text_encoder=text_encoder, torch_dtype=torch.bfloat16)
     pipe.transformer.to('cuda'); pipe.vae.to('cuda')
-    pipe.vae.enable_slicing()  # decode one image at a time
+    pipe.vae.enable_slicing()  # decode one image at a time, in large overlapping tiles
+    pipe.vae.enable_tiling(640, 640, 384, 384)
+    torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
     pipe.set_progress_bar_config(disable=True)
     todo = [i for i in range(a.start, a.start + a.count) if not (a.out / f'{i:05d}.json').exists()]
     t0 = time.time()
@@ -82,7 +86,7 @@ def main():
         t = time.time()
         try:
             opened = pipe(prompt=prompts, width=a.size, height=a.size, generator=gens(0)).images
-            t1 = time.time()
+            t1 = time.time(); torch.cuda.empty_cache()
             closed = [pipe(prompt=CLOSE, image=im.convert('RGB'), width=a.size, height=a.size, generator=g).images[0]
                       for im, g in zip(opened, gens(1))]
         except torch.OutOfMemoryError:  # something else needed the GPU for a moment: leave these for the next run
@@ -95,7 +99,7 @@ def main():
             (a.out / f'{i:05d}.json').write_text(json.dumps({'id': i, 'prompt': p, 'model': 'Qwen-Image-2.1-Turbo'}))  # last: the pair is complete
         done = k + len(ids)
         print(f'{done}/{len(todo)}  open {(t1 - t) / len(ids):.1f}s  close {(t2 - t1) / len(ids):.1f}s each  '
-              f'left {(time.time() - t0) / done * (len(todo) - done) / 60:.0f} min  vram {torch.cuda.max_memory_allocated() / 1e9:.1f}G', flush=True)
+              f'left {(time.time() - t0) / done * (len(todo) - done) / 60:.0f} min  vram {torch.cuda.max_memory_reserved() / 1e9:.1f}G', flush=True)
 
 
 if __name__ == '__main__':

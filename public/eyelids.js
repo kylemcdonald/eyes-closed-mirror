@@ -44,27 +44,35 @@ export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null
   const res = await fetch(url);
   if (!res.ok) throw new Error(`eyelid model: HTTP ${res.status}`);
   const bytes = new Uint8Array(await res.arrayBuffer());
-  let session, used, why;
-  const wanted = backend ? [backend] : [...(navigator.gpu ? ['webgpu'] : []), 'wasm'];
-  for (const ep of wanted) {
-    try {
-      session = await ort.InferenceSession.create(bytes, { executionProviders: [ep] });
-      used = ep; break;
-    } catch (e) { why = e; console.warn(`eyelids: ${ep} unavailable`, e); }
-  }
-  if (!session) throw why;
-  const n = session.inputMetadata?.[0]?.shape?.[2] ?? 128, plane = n * n;
-  const alpha = feather(n), patch = canvas(n), px = patch.getContext('2d', { willReadFrequently: true });
-  const input = new Float32Array(2 * 3 * plane);
-  const run = async () => {
-    const r = await session.run({ open: new ort.Tensor('float32', input, [2, 3, n, n]) });
-    return r.closed.getData();
+  // Some browsers offer WebGPU on an emulated GPU, which is far slower than the CPU. Skip those, and time the rest:
+  // a slow GPU has to beat the CPU to be used.
+  const gpu = await navigator.gpu?.requestAdapter().catch(() => null);
+  const realGpu = gpu && !(gpu.info?.isFallbackAdapter ?? gpu.isFallbackAdapter) && !/swiftshader|llvmpipe/i.test(gpu.info?.architecture + gpu.info?.description);
+  const tryOn = async (ep) => {
+    const session = await ort.InferenceSession.create(bytes, { executionProviders: [ep] });
+    const n = session.inputMetadata?.[0]?.shape?.[2] ?? 128, input = new Float32Array(2 * 3 * n * n);
+    const run = async () => {
+      const r = await session.run({ open: new ort.Tensor('float32', input, [2, 3, n, n]) });
+      const y = await r.closed.getData(); r.closed.dispose();
+      return y;
+    };
+    await run(); // compiles the shaders, so the first photo isn't slow
+    const start = performance.now(); await run();
+    return { ep, n, input, run, ms: performance.now() - start };
   };
-  await run(); // compiles the shaders, so the first photo isn't slow
+  let net = null, why;
+  for (const ep of backend ? [backend] : [...(realGpu ? ['webgpu'] : []), 'wasm']) {
+    if (net && net.ms < 500) break;
+    try { const other = await tryOn(ep); if (!net || other.ms < net.ms) net = other; }
+    catch (e) { why = e; console.warn(`eyelids: ${ep} unavailable`, e); }
+  }
+  if (!net) throw why;
+  const { n, input, run } = net, plane = n * n;
+  const alpha = feather(n), patch = canvas(n), px = patch.getContext('2d', { willReadFrequently: true });
   const loadMs = performance.now() - t0;
 
   return {
-    backend: used, size: n, bytes: bytes.length, loadMs,
+    backend: net.ep, size: n, bytes: bytes.length, loadMs,
     async close(photo, lm) {
       const start = performance.now(), w = photo.width, h = photo.height;
       const mats = EYES.map((eye) => patchMatrix(lm, eye, w, h, n));
