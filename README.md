@@ -14,7 +14,11 @@ Both models run on WebGPU where the browser has it.
 
 `public/eyelids.js` cuts a level 128 x 128 patch around each eye, redraws it with the lid down using a small U-Net (5 million
 weights, 10 MB), and lays it back over the photo. It runs with ONNX Runtime Web on WebGPU, or on the CPU where that is
-missing or slower: about 0.26 s for both eyes on one desktop CPU core. The network and its runtime add about 15 MB to the
+missing or slower, and always on the CPU in Safari: about 0.26 s for both eyes on one desktop CPU core. Before it gets a photo,
+a backend has to give the known answer for two drawings of an eye (`public/models/eyelids.json`). Some eyes, above all deep-set
+ones under low brows, stay half open at the first try, so MediaPipe checks each eye afterwards. Where one isn't closed, the
+network tries again with the patch cut a little differently, each eye keeps its best try, and if that isn't enough
+the mirror takes another photo, up to three. The network and its runtime add about 15 MB to the
 first visit. `bench/eyelids.html` times it on a phone, `bench/compare-eyelids.mjs` puts it next to the large model it learned
 from, and `bench/modes.mjs` checks that nothing is uploaded.
 

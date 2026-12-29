@@ -26,7 +26,7 @@
 <div class="pics"><figure><canvas id="before"></canvas><figcaption>Photo</figcaption></figure><figure><canvas id="after"></canvas><figcaption>Eyes closed on this device</figcaption></figure></div>
 <table id="stats"></table>
 <script type="module">
-import { createLandmarker, eyesClosedScore } from '/face.js';
+import { createLandmarker, eyesClosedScore, eyesShut } from '/face.js';
 import { loadEyelids } from '/eyelids.js';
 const $ = (id) => document.getElementById(id), params = new URLSearchParams(location.search);
 globalThis.test = {};
@@ -55,13 +55,13 @@ async function process(src, w, h) {
   const lm = faces.detect(c).faceLandmarks[0];
   if (!lm) { status('No face found. Try another photo.'); return null; }
   const crop = faceCrop(c, w, h, lm), runs = [];
-  let r; for (let i = 0; i < 5; i++) { r = await net.close(crop.canvas, crop.lm); runs.push(r); }
+  let r; for (let i = 0; i < +(params.get('runs') ?? 5); i++) { r = await net.close(crop.canvas, crop.lm, params.has('once') ? null : (c) => eyesShut(faces.detect(c))); runs.push(r); }
   const a = $('after'); a.width = a.height = 1024; a.getContext('2d').drawImage(r.canvas, 0, 0);
-  const mid = (k) => runs.map((x) => x[k]).sort((p, q) => p - q)[2];
+  const mid = (k) => runs.map((x) => x[k]).sort((p, q) => p - q)[runs.length >> 1];
   const result = { backend: net.backend, size: net.size, modelMB: +(net.bytes / 1e6).toFixed(1), loadMs: Math.round(net.loadMs), firstMs: +runs[0].ms.toFixed(1),
-    ms: +mid('ms').toFixed(1), inferMs: +mid('inferMs').toFixed(1), closed: +(eyesClosedScore(faces.detect(a)) ?? 0).toFixed(2) };
-  $('stats').innerHTML = [['Both eyes, start to finish', `${result.ms} ms (first time ${result.firstMs} ms)`], ['of that, the network', `${result.inferMs} ms`], ['Ran on', result.backend === 'webgpu' ? 'WebGPU' : 'CPU (WebAssembly)'],
-    ['Network', `${result.modelMB} MB, ${result.size}×${result.size} px per eye`], ['Loading and warming up', `${(result.loadMs / 1000).toFixed(1)} s`], ['Eyes detected as closed', `${Math.round(result.closed * 100)}%`]]
+    ms: +mid('ms').toFixed(1), tries: r.tries, shut: eyesShut(faces.detect(a))?.map((v) => +v.toFixed(2)), closed: +(eyesClosedScore(faces.detect(a)) ?? 0).toFixed(2) };
+  $('stats').innerHTML = [['Both eyes, start to finish', `${result.ms} ms (first time ${result.firstMs} ms)`], ['Tries', result.tries], ['Ran on', result.backend === 'webgpu' ? 'WebGPU' : 'CPU (WebAssembly)'],
+    ['Network', `${result.modelMB} MB, ${result.size}×${result.size} px per eye`], ['Loading and warming up', `${(result.loadMs / 1000).toFixed(1)} s`], ['Eyes detected as closed', `right ${Math.round(result.shut?.[0] * 100)}%, left ${Math.round(result.shut?.[1] * 100)}%`]]
     .map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
   status('Done.'); return result;
 }

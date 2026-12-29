@@ -135,6 +135,12 @@ export const eyesClosedScore = (r) => {
   return a == null ? null : (a + b) / 2;
 };
 
+// The same for each eye, [the subject's right, left], or null without a face.
+export const eyesShut = (r) => {
+  const right = blendshape(r, 'eyeBlinkRight'), left = blendshape(r, 'eyeBlinkLeft');
+  return right == null ? null : [right, left];
+};
+
 // Mean displacement of the stable landmarks between two detections, in units of inter-ocular distance.
 // Small = the edit preserved the face geometry, so it can be mapped back onto the original capture.
 export function stableDrift(a, b) {

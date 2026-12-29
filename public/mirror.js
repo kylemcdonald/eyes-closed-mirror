@@ -7,7 +7,7 @@
 //    FaceSubstitution clone trick: out = src + blur(live) - blur(src), with both blurs masked to the mesh.
 // 5. Occlusion: a segmenter labels the face skin; the eyes are drawn only there, so anything in front stays on top.
 // A camera frame is drawn once everything about it is known, from that same frame. It may be late, but never out of step.
-import { createLandmarker, createSegmenter, capturePose, captureHint, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, eyesClosedScore, stableDrift, faceTriangles, bridgePlane, faceNormal, projectLids, EYE_BANDS } from './face.js';
+import { createLandmarker, createSegmenter, capturePose, captureHint, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, eyesClosedScore, eyesShut, stableDrift, faceTriangles, bridgePlane, faceNormal, projectLids, EYE_BANDS } from './face.js';
 import { createGpuModels } from './gpu.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
@@ -982,6 +982,7 @@ const state = {
   lockedAt: -1e9, // last time the head lock was confident
   sure: 1, // 0..1, fades the eyes out when the face has been gone for a while, and back in
   occludedAt: -1e9, // last time a hand covered the eye band
+  takes: 0, best: null, // photos taken because an eye stayed open, and the best one so far
 };
 
 function faceMetrics(lm) {
@@ -1037,20 +1038,29 @@ const bar = {
 };
 // Close the eyes with a small network in this browser (eyelids.js). The photo isn't sent anywhere.
 let eyelids = null;
-const loadEyelids = () => (eyelids ??= import('./eyelids.js').then((m) => m.loadEyelids()).catch((e) => { eyelids = null; throw e; }));
+// Safari does this on the CPU: it is one photo, and on an iPhone the live version left an eye open, which may have been
+// its GPU (that runs the other two models at the same time). ?test=1 compares the two there and reports the difference.
+const SAFARI = navigator.vendor.startsWith('Apple');
+const loadEyelids = () => (eyelids ??= import('./eyelids.js').then((m) => m.loadEyelids({ backend: SAFARI ? 'wasm' : null })).catch((e) => { eyelids = null; throw e; }));
 if (!API) loadEyelids().catch(() => {}); // a failure is reported at the first photo
-async function localEdit(cropC, cropLm) {
+async function localEdit(cropC, cropLm, ticket) {
   const net = await loadEyelids();
-  const { canvas: closed, ms } = await net.close(cropC, cropLm);
-  console.info(`eyes closed on this device in ${Math.round(ms)} ms (${net.backend})`);
-  return { blob: await new Promise((res) => closed.toBlob(res, 'image/jpeg', 0.95)), apiMs: Math.round(ms), model: 'local' };
+  const { canvas: closed, shut, tries, ms } = await net.close(cropC, cropLm, (c) => eyesShut(imageLM.detect(c)));
+  const [right, left] = (shut ?? [0, 0]).map((v) => Math.round(v * 100));
+  console.info(`eyes closed on this device in ${Math.round(ms)} ms (${net.backend}), ${tries} tries: right ${right}%, left ${left}%`);
+  trace?.note('eyelids', { gpu: net.backend === 'webgpu', wrong: net.gpuWrong, off: Math.round(net.off * 1000), tries, took: Math.round(ms), right, left }, ticket);
+  if (SAFARI && params.has('test') && !demo) setTimeout(async () => {
+    const off = await net.compare().catch((e) => { console.warn('eyelids on the GPU', e); return e.wrong ? 8 : 9; });
+    trace?.note('eyelids', { gpu: true, off: Math.round(off * 1000) }, ticket);
+  }, 4000);
+  return { blob: await new Promise((res) => closed.toBlob(res, 'image/jpeg', 0.95)), apiMs: Math.round(ms), model: 'local', shut: shut && Math.min(...shut) };
 }
 
 async function requestEdit(cropC, id, ticket, cropLm) {
   if (debugOn) state.sent = { canvas: cropC, kind: captureKind, at: performance.now() };
   bar.edit(settings.model);
   console.info(`photo taken ${Math.round(performance.now() - begunAt)} ms after ${demo ? 'start' : 'BEGIN'}`);
-  if (!API) return localEdit(cropC, cropLm);
+  if (!API) return localEdit(cropC, cropLm, ticket);
   if (demo && params.get('gen') !== 'api') {
     await new Promise((r) => setTimeout(r, +(params.get('lat') ?? 0)));
     const r = await fetch(`/bench/out/mai-image-2.7-flash/${demo}-0.jpg`);
@@ -1107,7 +1117,16 @@ async function capture(result, cause = 'manual') {
   try {
     const edit = await requestEdit(c, id, ticket, photo.lm);
     if (id !== state.genId) { trace?.note('discarded', {}, ticket); return; }
-    await applyEdit(edit.blob, photo, t0, edit.apiMs, edit.model, ticket);
+    // An eye that stays open in one photo often closes in the next. Take up to three before showing the best of them.
+    let take = { edit, photo };
+    if (edit.shut != null && !bench) {
+      if (state.best?.edit.shut > edit.shut) take = state.best;
+      if (take.edit.shut < 0.45 && ++state.takes < 3 && settings.auto) {
+        state.best = take; state.phase = 'idle'; state.steadySince = 0; nextCapture = 'retry'; return;
+      }
+      state.best = null; state.takes = 0;
+    }
+    await applyEdit(take.edit.blob, take.photo, t0, take.edit.apiMs, take.edit.model, ticket);
   } catch (e) { trace?.error(e, ticket); failed(id, e); }
 }
 
@@ -1178,7 +1197,7 @@ function reset(reason) {
   nextCapture = reason === 'face-return' ? reason : 'reset';
   trace?.note('reset', { cause: nextCapture });
   if (state.phase === 'generating' || state.phase === 'ready') bar.wait();
-  state.genId++; state.target = 0; state.phase = 'idle'; state.steadySince = 0; resetFilters();
+  state.genId++; state.target = 0; state.phase = 'idle'; state.steadySince = 0; state.takes = 0; state.best = null; resetFilters();
 }
 
 // &detdrop=1 (demo): the detector loses the face 60% of the time while a hand is in front, in bursts, as it does on a

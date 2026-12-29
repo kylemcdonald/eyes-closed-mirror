@@ -2,10 +2,17 @@
 // The photo is never uploaded. WebGPU when the browser has it, otherwise WebAssembly on the CPU.
 //
 //   const net = await loadEyelids();
-//   const { canvas, ms } = await net.close(photoCanvas, landmarks);   // landmarks: 478 {x, y} in 0..1 of the photo
+//   const { canvas, ms } = await net.close(photoCanvas, landmarks, judge);   // landmarks: 478 {x, y} in 0..1 of the photo
 //
 // A patch around each eye is cut out level and at a fixed scale, redrawn with the lid down, and laid back over the photo.
 // The geometry must stay identical to train/eyes.py.
+//
+// The network doesn't close every eye at the first try: deep-set eyes under low brows, or harsh light, can leave one half
+// open. So `judge(canvas)` says how closed each eye looks, [right, left] in 0..1, and where one isn't, the network gets the
+// patch again cut a little differently. Each eye keeps its best try.
+const SHUT = 0.6; // closed enough to stop trying
+const TRIES = [{}, { zoom: 1.2 }, { passes: 2 }, { up: 0.06 }, { zoom: 1.4 }, { zoom: 1.2, passes: 3 }];
+const PATIENCE = 2000; // ms, for slow devices: no new try after this
 const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 const SPAN = 0.55; // patch side / distance between the outer eye corners
 const EYES = [{ out: 33, in: 133, flip: 1 }, { out: 263, in: 362, flip: -1 }]; // the subject's right eye, left eye (mirrored)
@@ -16,12 +23,12 @@ function canvas(n) {
 }
 
 // Canvas transform from photo pixels to patch pixels.
-function patchMatrix(lm, eye, w, h, n) {
+function patchMatrix(lm, eye, w, h, n, zoom = 1, up = 0) {
   const p = (i) => [lm[i].x * w, lm[i].y * h];
   const a = p(33), b = p(263), dist = Math.hypot(b[0] - a[0], b[1] - a[1]);
-  const ux = (b[0] - a[0]) / dist, uy = (b[1] - a[1]) / dist, s = n / (SPAN * dist), f = eye.flip * s;
+  const ux = (b[0] - a[0]) / dist, uy = (b[1] - a[1]) / dist, s = n / (SPAN * zoom * dist), f = eye.flip * s;
   const o = p(eye.out), i = p(eye.in), cx = (o[0] + i[0]) / 2, cy = (o[1] + i[1]) / 2;
-  return new DOMMatrix([ux * f, -uy * s, uy * f, ux * s, n / 2 - f * (ux * cx + uy * cy), n / 2 - s * (-uy * cx + ux * cy)]);
+  return new DOMMatrix([ux * f, -uy * s, uy * f, ux * s, n / 2 - f * (ux * cx + uy * cy), n * (0.5 + up) - s * (-uy * cx + ux * cy)]);
 }
 
 // The network only changes the middle of the patch. Outside that, keep the photo's own (sharper) pixels.
@@ -62,13 +69,24 @@ function changed(x, y, o, n, border) {
   });
 }
 
+// Two drawings of an eye, and what the network makes of them (train/export.py). A browser can get a shader wrong and not
+// say so, so a backend has to give the right answer before it gets a photo.
+function drawing(n) {
+  const x = new Float32Array(2 * 3 * n * n), plane = n * n;
+  for (let e = 0, k = 0; e < 2; e++) for (let c = 0; c < 3; c++) for (let j = 0; j < n; j++) for (let i = 0; i < n; i++, k++) {
+    const u = (i + 0.5) / n * 2 - 1, v = (j + 0.5) / n * 2 - 1, r = Math.hypot(u / 0.45, v / (e ? 0.16 : 0.22));
+    x[k] = (Math.hypot(u, v) < 0.14 ? 0.1 : r < 1 ? 0.8 : 0.6 + 0.1 * v) * (1 - 0.15 * c) * (e ? 0.7 : 1);
+  }
+  return x;
+}
+
 export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null } = {}) {
   const t0 = performance.now();
   const ort = await import(`${ORT}ort.webgpu.min.mjs`);
   ort.env.wasm.wasmPaths = ORT;
   ort.env.wasm.numThreads = 1; // more would need cross-origin isolation headers
   ort.env.logLevel = 'error';
-  const res = await fetch(url);
+  const [res, answers] = await Promise.all([fetch(url), fetch(url.replace(/onnx$/, 'json')).then((r) => (r.ok ? r.json() : null)).catch(() => null)]);
   if (!res.ok) throw new Error(`eyelid model: HTTP ${res.status}`);
   const bytes = new Uint8Array(await res.arrayBuffer());
   // Some browsers offer WebGPU on an emulated GPU, which is far slower than the CPU. Skip those, and time the rest:
@@ -83,51 +101,79 @@ export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null
       const y = await r.closed.getData(); r.closed.dispose();
       return y;
     };
-    await run(); // compiles the shaders, so the first photo isn't slow
-    const start = performance.now(); await run();
-    return { ep, n, input, run, ms: performance.now() - start };
+    input.set(drawing(n));
+    let y = await run(); // compiles the shaders, so the first photo isn't slow
+    const start = performance.now(); y = await run();
+    const ms = performance.now() - start, off = answers ? Math.max(...answers.at.map((i, k) => Math.abs(y[i] - answers.is[k]))) : 0;
+    if (!(off < 0.03)) throw Object.assign(new Error(`wrong by ${off}`), { wrong: true }); // also when it is NaN
+    return { ep, n, input, run, ms, off };
   };
-  let net = null, why;
+  let net = null, why, gpuWrong = false;
   for (const ep of backend ? [backend] : [...(realGpu ? ['webgpu'] : []), 'wasm']) {
     if (net && net.ms < 500) break;
     try { const other = await tryOn(ep); if (!net || other.ms < net.ms) net = other; }
-    catch (e) { why = e; console.warn(`eyelids: ${ep} unavailable`, e); }
+    catch (e) { why = e; gpuWrong ||= !!e.wrong && ep === 'webgpu'; console.warn(`eyelids: ${ep} unavailable`, e); }
   }
   if (!net) throw why;
   const { n, input, run } = net, plane = n * n;
   const alpha = feather(n), patch = canvas(n), px = patch.getContext('2d', { willReadFrequently: true });
   const loadMs = performance.now() - t0;
 
-  return {
-    backend: net.ep, size: n, bytes: bytes.length, loadMs,
-    async close(photo, lm) {
-      const start = performance.now(), w = photo.width, h = photo.height;
-      const mats = EYES.map((eye) => patchMatrix(lm, eye, w, h, n));
-      // Canvas skips pixels when it shrinks an image a lot, so halve the photo first where needed.
-      let src = photo, k = 1;
-      while (Math.hypot(mats[0].a, mats[0].b) / k < 0.5 && k > 1 / 8) {
-        const half = document.createElement('canvas'); half.width = src.width >> 1; half.height = src.height >> 1;
-        const c = half.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(src, 0, 0, half.width, half.height);
-        src = half; k /= 2;
+  // One try at both eyes: for each, the finished patch and where it goes.
+  async function draw(photo, lm, { zoom, up, passes = 1 }) {
+    const w = photo.width, h = photo.height, mats = EYES.map((eye) => patchMatrix(lm, eye, w, h, n, zoom, up));
+    // Canvas skips pixels when it shrinks an image a lot, so halve the photo first where needed.
+    let src = photo, k = 1;
+    while (Math.hypot(mats[0].a, mats[0].b) / k < 0.5 && k > 1 / 8) {
+      const half = document.createElement('canvas'); half.width = src.width >> 1; half.height = src.height >> 1;
+      const c = half.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(src, 0, 0, half.width, half.height);
+      src = half; k /= 2;
+    }
+    mats.forEach((m, e) => {
+      px.setTransform(m); px.imageSmoothingQuality = 'high'; px.drawImage(src, 0, 0, w, h); px.resetTransform();
+      const d = px.getImageData(0, 0, n, n).data, o = e * 3 * plane;
+      for (let i = 0; i < plane; i++) for (let c = 0; c < 3; c++) input[o + c * plane + i] = d[i * 4 + c] / 255;
+    });
+    const before = input.slice(); let y;
+    for (let p = 0; p < passes; p++) { if (p) for (let i = 0; i < y.length; i++) input[i] = Math.max(0, Math.min(1, y[i])); y = await run(); }
+    return mats.map((m, e) => {
+      const img = px.createImageData(n, n), o = e * 3 * plane, mix = changed(before, y, o, n, alpha);
+      for (let i = 0; i < plane; i++) {
+        for (let c = 0; c < 3; c++) img.data[i * 4 + c] = y[o + c * plane + i] * 255;
+        img.data[i * 4 + 3] = mix[i];
       }
-      mats.forEach((m, e) => {
-        px.setTransform(m); px.imageSmoothingQuality = 'high'; px.drawImage(src, 0, 0, w, h); px.resetTransform();
-        const d = px.getImageData(0, 0, n, n).data, o = e * 3 * plane;
-        for (let i = 0; i < plane; i++) for (let c = 0; c < 3; c++) input[o + c * plane + i] = d[i * 4 + c] / 255;
-      });
-      const t1 = performance.now(), y = await run(), inferMs = performance.now() - t1;
-      const out = document.createElement('canvas'); out.width = w; out.height = h;
-      const ctx = out.getContext('2d'); ctx.drawImage(photo, 0, 0); ctx.imageSmoothingQuality = 'high';
-      mats.forEach((m, e) => {
-        const img = px.createImageData(n, n), o = e * 3 * plane, mix = changed(input, y, o, n, alpha);
-        for (let i = 0; i < plane; i++) {
-          for (let c = 0; c < 3; c++) img.data[i * 4 + c] = y[o + c * plane + i] * 255;
-          img.data[i * 4 + 3] = mix[i];
-        }
-        px.putImageData(img, 0, 0);
-        ctx.setTransform(m.inverse()); ctx.drawImage(patch, 0, 0); ctx.resetTransform();
-      });
-      return { canvas: out, ms: performance.now() - start, inferMs };
+      return { img, back: m.inverse() };
+    });
+  }
+  function lay(photo, eyes) {
+    const out = document.createElement('canvas'); out.width = photo.width; out.height = photo.height;
+    const ctx = out.getContext('2d'); ctx.drawImage(photo, 0, 0); ctx.imageSmoothingQuality = 'high';
+    for (const { img, back } of eyes) { px.putImageData(img, 0, 0); ctx.setTransform(back); ctx.drawImage(patch, 0, 0); ctx.resetTransform(); }
+    return out;
+  }
+
+  return {
+    backend: net.ep, size: n, bytes: bytes.length, loadMs, off: net.off, gpuWrong,
+    // For ?test=1: the last photo again on the other backend. Resolves to the largest difference in 0..1.
+    async compare() {
+      const other = await tryOn(net.ep === 'webgpu' ? 'wasm' : 'webgpu'), mine = await run();
+      other.input.set(input);
+      const its = await other.run(); let off = 0;
+      for (let i = 0; i < its.length; i++) off = Math.max(off, Math.abs(its[i] - mine[i])) || (its[i] === its[i] ? off : 9);
+      return off;
+    },
+    // Returns the finished picture, how closed each eye looks in it ([right, left], or null without a judge) and the tries it took.
+    async close(photo, lm, judge = null) {
+      const start = performance.now(), best = [null, null]; let tries = 0, out;
+      for (const how of TRIES) {
+        const eyes = await draw(photo, lm, how); out = lay(photo, eyes); tries++;
+        const shut = judge?.(out);
+        if (!shut) { if (tries === 1) return { canvas: out, shut: null, tries, ms: performance.now() - start }; continue; }
+        eyes.forEach((eye, e) => { if (!(best[e]?.shut >= shut[e])) best[e] = { ...eye, shut: shut[e], at: tries }; });
+        if (best.every((b) => b.shut >= SHUT) || performance.now() - start > PATIENCE) break;
+      }
+      if (!best.every((b) => b.at === tries)) out = lay(photo, best);
+      return { canvas: out, shut: best.map((b) => b.shut), tries, ms: performance.now() - start };
     },
   };
 }
