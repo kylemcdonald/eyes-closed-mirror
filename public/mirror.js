@@ -29,6 +29,7 @@ const captureKind = testing ? 'testing' : 'user-submitted';
 // Without ?api=true the page says that no image leaves the device (index.html), so nothing else may turn the API on: no
 // saved choice, no other parameter, no failure of the network.
 const API = document.body.classList.contains('api');
+if (!API) document.body.classList.add('keeps-images'); // shows that sentence
 const settings = {
   model: !API ? 'local' : params.get('model') || localStorage.getItem('ecm.model') || 'gpt-image-2.6-flare@low-816',
   view: params.get('view') || 'final', blur: 20, auto: !params.has('bench'), mirror: true,

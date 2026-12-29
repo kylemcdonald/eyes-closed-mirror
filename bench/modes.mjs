@@ -9,7 +9,10 @@ async function visit(name, query, { api = false, closed = true, saved, block } =
   if (saved) await context.addInitScript((m) => localStorage.setItem('ecm.model', m), saved);
   if (block) await context.route(block, (r) => r.abort());
   const page = await context.newPage(), sent = [];
-  page.on('request', (r) => { const { pathname } = new URL(r.url()); if (r.postDataBuffer()?.length || /^\/(api|bench\/out)\//.test(pathname)) sent.push(`${r.method()} ${pathname}`); });
+  page.on('request', (r) => {
+    const { pathname } = new URL(r.url()); if (pathname === '/cdn-cgi/rum') return; // Cloudflare's page timings, on the live site
+    if (r.postDataBuffer()?.length || /^\/(api|bench\/out)\//.test(pathname)) sent.push(`${r.method()} ${pathname}`);
+  });
   const start = Date.now();
   await page.goto(`${base}/?demo=synthetic-1&test=1${query}`);
   await page.waitForFunction(() => ['ready', 'error'].includes(globalThis.__ecm?.state.phase), null, { timeout: 60000 }).catch(() => {});
