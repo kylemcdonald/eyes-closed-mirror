@@ -1,6 +1,7 @@
 // The models that run on every camera frame, on WebGPU: the same .tflite files MediaPipe runs, through Google's
 // LiteRT.js. The page stays free while the GPU works, and mirror.js holds the camera frame back until its answers are in.
 // Where this can't load, or stops working, mirror.js goes back to MediaPipe (face.js).
+import { drawing } from './eyelids.js';
 import { MODEL, SEG_MODEL, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES } from './face.js';
 
 const LITERT = 'https://cdn.jsdelivr.net/npm/@litertjs/core@2.6.0';
@@ -39,11 +40,12 @@ const EXPRESSIVE = [0, 1, 4, 5, 6, 7, 8, 10, 13, 14, 17, 21, 33, 37, 39, 40, 46,
   324, 332, 334, 336, 338, 356, 361, 362, 365, 373, 374, 375, 377, 378, 379, 380, 381, 382, 384, 385, 386, 387, 388, 389,
   390, 397, 398, 400, 402, 405, 409, 415, 454, 466, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477];
 
-export async function createGpuModels() {
+// `lids`: the address of the eyelid network, to close the eyes in every frame (?live=1, see live.js).
+export async function createGpuModels({ lids } = {}) {
   if (!await navigator.gpu?.requestAdapter()) throw new Error('no WebGPU');
-  const [L, task, segmenter] = await Promise.all([
+  const [L, task, segmenter, eyelids, answers] = await Promise.all([
     import(`${LITERT}/+esm`).then(async (m) => { await m.loadLiteRt(`${LITERT}/wasm/`); return m; }),
-    download(MODEL), download(SEG_MODEL)]);
+    download(MODEL), lids ? null : download(SEG_MODEL), lids && download(lids), lids && fetch(`${lids}.json`).then((r) => r.json())]);
   const device = L.getWebGpuDevice();
   if (!device) throw new Error('no WebGPU device');
 
@@ -60,10 +62,10 @@ export async function createGpuModels() {
     return Promise.race([work, failed, late]).finally(() => clearInterval(timer));
   };
   const close = () => { device.destroy(); try { L.unloadLiteRt(); } catch {} };
-  try { return { ...await guard(prepare(L, device, task, segmenter, guard), STARTUP), close }; } catch (e) { close(); throw e; }
+  try { return { ...await guard(prepare(L, device, task, segmenter, guard, eyelids, answers), STARTUP), close }; } catch (e) { close(); throw e; }
 }
 
-async function prepare(L, device, task, segmenter, guard) {
+async function prepare(L, device, task, segmenter, guard, eyelids, answers) {
   const { MAP_READ, COPY_DST, COPY_SRC, STORAGE } = GPUBufferUsage;
   const buffer = (size, usage) => device.createBuffer({ size, usage });
   const compile = async (model, precision) => {
@@ -74,7 +76,7 @@ async function prepare(L, device, task, segmenter, guard) {
   // Half precision is quicker and gives the same mask. The landmark model has to run in full: in half precision LiteRT
   // 2.6 writes a uniform array<vec4<f16>> for it, which Safari rejects.
   const mesh = await compile(fixBatch(unzip(task, 'face_landmarks_detector.tflite')), 'fp32');
-  const labels = await compile(segmenter, 'fp16');
+  const labels = segmenter && await compile(segmenter, 'fp16'), closer = eyelids && await compile(eyelids, 'fp32');
 
   // A 256x256 picture to draw on, and its way into a model, whose metadata says what black and white should be. The
   // buffers are made once and used for every frame.
@@ -148,10 +150,50 @@ async function prepare(L, device, task, segmenter, guard) {
     return scores;
   }
 
+  // Close both eyes in one frame. `mats`: frame px -> patch px for each eye (eyelids.js). Resolves to the patches as they
+  // were and with the lid down, one eye above the other, RGBA.
+  let lid = null;
+  async function prepareLids() {
+    const [B, n] = closer.getInputDetails()[0].shape, count = B * n * n;
+    const ctx = Object.assign(document.createElement('canvas'), { width: n, height: B * n }).getContext('2d', { alpha: false, willReadFrequently: true });
+    const floats = new Float32Array(count * 3), memory = buffer(floats.byteLength, STORAGE | COPY_DST | COPY_SRC);
+    const code = `@group(0) @binding(0) var<storage, read> y: array<f32>; @group(0) @binding(1) var<storage, read_write> o: array<u32>;
+      @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) { let i = id.x * 3u; o[id.x] = pack4x8unorm(vec4f(y[i], y[i + 1u], y[i + 2u], 1.0)); }`;
+    const bytes = await device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' } });
+    lid = { n, count, ctx, floats, memory, tensor: new L.Tensor(memory, [B, n, n, 3], 'float32'), bytes, packed: buffer(count * 4, STORAGE | COPY_SRC), staging: buffer(count * 4, MAP_READ | COPY_DST) };
+    // Two drawings of an eye have a known answer. The network wants the colors last.
+    const x = drawing(n), plane = n * n, out = new Float32Array(count * 3);
+    for (let e = 0; e < B; e++) for (let i = 0; i < plane; i++) for (let c = 0; c < 3; c++) out[(e * plane + i) * 3 + c] = x[(e * 3 + c) * plane + i];
+    device.queue.writeBuffer(memory, 0, out);
+    const [y] = await closer.run(lid.tensor), size = count * 12, copy = buffer(size, MAP_READ | COPY_DST), encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(y.toGpuBuffer(), 0, copy, 0, size); device.queue.submit([encoder.finish()]); y.delete();
+    const got = new Float32Array(await read(copy)), off = Math.max(...answers.at.map((i, k) => Math.abs(got[i] - answers.is[k]))); copy.destroy();
+    if (!(off < 0.03)) throw new Error(`the eyelid network is wrong by ${off} here`);
+  }
+  async function lids(frame, mats) {
+    const { n, count, ctx, floats, memory, tensor, bytes, packed, staging } = lid;
+    ctx.imageSmoothingQuality = 'high';
+    mats.forEach((m, e) => {
+      ctx.save(); ctx.beginPath(); ctx.rect(0, e * n, n, n); ctx.clip();
+      ctx.setTransform(m.a, m.b, m.c, m.d, m.e, m.f + e * n); ctx.drawImage(frame, 0, 0); ctx.restore();
+    });
+    const { data } = ctx.getImageData(0, 0, n, 2 * n);
+    for (let i = 0, j = 0; i < floats.length; j += 4) for (let c = 0; c < 3; c++) floats[i++] = data[j + c] / 255;
+    device.queue.writeBuffer(memory, 0, floats);
+    const [out] = await closer.run(tensor), encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+    pass.setPipeline(bytes);
+    pass.setBindGroup(0, device.createBindGroup({ layout: bytes.getBindGroupLayout(0), entries: [out.toGpuBuffer(), packed].map((buffer, binding) => ({ binding, resource: { buffer } })) }));
+    pass.dispatchWorkgroups(count / 64); pass.end();
+    encoder.copyBufferToBuffer(packed, 0, staging, 0, count * 4);
+    device.queue.submit([encoder.finish()]); out.delete();
+    return { n, before: data, after: new Uint8Array(await read(staging)) };
+  }
+  if (closer) await prepareLids();
+
   // Segment two square crops of one frame ({ x, y, s } in frame px). Resolves as soon as the GPU has the work; read()
   // then waits for the crops with their `live` (not face skin) and `body` (hand or sleeve), 0-255.
   const pack = await device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code: PACK }), entryPoint: 'main' } });
-  const half = N * N, crops = [0, 1].map(() => ({ ...input(labels, -1, 1), packed: buffer(2 * half, STORAGE | COPY_SRC) }));
+  const half = N * N, crops = labels && [0, 1].map(() => ({ ...input(labels, -1, 1), packed: buffer(2 * half, STORAGE | COPY_SRC) }));
   const both = buffer(4 * half, MAP_READ | COPY_DST);
   async function masks(frame, rects, classes) {
     const outs = await Promise.all(rects.map(({ x, y, s }, i) => {
@@ -193,11 +235,12 @@ async function prepare(L, device, task, segmenter, guard) {
   let turn = Promise.resolve(); // the photo is measured with the same model as the live frames: one at a time
   // the first runs compile the shaders
   const blank = document.createElement('canvas'), square = { x: 0, y: 0, s: N };
-  for (let i = 0; i < 2; i++) { await look(blank, { cx: 0, cy: 0, k: 1, roll: 0 }); await (await masks(blank, [square, square])).read(); }
+  for (let i = 0; i < 2; i++) { await look(blank, { cx: 0, cy: 0, k: 1, roll: 0 }); if (labels) await (await masks(blank, [square, square])).read(); if (closer) await lids(blank, [new DOMMatrix(), new DOMMatrix()]); }
   return {
     face: (frame, last) => guard(turn = turn.catch(() => {}).then(() => face(frame, last))),
     shapes: (lm, W, H) => guard(shapes(lm, W, H)),
-    masks: (frame, rects, classes) => guard(masks(frame, rects, classes)).then((m) => ({ rects, read: () => guard(m.read()) })),
+    lids: closer && ((frame, mats) => guard(lids(frame, mats))),
+    masks: labels && ((frame, rects, classes) => guard(masks(frame, rects, classes)).then((m) => ({ rects, read: () => guard(m.read()) }))),
   };
 }
 

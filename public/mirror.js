@@ -10,6 +10,7 @@
 import { createLandmarker, createSegmenter, capturePose, captureHint, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, eyesClosedScore, eyesShut, stableDrift, faceTriangles, bridgePlane, faceNormal, projectLids, EYE_BANDS } from './face.js';
 import { createGpuModels } from './gpu.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
+import { createLive } from './live.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
 const phone = matchMedia('(pointer: coarse)').matches;
@@ -44,6 +45,9 @@ const settings = {
   occlusion: params.get('occlusion') !== '0',
   gpu: params.get('gpu') !== '0', // both per-frame models on WebGPU, where that works; ?gpu=0 = all MediaPipe
 };
+// ?live=1, an experiment: the eyelid network on every frame, without photo, tracker, mesh and hand mask (live.js).
+const LIVE = params.get('live') === '1' && !API && settings.gpu;
+let live = null;
 // Start the tracker while the intro is visible or the camera is opening.
 // A detector result from the actual snapshot is required before capture.
 let imageLM = null, videoLM = null;
@@ -61,7 +65,7 @@ async function loadModels() {
   if (occ.loading) return;
   occ.loading = true;
   if (settings.gpu && !gpu) {
-    try { gpu = Object.assign(await createGpuModels(), { trusted: false, tries: 0 }); } catch (e) {
+    try { gpu = Object.assign(await createGpuModels(LIVE ? { lids: '/models/eyelids.tflite' } : {}), { trusted: false, tries: 0 }); } catch (e) {
       settings.gpu = false; console.info(`models on MediaPipe: ${e.message}`);
     }
   }
@@ -102,6 +106,7 @@ async function findFace(t) {
 async function agrees(lm, own) {
   if (++gpu.tries > 60) throw new Error('its results differ from MediaPipe');
   if (!own || stableDrift(lm, own) > 0.05) return false;
+  if (LIVE) return true;
   const [tight, wide] = await (await gpu.masks(frameSource, eyeBand(bandOf(lm)).crops)).read();
   const skin = [1, 4, 5, 50, 280, 151].filter((i) => { // nose, cheeks, forehead
     const u = Math.floor((lm[i].x * W - tight.x) / tight.s * OCC_N), v = Math.floor((lm[i].y * H - tight.y) / tight.s * OCC_N);
@@ -681,6 +686,7 @@ function render(livePts, freshFrame) {
     gl.bindTexture(gl.TEXTURE_2D, camTex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frameSource);
   }
+  if (live && gpu) return live.draw(camTex, W, H, settings.mirror, settings.view === 'final' ? 1 : 0);
 
   const active = livePts && warpCount && state.amount * state.sure > 0;
   gl.bindFramebuffer(gl.FRAMEBUFFER, warpFbo.fb); gl.viewport(0, 0, W, H);
@@ -1042,7 +1048,7 @@ let eyelids = null;
 // its GPU (that runs the other two models at the same time). ?test=1 compares the two there and reports the difference.
 const SAFARI = navigator.vendor.startsWith('Apple');
 const loadEyelids = () => (eyelids ??= import('./eyelids.js').then((m) => m.loadEyelids({ backend: SAFARI ? 'wasm' : null })).catch((e) => { eyelids = null; throw e; }));
-if (!API) loadEyelids().catch(() => {}); // a failure is reported at the first photo
+if (!API && !LIVE) loadEyelids().catch(() => {}); // a failure is reported at the first photo
 async function localEdit(cropC, cropLm, ticket) {
   const net = await loadEyelids();
   const { canvas: closed, shut, tries, ms } = await net.close(cropC, cropLm, (c) => eyesShut(imageLM.detect(c)));
@@ -1525,6 +1531,16 @@ let behind = 0; // ms from copying a camera frame to drawing it
 async function see(t) {
   const t0 = performance.now();
   lastResult = await findFace(t);
+  if (LIVE && gpu?.trusted) {
+    live ??= createLive(gl, compile, texture);
+    await live.see(gpu, frameSource, dropped(t) ? null : lastResult?.faceLandmarks?.[0] ?? null, t);
+    if (live.ready && state.phase !== 'ready') { state.phase = 'ready'; state.target = state.amount = 1; state.message = '';
+      setTimeout(() => trace?.note('eyelids', { gpu: true, took: Math.round(live.ms), frames: Math.round(fps), right: Math.round(trackMs), left: Math.round(behind) }), 6000); // how fast it is here
+    }
+    trackLast = performance.now() - t0; trackMs += (trackLast - trackMs) * 0.1;
+    return;
+  }
+  if (LIVE && settings.gpu) return; // until the network is there. Without WebGPU, go on with a photo
   // segment only while something is (or is about to be) drawn over the eyes
   const wanted = settings.occlusion && (warpCount || state.phase === 'watching' || state.phase === 'generating');
   const lm = lastResult?.faceLandmarks?.[0], near = lm ? bandOf(lm) : lastPts;
@@ -1689,7 +1705,7 @@ function showError(msg) {
         requestAnimationFrame(loop);
       }
     }
-    window.__ecm = { state, settings, tracker, occ, depth, selfOccDiff, get gpu() { return gpu; } }; // for debugging / automated screenshots
+    window.__ecm = { state, settings, tracker, occ, depth, selfOccDiff, get live() { return live; }, get speed() { return { fps, trackMs, behind }; }, get gpu() { return gpu; } }; // for debugging / automated screenshots
   } catch (e) {
     trace?.error(e);
     console.error(e);

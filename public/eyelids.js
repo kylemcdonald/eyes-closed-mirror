@@ -15,7 +15,7 @@ const TRIES = [{}, { zoom: 1.2 }, { passes: 2 }, { up: 0.06 }, { zoom: 1.4 }, { 
 const PATIENCE = 2000; // ms, for slow devices: no new try after this
 const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 const SPAN = 0.55; // patch side / distance between the outer eye corners
-const EYES = [{ out: 33, in: 133, flip: 1 }, { out: 263, in: 362, flip: -1 }]; // the subject's right eye, left eye (mirrored)
+export const EYES = [{ out: 33, in: 133, flip: 1 }, { out: 263, in: 362, flip: -1 }]; // the subject's right eye, left eye (mirrored)
 
 function canvas(n) {
   const c = document.createElement('canvas'); c.width = c.height = n;
@@ -23,7 +23,7 @@ function canvas(n) {
 }
 
 // Canvas transform from photo pixels to patch pixels.
-function patchMatrix(lm, eye, w, h, n, zoom = 1, up = 0) {
+export function patchMatrix(lm, eye, w, h, n, zoom = 1, up = 0) {
   const p = (i) => [lm[i].x * w, lm[i].y * h];
   const a = p(33), b = p(263), dist = Math.hypot(b[0] - a[0], b[1] - a[1]);
   const ux = (b[0] - a[0]) / dist, uy = (b[1] - a[1]) / dist, s = n / (SPAN * zoom * dist), f = eye.flip * s;
@@ -71,7 +71,7 @@ function changed(x, y, o, n, border) {
 
 // Two drawings of an eye, and what the network makes of them (train/export.py). A browser can get a shader wrong and not
 // say so, so a backend has to give the right answer before it gets a photo.
-function drawing(n) {
+export function drawing(n) {
   const x = new Float32Array(2 * 3 * n * n), plane = n * n;
   for (let e = 0, k = 0; e < 2; e++) for (let c = 0; c < 3; c++) for (let j = 0; j < n; j++) for (let i = 0; i < n; i++, k++) {
     const u = (i + 0.5) / n * 2 - 1, v = (j + 0.5) / n * 2 - 1, r = Math.hypot(u / 0.45, v / (e ? 0.16 : 0.22));

@@ -22,6 +22,12 @@ the mirror takes another photo, up to three. The network and its runtime add abo
 first visit. `bench/eyelids.html` times it on a phone, `bench/compare-eyelids.mjs` puts it next to the large model it learned
 from, and `bench/modes.mjs` checks that nothing is uploaded.
 
+**`?live=1`** is an experiment: the network redraws the eyes in every camera frame, so there is no photo, no tracking, no mesh
+and no hand mask (`public/live.js`). It was trained with rendered hands in front of the eyes (`train/hands.py`) and leaves
+them alone. It runs in LiteRT.js next to the landmarks, needs WebGPU, and spares the visitor ONNX Runtime and the segmenter.
+`train/video.py` compares it with the mirror on recordings. If a hand hides so much that the face is lost, it stays where
+the eyes last were for 1.5 s.
+
 **`?api=true`** uses an image-edit API instead, for demos on a slow device or connection: a photo is about 0.12 MB up and
 0.08 MB down (medians of 99 captures). The model is GPT Image 2.6 Flare ("close the
 eyes", ~5 s); while OpenAI rate limits us, MAI-Image-2.7 Flash via OpenRouter, ~9 s. The about card then says that the photo
