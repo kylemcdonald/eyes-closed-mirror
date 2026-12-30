@@ -22,12 +22,17 @@ the mirror takes another photo, up to three. The network and its runtime add abo
 first visit. `bench/eyelids.html` times it on a phone, `bench/compare-eyelids.mjs` puts it next to the large model it learned
 from, and `bench/modes.mjs` checks that nothing is uploaded.
 
-**`?live=1`** is an experiment: the network redraws the eyes in every camera frame, so there is no photo, no tracking, no mesh
-and no hand mask (`public/live.js`). It was trained with rendered hands in front of the eyes (`train/hands.py`) and leaves
-them alone. It runs in LiteRT.js next to the landmarks, needs WebGPU, and spares the visitor ONNX Runtime and the segmenter.
+**`?live=1`** is an experiment, set aside in December 2026: it flickered, and the lids it draws move when the visitor blinks.
+The network redraws the eyes in every camera frame, so there is no photo, no tracking, no mesh and no hand mask
+(`public/live.js`). It was trained with rendered hands in front of the eyes (`train/hands.py`) and leaves them alone. It
+runs in LiteRT.js next to the landmarks, needs WebGPU, and spares the visitor ONNX Runtime and the segmenter.
 `train/video.py` compares it with the mirror on recordings. If a hand hides so much that the face is lost, it stays where
 the eyes last were for 1.5 s. To keep the lids from flickering, the crop glides after the face instead of
 trembling with its landmarks, and each lid is blended with the last one where the camera picture stayed the same.
+
+**`?test=1&look=1`** shows each step for both eyes, live: the camera, the photo with closed eyes, that photo laid over the
+face, how much of it is used, and the result (`public/look.js`). A button turns the hand mask off. No picture leaves the
+device; the covered share of each half of each eye goes to the logs, next to what MediaPipe's own segmenter finds.
 
 **`?api=true`** uses an image-edit API instead, for demos on a slow device or connection: a photo is about 0.12 MB up and
 0.08 MB down (medians of 99 captures). The model is GPT Image 2.6 Flare ("close the

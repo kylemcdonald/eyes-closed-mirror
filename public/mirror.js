@@ -47,6 +47,7 @@ const settings = {
 };
 // ?live=1, an experiment: the eyelid network on every frame, without photo, tracker, mesh and hand mask (live.js).
 const LIVE = params.get('live') === '1' && !API && settings.gpu;
+const LOOK = params.has('test') && params.has('look') && !LIVE; // look.js: every step of the eyes, on this device
 let live = null;
 // Start the tracker while the intro is visible or the camera is opening.
 // A detector result from the actual snapshot is required before capture.
@@ -631,7 +632,7 @@ function resizeTargets() {
 function bindTex(unit, tex, prog, name) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(prog.u[name], unit); }
 function bindOcc(unit, prog) {
   bindTex(unit, occTex, prog, 'uOcc');
-  gl.uniform4fv(prog.u.uOccRect, occ.rect); gl.uniform1f(prog.u.uOccOn, occ.on ? 1 : 0);
+  gl.uniform4fv(prog.u.uOccRect, occ.rect); gl.uniform1f(prog.u.uOccOn, occ.on && !occ.off ? 1 : 0); // off: see look.js
   gl.uniform2f(prog.u.uOccEdge, occ.lo, Math.max(occ.hi, occ.lo + 0.01));
 }
 function maskedBlur(pts) {
@@ -1053,7 +1054,7 @@ async function localEdit(cropC, cropLm, ticket) {
   const net = await loadEyelids();
   const { canvas: closed, shut, tries, ms } = await net.close(cropC, cropLm, (c) => eyesShut(imageLM.detect(c)));
   const [right, left] = (shut ?? [0, 0]).map((v) => Math.round(v * 100));
-  if (params.has('stages')) state.stages = { photo: cropC, lm: cropLm, edit: closed, shut, tries, ms, backend: net.backend }; // bench/stages.js
+  if (params.has('stages') || LOOK) state.stages = { photo: cropC, lm: cropLm, edit: closed, shut, tries, ms, backend: net.backend }; // bench/stages.js, look.js
   console.info(`eyes closed on this device in ${Math.round(ms)} ms (${net.backend}), ${tries} tries: right ${right}%, left ${left}%`);
   trace?.note('eyelids', { gpu: net.backend === 'webgpu', wrong: net.gpuWrong, off: Math.round(net.off * 1000), tries, took: Math.round(ms), right, left }, ticket);
   if (SAFARI && params.has('test') && !demo) setTimeout(async () => {
@@ -1681,8 +1682,10 @@ function showError(msg) {
         live: () => ({ W, H, fps, trackMs, trackLast, lastResult, frameSource, warpCount, models: gpu?.trusted ? 'WebGPU' : 'MediaPipe' }),
       });
     }
-    if (params.has('stages')) import('/bench/stages.js').then((m) => m.createStages({ state, settings, tracker, occ, depth, STABLE, composite, idle,
-      now: () => ({ W, H, gl, canvas, frameSource, lastResult, displayed, pts: lastPts && projected, models: gpu?.trusted ? 'WebGPU' : 'MediaPipe' }) })).catch(() => {}); // only on the development server
+    const inside = { state, settings, tracker, occ, depth, STABLE, composite, idle, note: (...a) => trace?.note(...a),
+      now: () => ({ W, H, gl, canvas, frameSource, lastResult, displayed, pts: lastPts && projected, models: gpu?.trusted ? 'WebGPU' : 'MediaPipe' }) };
+    if (params.has('stages')) import('/bench/stages.js').then((m) => m.createStages(inside)).catch(() => {}); // only on the development server
+    if (LOOK) import('./look.js').then((m) => m.createLook(inside)).catch((e) => console.error('look', e));
     if (!bench) requestAnimationFrame(loop);  // the camera is on screen (frosted) from here
     setupUI().catch((e) => console.error('ui', e));
     await trackerReady;
