@@ -6,7 +6,7 @@ import subprocess
 
 import cv2
 import numpy as np
-from render import FOCAL, SIZE, SUBJECTS, closed_pose
+from render import FOCAL, HEADS, SIZE, SUBJECTS, closed_pose
 from scipy.interpolate import CubicSpline
 from surface import Surface
 
@@ -90,7 +90,7 @@ def pose(name, t, rotation):
 def motion(name, h, eye, origin, closed):
     # Follow part of the rigid motion with the same virtual camera for both passes.
     nose = np.argmin(np.linalg.norm(h.neutral - [0, eye[1], 0.13], axis=1))
-    path = SUBJECTS[name].get("path", name)
+    path = HEADS[name].get("path", name)
     for i, rot in enumerate(trajectory(path)):
         t = i / FPS
         joints, expression = pose(path, t, rot)

@@ -1,0 +1,7 @@
+{
+  "07": {"like":"03","identity":[-0.35,-1.95,0.85,1.95,-1.45],"skin":[0.9,0.71,0.61],"iris":[0.27,0.4,0.42],"shape":{"nose":0.007,"socket":0.005},"description":"head 03 with a high nose and deep-set eyes","motion":"Yaw and return","path":"01"},
+  "08": {"like":"03","identity":[-0.35,-1.95,0.85,1.95,-1.45],"skin":[0.9,0.71,0.61],"iris":[0.27,0.4,0.42],"shape":{"nose":0.012,"socket":0.008},"description":"head 03 with a very high nose and very deep-set eyes","motion":"Nod and tilt","path":"02"},
+  "09": {"like":"06","identity":[1.65,0.7,1.4,-0.45,-1.75],"skin":[0.83,0.61,0.47],"iris":[0.26,0.32,0.2],"shape":{"nose":0.009,"socket":0.006},"description":"head 06 with a high nose and deep-set eyes","motion":"Lean and glance","path":"04","eyePC1":-1.25},
+  "10": {"like":"02","identity":[-1.6,1.25,1.35,-0.9,-0.6],"skin":[0.85,0.64,0.54],"iris":[0.14,0.095,0.065],"shape":{"nose":-0.004,"socket":-0.003},"description":"head 02 with a flat bridge and eyes near the surface","motion":"Yaw and return","path":"01"},
+  "11": {"like":"04","identity":[0.8,1.75,-1.55,-1.4,1.65],"skin":[0.79,0.54,0.4],"iris":[0.17,0.12,0.08],"shape":{"nose":0.012,"socket":0.008},"description":"head 04 with a very high nose and very deep-set eyes","motion":"Yaw and return","path":"01"}
+}

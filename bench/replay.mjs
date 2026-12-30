@@ -9,10 +9,10 @@ import { parseArgs } from 'node:util';
 import { DEFAULT_MODEL, editWithFallback } from '../providers.mjs';
 
 const { values, positionals: [file] } = parseArgs({ allowPositionals: true, options: {
-  phone: { type: 'boolean' }, edit: { type: 'boolean' }, at: { type: 'string' }, run: { type: 'string', default: 'output' },
+  phone: { type: 'boolean' }, edit: { type: 'boolean' }, local: { type: 'boolean' }, at: { type: 'string' }, run: { type: 'string', default: 'output' },
   throttle: { type: 'string' }, model: { type: 'string' }, geometry: { type: 'boolean' },
 } });
-if (!file || ['reference', 'video'].includes(values.run) || !/^[\w-]+$/.test(values.run)) throw new Error('node bench/replay.mjs VIDEO [--edit] [--model ID] [--geometry] [--phone] [--at SECONDS] [--run NAME] [--throttle RATE]');
+if (!file || ['reference', 'video'].includes(values.run) || !/^[\w-]+$/.test(values.run)) throw new Error('node bench/replay.mjs VIDEO [--local | --edit] [--model ID] [--geometry] [--phone] [--at SECONDS] [--run NAME] [--throttle RATE]');
 if (values.at != null && !(Number(values.at) >= 0 && Number.isFinite(+values.at))) throw new Error('Invalid --at time');
 const profile = values.throttle != null;
 if (profile && !(+values.throttle >= 1 && Number.isFinite(+values.throttle))) throw new Error('Expected --throttle >= 1');
@@ -23,7 +23,7 @@ const transfer = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0
   'stream=color_transfer', '-of', 'csv=p=0', file], { encoding: 'utf8' }).trim();
 const scale = "scale=w='min(iw,1280)':h='min(ih,1280)':force_original_aspect_ratio=decrease:force_divisible_by=2";
 const hlg = ',zscale=t=linear:npl=700,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0.5:peak=1.5,zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
-if (!values.edit && !fs.existsSync(edit)) throw new Error('No cached edit. Use --edit once to send the reference crop.');
+if (!values.edit && !values.local && !fs.existsSync(edit)) throw new Error('No cached edit. Use --local once to close the eyes with the page\'s own network, or --edit to send the reference crop.');
 const ff = ['-v', 'error', '-i', file, '-map', '0:v:0', '-vf', scale + (transfer.startsWith('arib-std-b67') ? hlg : ''), '-fps_mode', 'passthrough'];
 // A second run reuses the same photo, edit and timestamps. Fail if a
 // different video has since been dropped under this name.
@@ -63,12 +63,13 @@ try {
       return route.fulfill({ contentType: 'text/html', body: html.replace('<script type="module"',
         '<script>window.asked = new Promise(() => {}); window.requestAnimationFrame = () => 0;</script><script type="module"') });
     }
-    if (!['mirror.js', 'face.js', 'flow.js', 'gpu.js'].includes(file)) return route.abort();
+    if (!/^(models\/)?[\w-]+\.(js|json|onnx)$/.test(file) || !fs.existsSync(path.join(src, file))) return route.abort();
+    if (!file.endsWith('.js')) return route.fulfill({ contentType: 'application/octet-stream', body: fs.readFileSync(path.join(src, file)) });
     const body = fs.readFileSync(path.join(src, file), 'utf8') +
       (file === 'mirror.js' ? '\n' + fs.readFileSync('bench/replay-browser.js', 'utf8') : '');
     return route.fulfill({ contentType: 'text/javascript', body });
   });
-  await page.goto('https://replay.invalid/');
+  await page.goto('https://replay.invalid/?api=true'); // the edit is supplied, so the page needn't load its own network
   const dataUrl = (type, bytes) => 'data:image/' + type + ';base64,' + bytes.toString('base64');
   if (await page.evaluate(() => matchMedia('(pointer: coarse)').matches) !== !!values.phone) {
     throw new Error('Browser did not apply the requested pointer profile');
@@ -76,7 +77,9 @@ try {
   const jpeg = await page.evaluate(url => window.replay.start(url), dataUrl('png', fs.readFileSync(photo)));
   if (!fs.existsSync(edit)) {
     fs.writeFileSync(crop, Buffer.from(jpeg, 'base64'));
-    const { data, model, ms, mime } = await editWithFallback(values.model ?? DEFAULT_MODEL, fs.readFileSync(crop));
+    const { data, model, ms, mime } = values.local
+      ? await page.evaluate(() => window.replay.close()).then((r) => ({ ...r, data: Buffer.from(r.data, 'base64') }))
+      : await editWithFallback(values.model ?? DEFAULT_MODEL, fs.readFileSync(crop));
     fs.writeFileSync(metaPath, JSON.stringify({ at: Number(values.at ?? 0.5), model, ms, mime }));
     fs.writeFileSync(edit, data);
   }

@@ -24,6 +24,13 @@ window.replay = {
     return this.original.toDataURL('image/jpeg', 0.9).split(',')[1];
   },
 
+  // Close the eyes with the page's own network.
+  async close() {
+    const { blob, apiMs, model } = await localEdit(this.original, this.reference);
+    const url = await new Promise((done) => { const r = new FileReader(); r.onload = () => done(r.result); r.readAsDataURL(blob); });
+    return { data: url.split(',')[1], mime: blob.type, model, ms: apiMs };
+  },
+
   async install(url, model) {
     this.url = url;
     await applyEdit(await (await fetch(url)).blob(), { image: this.original, lm: this.reference }, performance.now(), null, model);
@@ -90,6 +97,7 @@ window.replay = {
     if (geometry) {
       row.bridge = Array.from(depth.bridge);
       row.turn = depth.turn;
+      if (typeof nose !== 'undefined') row.nose = { arc: Array.from(nose.arc), sure: nose.sure };
       row.depth = STABLE.map((_, i) => ref3d.z[i]);
       row.irises = lm && [468, 473].map(i => [lm[i].x * W, lm[i].y * H]);
     }

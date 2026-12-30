@@ -9,6 +9,9 @@ import numpy as np
 from head import ROOT, Head
 
 SUBJECTS = json.loads(Path(__file__).with_name("heads.json").read_text())
+# The same faces with other noses and eye sockets, for nose.py only.
+NOSES = json.loads(Path(__file__).with_name("noses.json").read_text())
+HEADS = {**SUBJECTS, **NOSES}
 SIZE = 768
 CAMERA = 0.755
 FOCAL = 2.38
@@ -17,7 +20,7 @@ FOCAL = 2.38
 def closed_pose(name):
     # Both eyes use the same PC pair. Verify closure across the motion,
     # since some identities can expose a slit at oblique angles.
-    pc1 = SUBJECTS[name].get("eyePC1", -1.0)
+    pc1 = HEADS[name].get("eyePC1", -1.0)
     return {0: pc1, 1: -3.2, 5: pc1, 6: -3.2}
 
 
@@ -66,7 +69,7 @@ def project(vertices, center, focal=FOCAL):
 class Studio:
     def __init__(self, name, size=SIZE):
         self.name, self.size = name, size
-        self.spec = SUBJECTS[name]
+        self.spec = HEADS[name]
         self.dir = ROOT / name
         self.dir.mkdir(parents=True, exist_ok=True)
         h = self.h = Head(self.spec["identity"])

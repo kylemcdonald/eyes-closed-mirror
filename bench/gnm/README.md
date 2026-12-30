@@ -80,3 +80,21 @@ The six clips have 1,440 frames and 2,479 measurable views of individual eyes. T
 | Inactive frames | 44 | 40 |
 
 On frames where both versions were active, mean placement error went from 38.20 to 20.37 px. The largest improvement was the reduction in extreme drift. Scene 05 still had 222 low-coverage views out of 433. The detector sometimes reports an incorrect face during a turn behind the fingers. Scene 06 had slightly higher RGB error after the change. These are development cases, and the hand geometry and repeatable motions cover a limited range of real behaviour.
+
+## Noses
+
+`noses.json` gives five of these heads a higher or flatter nose and deeper or shallower eye sockets (`Head.reshape`, in metres). They reuse the skin of the head named in `like`, and the page's own network closes their eyes, so no request leaves the computer. `nose.py` finds the true edge of the nose in front of the far eye in every frame and compares the mirror's opacity with it.
+
+```sh
+for id in 07 08 09 10 11; do
+  bench/gnm/python.sh bench/gnm/sequence.py input $id
+  bench/gnm/python.sh bench/gnm/sequence.py masks $id
+done
+bench/gnm/python.sh bench/gnm/nose.py edges
+for id in 01 02 03 04 05 06 07 08 09 10 11; do
+  REPLAY_VULKAN=1 node bench/replay.mjs data/gnm/$id/gnm$id.mp4 --geometry --local --at 0 --run nose
+done
+bench/gnm/python.sh bench/gnm/nose.py score nose
+```
+
+**Spill** is the opacity on the strip of nose right before the edge (6% of the eye distance), **gap** the part of the open far eye that shows through, and **bridge** the opacity on the middle of the nose. The strip also contains the soft edge, so a perfect result is a few percent.

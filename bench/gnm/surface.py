@@ -4,6 +4,7 @@ import json
 
 import cv2
 import numpy as np
+from head import ROOT
 from render import CAMERA, FOCAL, SIZE, Studio, closed_pose
 from scipy.ndimage import distance_transform_edt
 
@@ -165,7 +166,7 @@ class Surface(Studio):
         self.open = self.h.mesh()
         self.shut = self.h.mesh(closed_pose(name))
         self.rest = self.shut if closed else self.open
-        original = load_rgb(next(self.dir.glob("open.*")))
+        original = load_rgb(next((ROOT / self.spec.get("like", name)).glob("open.*")))
         self.front = self.texture(original)
         # Use the same base colour on both passes, measured below the eyes.
         y, x = (np.array(original.shape[:2]) * [0.545, 0.60]).astype(int)
@@ -177,6 +178,7 @@ class Surface(Studio):
         else:
             self.align, self.edit = np.eye(3), self.front
         self.atlas = self.bake(skin)
+        self.h.reshape(**self.spec.get("shape", {}))
 
         h, c = self.h, self.ctx
         self.p = p = c.program(vertex_shader=MOTION_VS, fragment_shader=MOTION_FS)

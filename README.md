@@ -191,16 +191,32 @@ bilinear weights), so tracking the extra points still costs less per frame than 
 ### Self-occlusion (the nose in front of the far eye)
 
 A turned face can have a hidden eye corner that the detector places on the
-nose. A depth test against that mesh can leave the far eyelid painted across
-the bridge. The warp now clips the far eye along a soft edge parallel to the
-tracked ridge (landmarks 168 and 197). The 3D distance between points 193 and
-417 gives the width of the bridge. The depth difference across the outer eye
-corners selects the far side and gradually enables clipping as the head turns.
+nose, and the face mesh knows only an average nose. A high nose with deep-set
+eyes hides far more of the far eye, a flat one less, so neither a depth test
+nor a fixed distance from the ridge finds the edge. `nose.js` looks for it in
+the camera picture: 14 rows across the ridge, each a ray that starts on the
+nose and stops at the first sharp change (the socket's shadow, lashes, the
+eye, the wall), and one arc through all of them. The head's geometry
+(landmarks 168 and 197 for the ridge, 193 and 417 for its width) says where
+to expect it and takes over where nothing can be seen or a hand is in front.
+When in doubt the arc stays on the nose side, because an edge too far out
+leaves the eye open. It takes about 0.2 ms per frame on a desktop and 1 ms on
+one slowed down four times. Nothing happens within about 7° of straight ahead.
 
-The filter smooths width and the gap to the eye in face coordinates so the
-edge follows whole-head motion. The same boundary excludes the nose from
-colour sampling. The rigid pose supplies depth when a hand hides the face.
-This approximates the silhouette, which varies with face shape and angle.
+The warp clips the far eye along this arc, and the same boundary excludes the
+nose from colour sampling. The flat mesh also lets some of the photo's nose
+come out beyond the real one, so past the inner corner the skin next to it
+continues instead.
+
+`bench/gnm/nose.py` measures this on 3D heads with known edges, five of them
+with higher or flatter noses and deeper eyes (`bench/gnm/noses.json`):
+
+| 11 heads | Fixed line | Arc |
+| --- | ---: | ---: |
+| Median distance from the true edge, high noses (% of the eye distance) | 1.6-6.5 | 0.7-1.2 |
+| Opacity on the nose right before the edge, highest noses | 52% | 15-16% |
+| Open far eye that shows through, all heads | 3.5% | 1.9% |
+
 Use `&selfocc=0` for comparison or `&motion=turn&turnyaw=0.5&demoz=1.8`
 with a demo portrait to exaggerate depth.
 
@@ -247,7 +263,7 @@ per second at 1280 × 720 and 60 fps). Both `data` and `test-videos` are ignored
 npm ci
 npx playwright install chromium
 npm test
-node bench/replay.mjs test-videos/example.mov --edit --at 0.5 --run before
+node bench/replay.mjs test-videos/example.mov --local --at 0.5 --run before
 # After changing the tracker, reuse the same video frames and reference.
 node bench/replay.mjs test-videos/example.mov --run after
 uv run bench/compare.py data/replay/example.mov before after

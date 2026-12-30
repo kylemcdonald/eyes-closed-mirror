@@ -12,6 +12,7 @@ import { createGpuModels } from './gpu.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { createLive } from './live.js';
 import { Progress, TIMES, course, countDownloads } from './progress.js';
+import { NoseEdge } from './nose.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
 const phone = matchMedia('(pointer: coarse)').matches;
@@ -452,7 +453,7 @@ void main() { vTex = aTex; vW = aW; gl_Position = vec4(aPos * 2.0 - 1.0, 0.0, 1.
 // Each eye is an ellipse in pixel space oriented along its tracked corners.
 const FS_WARP = `#version 300 es
 precision highp float; in vec2 vTex; in float vW;
-uniform sampler2D uSrc; uniform vec4 uLeft, uRight, uBridge; uniform float uTurn;
+uniform sampler2D uSrc; uniform vec4 uLeft, uRight, uNose, uArc, uPhotoLeft, uPhotoRight; uniform float uTurn;
 uniform vec2 uAspect;
 layout(location = 0) out vec4 o;
 layout(location = 1) out float skin;
@@ -463,11 +464,18 @@ float eyeRadiusSquared(vec4 eye, float aspect) {
 }
 void main() {
   float left = eyeRadiusSquared(uLeft, uAspect.y), right = eyeRadiusSquared(uRight, uAspect.x);
-  // Clip only the far eye. Positive distance points away from the bridge.
+  // The nose covers the far eye up to an arc along it (nose.js). Positive distance points away from the nose.
   float visible = 1.0;
+  vec2 from = vTex;
   if ((uTurn > 0.0 && left < right) || (uTurn < 0.0 && right < left)) {
-    float d = dot(gl_FragCoord.xy, uBridge.xy) - uBridge.z;
-    visible = mix(1.0, smoothstep(-uBridge.w, uBridge.w, d), abs(uTurn));
+    float s = dot(gl_FragCoord.xy, vec2(-uNose.y, uNose.x) * sign(uTurn)) - uArc.x;
+    float d = dot(gl_FragCoord.xy, uNose.xy) - uNose.z - uArc.y - s * (uArc.z + s * uArc.w);
+    d /= length(vec2(1.0, uArc.z + 2.0 * s * uArc.w));
+    visible = mix(1.0, smoothstep(-uNose.w, uNose.w, d + 0.5 * uNose.w), abs(uTurn));
+    // The mesh is flatter than a face, so some of the photo's nose comes out beyond the edge of the real one. Continue
+    // the skin next to the inner corner instead.
+    vec4 photo = left < right ? uPhotoLeft : uPhotoRight;
+    from -= photo.zw / dot(photo.zw, photo.zw) * abs(uTurn) * max(0.0, dot(vTex - photo.xy, photo.zw) - 0.62);
   }
   // Fade the edit into the live brow and cheek even where the mesh
   // compresses the outer strip to a few pixels.
@@ -477,7 +485,7 @@ void main() {
   float medial = left < right ? dot(uLeft.xy - gl_FragCoord.xy, uLeft.zw)
                              : dot(gl_FragCoord.xy - uRight.xy, uRight.zw);
   feather = min(feather, 1.0 - smoothstep(0.48, 0.76, medial));
-  o = vec4(texture(uSrc, vTex).rgb, visible > 0.0 ? 0.5 + 0.5 * feather * visible : 0.0);
+  o = vec4(texture(uSrc, from).rgb, visible > 0.0 ? 0.5 + 0.5 * feather * visible : 0.0);
   skin = visible * smoothstep(0.8, 1.2, radius2);
 }`;
 // Separable normalized convolution. Both images use exactly the same
@@ -590,6 +598,7 @@ function pairedTarget(w, h, mask = false) {
 }
 
 const holeData = [new Float32Array(4), new Float32Array(4)];
+const photoEyes = [new Float32Array(4), new Float32Array(4)]; // in the closed-eye photo: the middle of each eye, and towards the inner corner (0.5 there)
 const eyeAspect = new Float32Array(2);
 let P, quadVao, warpVao, warpPosBuf, warpTexBuf, warpIdxBuf, warpCount = 0;
 let camTex, srcTex, warpFbo, blurA, blurB, occTex;
@@ -702,9 +711,10 @@ function render(livePts, freshFrame) {
     bindTex(0, srcTex, P.warp, 'uSrc');
     updateHoles(livePts);
     gl.uniform2fv(P.warp.u.uAspect, eyeAspect);
-    gl.uniform4fv(P.warp.u.uBridge, depth.bridge);
+    gl.uniform4fv(P.warp.u.uNose, depth.across); gl.uniform4fv(P.warp.u.uArc, depth.along);
     gl.uniform1f(P.warp.u.uTurn, depth.off ? 0 : depth.turn);
     gl.uniform4fv(P.warp.u.uRight, holeData[0]); gl.uniform4fv(P.warp.u.uLeft, holeData[1]);
+    gl.uniform4fv(P.warp.u.uPhotoRight, photoEyes[0]); gl.uniform4fv(P.warp.u.uPhotoLeft, photoEyes[1]);
     // Delaunator emits clockwise triangles in the offscreen coordinate
     // system. Reject the back of the mesh as it turns past the silhouette.
     gl.enable(gl.CULL_FACE);
@@ -945,8 +955,10 @@ function trackLive(lm, t) {
 // The fitted eye band already includes the ridge. Use its filtered position
 // so the silhouette stays registered through detector dropouts and hand motion.
 // Estimate bridge width and head turn from the same 3D pose as the eyes.
-const depth = { off: params.get('selfocc') === '0', turn: 0, bridge: new Float32Array(4), eyeZ: new Float32Array(2), normal: [0, 0], tri: null };
+const depth = { off: params.get('selfocc') === '0', turn: 0, bridge: new Float32Array(4), across: new Float32Array(4), along: new Float32Array(4), eyeZ: new Float32Array(2), normal: [0, 0], tri: null };
 if (debugOn) faceTriangles().then((t) => { depth.tri = t; }, (e) => console.warn('face mesh unavailable', e));
+const nose = new NoseEdge();
+const RIDGE = REF_POS[168];
 const BRIDGE_R = REF_POS[193], BRIDGE_L = REF_POS[417];
 function updateDepth(t) {
   // Without a detection or a head lock, ref3d retains the last measured
@@ -974,13 +986,30 @@ function updateDepth(t) {
   const drift = Math.min(1, Math.max(0, (t - depth.anchor - 80) / 260));
   const recentHand = Math.min(1, Math.max(0, (1000 - (t - state.occludedAt)) / 500));
   depth.turn = bridgePlane(depth, livePts, W, H, dz, width, t, observed, t - state.lastSeen, drift * recentHand);
+  findNose(dz, span, t, !!observed || !pose);
   const normal = faceNormal(dx, dy, dz, points[2 * b] - points[2 * a],
     points[2 * b + 1] - points[2 * a + 1], z(b) - z(a));
   projectLids(projected, livePts, W, H, span, dz, normal, depth.normal);
 }
+// The head's geometry says roughly where the nose ends in front of the far eye. The picture says it exactly.
+function findNose(dz, unit, t, clear) {
+  const yaw = Math.abs(dz) / Math.max(1, unit), side = Math.sign(dz);
+  if (depth.off || !(yaw > 0.1) || !(depth.bridge[0] || depth.bridge[1])) { nose.reset(); return; }
+  const [nx, ny, off] = depth.bridge, far = EYE_BANDS[side > 0 ? 1 : 0];
+  // the ridge at the height of the far eye
+  const x = livePts[2 * RIDGE] * W, y = livePts[2 * RIDGE + 1] * H, rx = -ny * side, ry = nx * side;
+  const down = ((livePts[2 * far[0]] + livePts[2 * far[1]]) * W / 2 - x) * rx + ((livePts[2 * far[0] + 1] + livePts[2 * far[1] + 1]) * H / 2 - y) * ry;
+  const place = { ox: x + rx * down, oy: y + ry * down, nx, ny, side, unit, t, guess: (off - nx * x - ny * y) / unit, blind: !clear || !tracker.seen };
+  const { rgba, w, h, x0, y0 } = tracker.seen ?? {};
+  nose.update(rgba, w, h, x0, y0, place);
+  nose.uniforms(depth.across, depth.along, place);
+  // A clearly visible edge counts from the first few degrees.
+  const early = Math.max(0, Math.min(1, (yaw - 0.12) / 0.14)) * Math.min(1, nose.sure / 0.4);
+  depth.turn = side * Math.max(Math.abs(depth.turn), early * early * (3 - 2 * early));
+}
 const resetFilters = () => {
   filters.forEach((f) => { f[0].x = null; f[1].x = null; });
-  lastPts = null; depth.time = depth.anchor = undefined;
+  lastPts = null; depth.time = depth.anchor = undefined; nose.reset();
   for (const eye of eyeTemplates) eye.reset();
   tracker.reset();
 };
@@ -1231,6 +1260,10 @@ async function applyEdit(blob, photo, t0, apiMs, model = settings.model, ticket)
   gl.bindTexture(gl.TEXTURE_2D, srcTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
   gl.bindBuffer(gl.ARRAY_BUFFER, warpTexBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(srcPts.flat()));
+  EYE_BANDS.forEach(([a, b], side) => {
+    const [x, y] = srcPts[a], dx = srcPts[b][0] - x, dy = srcPts[b][1] - y, k = 1 / Math.max(1e-9, dx * dx + dy * dy);
+    photoEyes[side].set([x + dx / 2, y + dy / 2, dx * k, dy * k]);
+  });
   const tri = new Delaunator(srcPts.flat()).triangles;
   gl.bindVertexArray(warpVao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, warpIdxBuf);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(tri), gl.STATIC_DRAW); gl.bindVertexArray(null);

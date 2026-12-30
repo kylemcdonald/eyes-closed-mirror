@@ -439,7 +439,7 @@ export class FusedTracker {
     this.stats = {};
   }
   reset() {
-    this.pts = this.pyr = this.key = this.home = this.reference = this.retired = null;
+    this.pts = this.pyr = this.key = this.home = this.reference = this.retired = this.seen = null;
     this.rigid = this.rigidOk = this.head.valid = false;
     this.visible.fill(0);
   }
@@ -481,6 +481,7 @@ export class FusedTracker {
     const t0 = performance.now();
     const img = ctx.getImageData(x0, y0, rw, rh);
     const cur = buildPyramid(img.data, rw, rh, x0, y0, this.spare);
+    this.seen = { rgba: img.data, w: rw, h: rh, x0, y0 }; // this frame in colour around the eyes, for nose.js
     const t1 = performance.now();
 
     if (!this.pts || !this.pyr) {

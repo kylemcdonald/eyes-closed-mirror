@@ -74,6 +74,24 @@ class Head:
             result += self.weights[i, :, None] * ((v - self.joints[i]) @ R[i].T + t[i])
         return result
 
+    def reshape(self, nose=0.0, socket=0.0):
+        """Raise the bridge of the nose and set the eyes deeper, in metres (negative: flatter).
+
+        The first five identity components hardly change either. Call this after baking the
+        texture, which is a frontal projection: a shift in depth barely moves it.
+        """
+        eyes, v = self.joints[2:], self.neutral
+        y = v[:, 1] - eyes[0, 1]
+        fall = np.clip((0.024 - y) / 0.022, 0, 1) * np.clip((y + 0.062) / 0.020, 0, 1)
+        ridge = np.exp(-((v[:, 0] / 0.0095) ** 2)) * fall * fall * (3 - 2 * fall)
+        front = np.clip((v[:, 2] - 0.06) / 0.03, 0, 1)
+        away = np.min([((v[:, 0] - e[0]) / 0.019) ** 2 + ((v[:, 1] - e[1]) / 0.015) ** 2 for e in eyes], axis=0)
+        depth = np.exp(-(away**1.5)) * front
+        for part in ("scleras", "irises", "pupils"):  # the eyeball moves as a whole
+            depth[np.unique(self.faces[self.parts[part]])] = 1
+        self.neutral = v + np.c_[np.zeros((len(v), 2)), nose * ridge * front - socket * depth].astype("f")
+        self.joints[2:, 2] -= socket
+
     def normals(self, vertices):
         a, b, c = vertices[self.faces[self.parts["visible"]]].transpose(1, 0, 2)
         area = np.cross(b - a, c - a)
