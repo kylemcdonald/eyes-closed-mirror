@@ -9,6 +9,7 @@ os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 os.environ.setdefault('USE_HUB_KERNELS', 'NO')  # plain PyTorch, no compiled kernels from the Hub
 from pathlib import Path
 import torch
+from PIL import Image
 from diffusers import QwenImage21Pipeline
 from transformers import BitsAndBytesConfig, Qwen3VLForConditionalGeneration
 
@@ -18,6 +19,20 @@ CLOSE = ('Edit this photo so the person has both eyes gently and fully closed, a
          'lowered over the eyes, lashes resting against the lower lid. Change only the eyelids. Keep everything else exactly '
          'identical: same face, identity, skin, expression, eyebrows, glasses, head pose, framing, lighting, colors, noise, '
          'blur and background. Photorealistic.')
+
+# The same person with the eyes on their way down, made from the open photo. The answer is the closed photo as before, so a
+# picture taken in the middle of a blink still ends with both eyes fully closed.
+KEEP = ' Change only the eyelids and the eyes. Keep everything else exactly identical: same face, identity, skin, expression, eyebrows, glasses, head pose, framing, lighting, colors, noise, blur and background. Photorealistic.'
+HALF = {
+    'half': 'Edit this photo so both eyes are half closed, caught in the middle of a blink: the upper eyelids cover the upper half of each iris, the lower half of the iris is still visible.',
+    'nearly': 'Edit this photo so both eyes are almost closed, at the end of a blink: only a very thin slit of the eye is still visible between the upper and lower eyelid.',
+    'squint': 'Edit this photo so the person squints hard: both eyes narrowed to slits, upper and lower eyelids pressed towards each other, slightly wrinkled skin around the eyes.',
+    'down': 'Edit this photo so the person looks down at something below the camera: the upper eyelids are lowered and only a small part of each iris is visible under them.',
+    'left': "Edit this photo so the eye on the left side of the picture is fully closed and the eye on the right side of the picture stays wide open, as in a wink with a relaxed face.",
+    'right': "Edit this photo so the eye on the right side of the picture is fully closed and the eye on the left side of the picture stays wide open, as in a wink with a relaxed face.",
+    'sleepy': 'Edit this photo so the person looks very sleepy: heavy upper eyelids droop over both eyes and cover most of each iris.',
+}
+HALVES = ['half', 'half', 'nearly', 'squint', 'down', 'left', 'right', 'sleepy']
 
 ORIGIN = ['West African', 'East African', 'Black American', 'Afro-Caribbean', 'North African', 'Middle Eastern', 'Persian', 'Turkish',
           'North Indian', 'South Indian', 'Bangladeshi', 'Chinese', 'Japanese', 'Korean', 'Vietnamese', 'Thai', 'Filipino', 'Indonesian',
@@ -59,18 +74,24 @@ TURN = ['facing the camera'] * 3 + ['head turned about 20 degrees to the left', 
         'head tilted to one side', 'chin lowered, looking up at the camera', 'chin raised, looking down at the camera']
 
 
+CLOSE_FROM = 1800  # and from here on: the face large in the picture, for fine detail, and strong colored light
+COLORED = ['deep red light from one side, the other side of the face dark', 'saturated red light filling a dark room', 'magenta and red party light', 'deep blue light from one side', 'purple neon light',
+           'green and red colored light from two sides', 'strong orange light from one side in a dark room'] + LIGHT + SIDE
+
+
 def person(i):
     r = random.Random(f'eyelid-{i}')
     EYES, SKIN, MAKEUP, CAMERA, LIGHT, POSE = (globals()[k] for k in ('EYES', 'SKIN', 'MAKEUP', 'CAMERA', 'LIGHT', 'POSE'))
-    if i >= DEEP_FROM: EYES, MAKEUP, CAMERA, LIGHT, POSE = DEEP, [''], PHONE, SIDE, TURN
+    if i >= CLOSE_FROM: LIGHT, POSE, CAMERA = COLORED, POSE + TURN, ['sharp modern phone selfie held close', 'crisp front camera phone portrait', 'high-resolution webcam photo'] * 3 + PHONE
+    elif i >= DEEP_FROM: EYES, MAKEUP, CAMERA, LIGHT, POSE = DEEP, [''], PHONE, SIDE, TURN
     elif i >= WIDE_FROM: EYES, SKIN, MAKEUP = WIDE, DETAIL, ['']
     who = r.choice(['man', 'woman'] * 9 + ['androgynous person', 'person'])
     bits = [b for b in (r.choice(EYES), r.choice(MAKEUP) if who != 'man' or r.random() < 0.15 else '', r.choice(SKIN), r.choice(GLASSES)) if b]
     if who == 'woman':
         bits = [b for b in bits if b not in ('with a beard', 'with stubble', 'with a mustache')]
-    return (f'Candid unedited {r.choice(CAMERA)}. Head-and-shoulders close-up of one {r.choice(ORIGIN)} adult {who} {r.choice(AGE)} with {r.choice(HAIR)}'
+    return (f'Candid unedited {r.choice(CAMERA)}. {"Tight close-up of the face, cropped at the hairline and the chin," if i >= CLOSE_FROM else "Head-and-shoulders close-up"} of one {r.choice(ORIGIN)} adult {who} {r.choice(AGE)} with {r.choice(HAIR)}'
             f'{", " + ", ".join(bits) if bits else ""}. {r.choice(MOOD).capitalize()}, eyes open, {r.choice(GAZE)}, {r.choice(POSE)}. The face is centered '
-            f'and fills about half of the square frame. {r.choice(LIGHT).capitalize()}, in {r.choice(PLACE)}. Ordinary real person, natural skin '
+            f'and fills {"nearly all" if i >= CLOSE_FROM else "about half"} of the square frame. {r.choice(LIGHT).capitalize()}, in {r.choice(PLACE)}. Ordinary real person, natural skin '
             f'texture, not a model, no retouching.')
 
 
@@ -81,6 +102,7 @@ def main():
     a.add_argument('--vram', type=float, default=0.8, help='largest share of the GPU memory to take')
     a.add_argument('--small', action='store_true', help='the image model in 4 bits too: slower to load, about half the memory')
     a.add_argument('--out', type=Path, default=OUT)
+    a.add_argument('--half', action='store_true', help='add a third picture to pairs that exist: the eyes on their way down (HALF)')
     a = a.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     torch.cuda.set_per_process_memory_fraction(a.vram)
@@ -101,6 +123,20 @@ def main():
     pipe.vae.enable_tiling(640, 640, 384, 384)
     torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
     pipe.set_progress_bar_config(disable=True)
+    if a.half:
+        todo = [i for i in range(a.start, a.start + a.count) if (a.out / f'{i:05d}.json').exists() and not (a.out / f'{i:05d}-half.json').exists()]
+        t0 = time.time()
+        for k, i in enumerate(todo):
+            kind = random.Random(f'half-{i}').choice(HALVES)
+            torch.cuda.empty_cache()
+            try:
+                im = pipe(prompt=HALF[kind] + KEEP, image=Image.open(a.out / f'{i:05d}-open.jpg').convert('RGB'), width=a.size, height=a.size, generator=torch.Generator('cpu').manual_seed(i * 2 + 7)).images[0]
+            except torch.OutOfMemoryError:
+                print('out of GPU memory, skipped', i, flush=True); torch.cuda.empty_cache(); time.sleep(10); continue
+            im.convert('RGB').save(a.out / f'{i:05d}-half.jpg', quality=95)
+            (a.out / f'{i:05d}-half.json').write_text(json.dumps({'id': i, 'kind': kind, 'model': 'Qwen-Image-2.1-Turbo'}))
+            if k % 10 == 9: print(f'{k + 1}/{len(todo)} half closed  left {(time.time() - t0) / (k + 1) * (len(todo) - k - 1) / 60:.0f} min', flush=True)
+        return
     todo = [i for i in range(a.start, a.start + a.count) if not (a.out / f'{i:05d}.json').exists()]
     t0 = time.time()
     for k in range(0, len(todo), a.batch):

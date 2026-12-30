@@ -45,10 +45,10 @@ def patch_matrix(lm, side, size, zoom=1.0):
     return np.concatenate([rows, (size / 2 - rows @ c)[:, None]], 1)
 
 
-def warp(img, m, size):
+def warp(img, m, size, how=cv2.INTER_LINEAR):
     # average instead of skipping pixels when shrinking
     scale = np.hypot(*m[0, :2])
     if scale < 0.6:
         k = max(0.3, 0.45 / scale)
         img = cv2.GaussianBlur(img, (0, 0), k)
-    return cv2.warpAffine(img, m, (size, size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return cv2.warpAffine(img, m, (size, size), flags=how, borderMode=cv2.BORDER_REPLICATE)

@@ -29,13 +29,14 @@ def halve(model):
 
 def main():
     a = argparse.ArgumentParser(); a.add_argument('run'); a.add_argument('--out', type=Path, default=ROOT / 'public/models/eyelids.onnx')
+    a.add_argument('--last', action='store_true', help='the last step instead of the one with the smallest perceptual distance')
     a.add_argument('--untrained', type=int, help='export a fresh network of this size, for testing the plumbing')
     a = a.parse_args()
     if a.untrained:
         from train import WIDTHS
         net = EyelidNet(a.untrained, WIDTHS[a.untrained])
     else:
-        d = torch.load(ROOT / 'data/eyelid-net/runs' / a.run / 'model.pt', map_location='cpu', weights_only=True)
+        d = torch.load(ROOT / 'data/eyelid-net/runs' / a.run / ('last.pt' if a.last else 'model.pt'), map_location='cpu', weights_only=True)
         net = EyelidNet(**d['config']); net.load_state_dict(d['ema'])
     net.eval(); n = net.config['size']; x = torch.rand(2, 3, n, n)
     a.out.parent.mkdir(parents=True, exist_ok=True)

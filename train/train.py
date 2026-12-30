@@ -1,6 +1,6 @@
 """Train the eyelid network on data/eyelid-net/patches.npz.
 
-python train.py --name s128 --size 128 --steps 30000
+python train.py --name s192 --steps 16000
 runs/NAME/model.pt is the best step on people held out from training (perceptual distance), last.pt the last one.
 People, not patches, are split into training and validation, so the validation faces are entirely new to the network.
 """
@@ -12,7 +12,7 @@ from eyes import SPAN
 
 ROOT = Path(__file__).resolve().parent.parent / 'data/eyelid-net'
 ZOOM = 1.5  # how much larger than a patch the saved crops are (prepare.py)
-WIDTHS = {64: (32, 64, 128, 192), 128: (24, 48, 96, 160, 224)}
+WIDTHS = {64: (32, 64, 128, 192), 128: (24, 48, 96, 160, 224), 192: (16, 32, 64, 128, 192, 224)}
 
 
 def rnd(n, lo, hi, dev): return torch.rand(n, 1, 1, 1, device=dev) * (hi - lo) + lo
@@ -103,13 +103,24 @@ class Covers:
         return put(a), put(b), alpha
 
 
-def hue(v):
+def hue(v, parts=16):
     """The color without the brightness, blurred. LPIPS hardly sees soft purple or green clouds on a lid; the eye does."""
-    k = v.shape[-1] // 16; v = F.avg_pool2d(v, k, k // 2); grey = v.mean(1, keepdim=True)
-    return (v - grey) / (grey + 0.08)
+    k = v.shape[-1] // parts; v = F.avg_pool2d(v, k, k // 2); grey = v.mean(1, keepdim=True)
+    return (v - grey) / (grey.clamp(min=0) + 0.08)
 
 
-def camera(a, b):
+def detail(v):
+    """How much fine detail there is around each place, in two sizes, on a log scale. Where exactly each lash goes is anyone's
+    guess, and the average of all guesses is a blur. This asks only for as much detail as the real thing has."""
+    v = (v * v.new_tensor([.3, .59, .11])[None, :, None, None]).sum(1, keepdim=True); out = []; k = v.shape[-1] // 24
+    for _ in range(2):
+        low = F.avg_pool2d(F.pad(v, (1, 1, 1, 1), mode='replicate'), 3, 1)
+        low = F.avg_pool2d(F.pad(low, (1, 1, 1, 1), mode='replicate'), 3, 1)
+        out.append(F.interpolate((F.avg_pool2d((v - low) ** 2, 2 * (k // 2) + 1, k // 2, k // 4) + 4e-6).log() / 2, size=(24, 24), mode='bilinear')); v = low
+    return torch.cat(out, 1)
+
+
+def camera(a, b, soft_share=0.6, colored=0.12):
     """Make both look like they came through the same poor camera: exposure, color cast, softness, side light, noise.
     The noise on the target is much weaker: the network should not learn to paint noise."""
     n, _, s, _ = a.shape; dev = a.device
@@ -121,7 +132,11 @@ def camera(a, b):
     # now and then harsh light from one side, or colored light
     harsh = F.interpolate(torch.randn(n, 1, 3, 3, device=dev) * 0.5, size=(s, s), mode='bicubic', align_corners=True).exp()
     light = light * torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.25, harsh, 1.)
-    gain = gain * torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.12, torch.exp(torch.randn(n, 3, 1, 1, device=dev) * 0.6 - 0.3), 1.)
+    gain = gain * torch.where(torch.rand(n, 1, 1, 1, device=dev) < colored, torch.exp(torch.randn(n, 3, 1, 1, device=dev) * 0.6 - 0.3), 1.)
+    # a room lit in one color, red more often than others: the other two channels are nearly dark, and noisy
+    one = F.one_hot(torch.multinomial(torch.tensor([.55, .15, .3], device=dev).expand(n, 3), 1)[:, 0], 3).float()[..., None, None]
+    party = torch.where(one > 0, rnd(n, 0.8, 1.5, dev), torch.exp(-rnd(n, 0.5, 2.8, dev) + torch.randn(n, 3, 1, 1, device=dev) * 0.2))
+    gain = gain * torch.where(torch.rand(n, 1, 1, 1, device=dev) < colored / 2, party, 1.)
     def tone(v):
         v = (v.clamp(1e-4, 1) ** gamma * gain * light)
         v = v / (1 + (v - 0.9).clamp(min=0))  # soft highlight clipping
@@ -129,8 +144,8 @@ def camera(a, b):
     a, b = tone(a), tone(b)
     # softness: scale down and up again, with a different factor for each half of the batch
     for part in torch.arange(n, device=dev).chunk(4):
-        if torch.rand(()) < 0.6:
-            k = max(16, int(s * float(torch.empty(()).uniform_(0.35, 0.95))))
+        if torch.rand(()) < soft_share:
+            k = max(16, int(s * float(torch.empty(()).uniform_(0.35, 0.95) * min(1, 1.2 * 128 / s))))
             soft = lambda v: F.interpolate(F.interpolate(v, size=(k, k), mode='area'), size=(s, s), mode='bicubic', align_corners=False).clamp(0, 1)
             a[part], b[part] = soft(a[part]), soft(b[part])
     noise = torch.randn_like(a) * rnd(n, -0.01, 0.035, dev).clamp(min=0)
@@ -139,24 +154,38 @@ def camera(a, b):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--name', required=True); p.add_argument('--size', type=int, default=128); p.add_argument('--steps', type=int, default=30000)
-    p.add_argument('--batch', type=int, default=64); p.add_argument('--lr', type=float, default=4e-4); p.add_argument('--gan', type=float, default=0.08)
+    p.add_argument('--name', required=True); p.add_argument('--size', type=int, default=192); p.add_argument('--steps', type=int, default=16000)
+    p.add_argument('--batch', type=int, default=64); p.add_argument('--lr', type=float, default=2e-4); p.add_argument('--gan', type=float, default=0.15)
     p.add_argument('--gan-start', type=float, default=0.25); p.add_argument('--minutes', type=float, default=1e9); p.add_argument('--check', type=int, default=1000)
     p.add_argument('--covers', type=float, default=0.5, help='share of patches with a hand or object in front')
     p.add_argument('--shut', type=float, default=0.1, help='share of patches where the eye is closed already')
+    p.add_argument('--half', type=float, default=0.25, help='share of patches where the eye is on its way down')
+    p.add_argument('--add', action='store_true', help='a network that adds to the photo, as before (model.py)')
+    p.add_argument('--data', default='patches384.npz')
+    p.add_argument('--l1', type=float, default=2, help='weight of the difference of each pixel, which blurs what cannot be known')
+    p.add_argument('--low', type=float, default=3, help='weight of the same difference between blurred pictures, which does not')
+    p.add_argument('--detail', type=float, default=0.12, help='weight of having as much fine detail as the real thing')
+    p.add_argument('--match', type=float, default=1.0, help='weight of looking like the real thing to the critic, layer by layer')
+    p.add_argument('--soft', type=float, default=0.5); p.add_argument('--colored', type=float, default=0.2)
     p.add_argument('--wide', type=float, default=1.0, help='show up to this much more of the face around the eye')
     p.add_argument('--hue', type=float, default=1.5, help='weight of the loss against patches of wrong color')
     p.add_argument('--resume', help='start from the weights of this run')
     a = p.parse_args()
     dev = 'cuda'; torch.manual_seed(0); torch.backends.cudnn.benchmark = True
-    d = np.load(ROOT / 'patches.npz'); person = d['who'] // 2
+    d = np.load(ROOT / a.data); person = d['who'] // 2
     held = person % 12 == 0
     load = lambda k, m: torch.from_numpy(d[k][m]).permute(0, 3, 1, 2)
     A, B, VA, VB = load('open', ~held).to(dev), load('closed', ~held).to(dev), load('open', held).to(dev), load('closed', held).to(dev)
+    # the pictures with the eyes on their way down: what they become is the closed photo, or themselves if closed already
+    row = np.full(len(held), -1); row[~held] = np.arange((~held).sum()); of = d['half_of']; sh = d['half_shut'].astype(bool); hh = held[of]
+    H = torch.from_numpy(d['half']).permute(0, 3, 1, 2); T = lambda m: torch.from_numpy(np.flatnonzero(m))
+    LID, WINK, VLID = H[T(~hh & ~sh)].to(dev), H[T(~hh & sh)].to(dev), H[T(hh & ~sh)].to(dev)
+    LID_OF = torch.from_numpy(row[of[~hh & ~sh]]).to(dev); VLID_TO = torch.from_numpy(d['closed'][of[hh & ~sh]]).permute(0, 3, 1, 2).to(dev)
+    print(f'{len(LID)} on their way down, {len(WINK)} winks', flush=True); del H, d
     print(f'{len(A)} training patches, {len(VA)} from {len(set(person[held]))} held-out people', flush=True)
     import lpips
     percep = lpips.LPIPS(net='vgg', verbose=False).to(dev).eval().requires_grad_(False)
-    net = EyelidNet(a.size, WIDTHS[a.size]).to(dev).to(memory_format=torch.channels_last); 
+    net = EyelidNet(a.size, WIDTHS[a.size], blend=not a.add).to(dev).to(memory_format=torch.channels_last); 
     if a.resume: net.load_state_dict(torch.load(ROOT / 'runs' / a.resume / 'model.pt', map_location=dev, weights_only=True)['ema'])
     ema = copy.deepcopy(net).eval().requires_grad_(False)
     critic = Critic().to(dev); covers = Covers(dev) if a.covers else None
@@ -165,6 +194,7 @@ def main():
     sched = torch.optim.lr_scheduler.OneCycleLR(og, a.lr, total_steps=a.steps, pct_start=0.05, final_div_factor=50)
     va, vb = crop(VA.float() / 255, VB.float() / 255, a.size, False)
     if covers: ca, cb, _ = covers.lay(va, vb, 1); va, vb = torch.cat([va, ca]), torch.cat([vb, cb])  # half without, half with something in front
+    la, lb = crop(VLID.float() / 255, VLID_TO.float() / 255, a.size, False)
     best = [9]
     W = 0.15 + net.window; hue_w = F.avg_pool2d(W, a.size // 16, a.size // 32)
     out = ROOT / 'runs' / a.name; out.mkdir(parents=True, exist_ok=True)
@@ -172,11 +202,16 @@ def main():
 
     def validate(step, extra=''):
         with torch.no_grad(), torch.autocast(dev, torch.bfloat16):
-            y = torch.cat([ema(v) for v in va.split(128)])
+            y = torch.cat([ema(v) for v in va.split(32)])
         y = y.float().clamp(0, 1); mask = ema.window
         l1 = ((y - vb).abs() * mask).sum() / (mask.sum() * 3 * len(y)); base = ((va - vb).abs() * mask).sum() / (mask.sum() * 3 * len(y))
         with torch.no_grad():
-            lp = torch.cat([percep(up(s) * 2 - 1, up(t) * 2 - 1).flatten() for s, t in zip(y.split(64), vb.split(64))]).mean()
+            lp = torch.cat([percep(up(s) * 2 - 1, up(t) * 2 - 1).flatten() for s, t in zip(y.split(16), vb.split(16))]).mean()
+            run = lambda v: torch.cat([ema(s) for s in v.split(16)]).float().clamp(0, 1)
+            lid = torch.cat([percep(up(run(s)) * 2 - 1, up(t) * 2 - 1).flatten() for s, t in zip(la.split(16), lb.split(16))]).mean() if len(la) else torch.zeros(())
+            n = len(VA); inside = F.interpolate(mask, size=(24, 24), mode='area') > 0.9
+            sharp = lambda s, t: float((detail(s) - detail(t)).masked_select(inside.expand(len(s), 2, 24, 24)).view(len(s), 2, -1).mean((0, 2)).exp()[0])
+            crisp = sharp(y[:n], vb[:n]); again = float(((run(vb[:n]) - vb[:n]).abs() * mask).sum() / (mask.sum() * 3 * n))
         k = min(16, len(y)); idx = torch.linspace(0, len(y) - 1, k).long()
         img = torch.cat([torch.cat(list(v[idx]), 2) for v in (va, y, vb)], 1)
         img = F.interpolate(img[None], scale_factor=1 if a.size >= 128 else 2, mode='nearest')[0]
@@ -185,28 +220,48 @@ def main():
         save = lambda f: torch.save({'config': net.config, 'ema': ema.state_dict(), 'step': step}, out / f)
         save('last.pt')
         if step and float(lp) < best[0]: best[0] = float(lp); save('model.pt')
-        rec = dict(step=step, l1=round(float(l1), 4), unchanged_l1=round(float(base), 4), lpips=round(float(lp), 4), minutes=round((time.time() - t0) / 60, 1))
+        rec = dict(step=step, l1=round(float(l1), 4), unchanged_l1=round(float(base), 4), lpips=round(float(lp), 4), lpips_half=round(float(lid), 4), detail=round(crisp, 3), closed_changes=round(again, 4), minutes=round((time.time() - t0) / 60, 1))
         with open(out / 'log.jsonl', 'a') as f: f.write(json.dumps(rec) + '\n')
         print(rec, extra, flush=True)
 
-    t0 = time.time(); gan_from = int(a.steps * a.gan_start)
+    broken = 0; t0 = time.time(); gan_from = int(a.steps * a.gan_start)
     for step in range(a.steps + 1):
         if step % a.check == 0 or step == a.steps or time.time() - t0 > a.minutes * 60:
             validate(step)
             if step == a.steps or time.time() - t0 > a.minutes * 60: break
         i = torch.randint(len(A), (a.batch,), device=dev)
-        x, y = crop(A[i].float() / 255, B[i].float() / 255, a.size, True, a.wide)
-        x = torch.where(torch.rand(len(x), 1, 1, 1, device=dev) < a.shut, y, disguise(x))  # an eye that is already closed stays as it is
+        x, y = A[i], B[i]; u = torch.rand(len(i), 1, 1, 1, device=dev); kind = torch.where(u < a.shut, 0, torch.where(u < a.shut + a.half, 1, 2))
+        if len(LID):
+            m = kind.flatten() == 1; j = torch.randint(len(LID), (int(m.sum()),), device=dev); x[m] = LID[j]; y[m] = B[LID_OF[j]]
+        if len(WINK):
+            m = (kind.flatten() == 0) & (torch.rand(len(i), device=dev) < 0.4); y[m] = WINK[torch.randint(len(WINK), (int(m.sum()),), device=dev)]
+        x, y = crop(x.float() / 255, y.float() / 255, a.size, True, a.wide)
+        x = torch.where(kind == 0, y, disguise(x))  # an eye that is already closed stays as it is
         x, y, _ = covers.lay(x, y, a.covers) if covers else (x, y, None)
-        x, y = camera(x, y)
+        x, y = camera(x, y, a.soft, a.colored)
         with torch.autocast(dev, torch.bfloat16):
-            g = net(x.to(memory_format=torch.channels_last))
+            g = net(x.to(memory_format=torch.channels_last), *([] if a.add else [True]))
+        if not a.add: g, gate = g
         g = g.float()
-        loss = ((g - y).abs() * W).mean() * 4 + percep(up(g) * 2 - 1, up(y) * 2 - 1).mean() * 0.8
+        small = lambda v: F.avg_pool2d(v, a.size // 32)
+        loss = ((g - y).abs() * W).mean() * a.l1 + ((small(g) - small(y)).abs() * small(W)).mean() * a.low + percep(up(g) * 2 - 1, up(y) * 2 - 1).mean() * 0.8
         loss = loss + ((hue(g) - hue(y)).abs() * hue_w).mean() * a.hue
+        loss = loss + ((hue(g, 64) - hue(y, 64)).abs() * F.avg_pool2d(W, a.size // 64, a.size // 128)).mean() * a.hue / 3  # and no colored specks
+        if not a.add:  # show it where to paint: where the closed eye differs from the open one. Without this the gate shuts for good early on
+            r = a.size // 32 * 2 + 1; there = F.avg_pool2d(F.max_pool2d((x - y).abs().amax(1, keepdim=True), r, 1, r // 2), r, 1, r // 2)
+            guide = F.binary_cross_entropy_with_logits(gate.float(), ((there - 0.06) / 0.08).clamp(0, 1), reduction='none')
+            loss = loss + (guide * net.window).mean() * (0.3 if step < a.steps // 4 else 0.03)
+        if step >= gan_from: loss = loss + ((detail(g) - detail(y)).abs() * F.interpolate(W, size=(24, 24), mode='area')).mean() * a.detail
         if step >= gan_from:
-            loss = loss - a.gan * critic(x, g).mean()
-        og.zero_grad(set_to_none=True); loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0); og.step(); sched.step()
+            says, sees = critic(x, g, True)
+            with torch.no_grad(): _, real = critic(x, y, True)
+            loss = loss - a.gan * says.mean() + a.match * sum((p - q).abs().mean() for p, q in zip(sees, real)) / len(real)
+        og.zero_grad(set_to_none=True); loss.backward(); size = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        if not torch.isfinite(size):
+            broken += 1; print('step', step, 'broken', {k: float(v) for k, v in dict(loss=loss, low=g.min(), high=g.max()).items()}, flush=True)
+            if broken > 20: raise SystemExit('the training broke')
+            sched.step(); continue
+        og.step(); sched.step()
         if step >= gan_from - 500:
             od.zero_grad(set_to_none=True)
             dl = F.relu(1 - critic(x, y)).mean() + F.relu(1 + critic(x, g.detach())).mean(); dl.backward(); od.step()
