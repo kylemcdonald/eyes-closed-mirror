@@ -18,7 +18,7 @@ async function visit(name, query, { api = false, closed = true, saved, block } =
   await page.waitForFunction(() => ['ready', 'error'].includes(globalThis.__ecm?.state.phase), null, { timeout: 60000 }).catch(() => {});
   const phase = await page.evaluate(() => globalThis.__ecm?.state.phase), seconds = ((Date.now() - start) / 1000).toFixed(1);
   const card = await page.evaluate(() => { const a = document.querySelector('#about'); a.hidden = false; return a.innerText; });
-  const ok = phase === (closed ? 'ready' : 'error') && /No images are sent/.test(card) === !api && /photo is sent/.test(card) === api && !!sent.length === api;
+  const ok = phase === (closed ? 'ready' : 'error') && /completely private\s+Your photo stays on your device\./i.test(card) === !api && /about your photo\s+In this version your photo is sent/i.test(card) === api && !!sent.length === api;
   if (!ok) bad++;
   console.log(`${ok ? 'ok  ' : 'BAD '} ${name}: ${phase} after ${seconds} s, requests to the server's API: ${[...new Set(sent)].join(', ') || 'none'}`);
   await context.close();
