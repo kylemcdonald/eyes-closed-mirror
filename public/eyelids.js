@@ -11,7 +11,7 @@
 // open. So `judge(canvas)` says how closed each eye looks, [right, left] in 0..1, and where one isn't, the network gets the
 // patch again cut a little differently. Each eye keeps its best try.
 const SHUT = 0.6; // closed enough to stop trying
-const TRIES = [{}, { zoom: 1.2 }, { passes: 2 }, { up: 0.06 }, { zoom: 1.4 }, { zoom: 1.2, passes: 3 }];
+const TRIES = [{}, { zoom: 1.4 }, { zoom: 1.7, passes: 3 }, { zoom: 1.7, up: -0.08 }, { zoom: 1.5, passes: 2 }, { zoom: 1.7 }];
 const PATIENCE = 2000; // ms, for slow devices: no new try after this
 const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 const SPAN = 0.55; // patch side / distance between the outer eye corners

@@ -12,15 +12,16 @@ Both models run on WebGPU where the browser has it.
 
 ### Closing the eyes
 
-`public/eyelids.js` cuts a level 128 x 128 patch around each eye, redraws it with the lid down using a small U-Net (5 million
-weights, 10 MB), and lays it back over the photo. It runs with ONNX Runtime Web on WebGPU, or on the CPU where that is
-missing or slower, and always on the CPU in Safari: about 0.26 s for both eyes on one desktop CPU core. Before it gets a photo,
+`public/eyelids.js` cuts a level 192 x 192 patch around each eye, redraws it with the lid down using a small U-Net (7 million
+weights, 14 MB), and lays it back over the photo. It runs with ONNX Runtime Web on WebGPU, or on the CPU where that is
+missing or slower, and always on the CPU in Safari: about 0.35 s for both eyes on one desktop CPU core. Before it gets a photo,
 a backend has to give the known answer for two drawings of an eye (`public/models/eyelids.json`). Some eyes, above all deep-set
 ones under low brows, stay half open at the first try, so MediaPipe checks each eye afterwards. Where one isn't closed, the
 network tries again with the patch cut a little differently, each eye keeps its best try, and if that isn't enough
-the mirror takes another photo, up to three. The network and its runtime add about 15 MB to the
+the mirror takes another photo, up to three. The network and its runtime add about 19 MB to the
 first visit. `bench/eyelids.html` times it on a phone, `bench/compare-eyelids.mjs` puts it next to the large model it learned
-from, and `bench/modes.mjs` checks that nothing is uploaded.
+from, and `bench/modes.mjs` checks that nothing is uploaded. `bench/archive.mjs` runs the page's code on a folder of photos and
+prints how many eyes it closed and how much fine detail the lids have, next to the image API's result for the same photo.
 
 **`?live=1`** is an experiment, set aside in December 2026: it flickered, and the lids it draws move when the visitor blinks.
 The network redraws the eyes in every camera frame, so there is no photo, no tracking, no mesh and no hand mask
@@ -40,8 +41,11 @@ eyes", ~5 s); while OpenAI rate limits us, MAI-Image-2.7 Flash via OpenRouter, ~
 is sent and kept. Nothing else turns the API on, and the page never falls back to it: if the network can't load, it retries.
 
 The network is trained in `train/` on synthetic people only: Qwen-Image-2.1-Turbo draws a face, then the same face with its
-eyes closed (`generate.py`), `prepare.py` lines the two up, and `train.py` learns the difference. No visitor's photo was
-used. **Built with Qwen**; the Qwen Research License covers non-commercial use only.
+eyes closed (`generate.py`), `prepare.py` lines the two up, and `train.py` learns the difference. A third picture of each person
+(`generate.py --half`) has the eyes half closed, squinting, looking down, nearly shut or winking, with the same closed answer, so a
+photo taken in the middle of a blink ends with both eyes closed too. In training the pictures are made as soft, flat, dark, noisy
+and colorful as real camera photos. `sharp.py` shows how much of the fine detail survives. No visitor's photo was used for training;
+only overall numbers, such as how sharp and how bright real photos are, set the range. **Built with Qwen**; the Qwen Research License covers non-commercial use only.
 
 ### Startup
 

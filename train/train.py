@@ -134,20 +134,21 @@ def camera(a, b, soft_share=0.85, colored=0.2, sharper=0.3):
     # now and then harsh light from one side, or colored light
     harsh = F.interpolate(torch.randn(n, 1, 3, 3, device=dev) * 0.5, size=(s, s), mode='bicubic', align_corners=True).exp()
     light = light * torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.25, harsh, 1.)
-    # the eye, or one end of it, in the shadow of the brow or the nose
+    # The eye, or one end of it, in the shadow of the brow or the nose. Much weaker in the answer: with the same shadow in both,
+    # the network took a dark iris for a shadow and painted a black smudge on the lid.
     at = lambda sd: torch.randn(n, 1, 1, 1, device=dev) * sd
     dark = torch.exp(-((ramp[None, None, None] - at(0.45)) / rnd(n, 0.3, 0.9, dev)) ** 2 - ((ramp[None, None, :, None] - at(0.2)) / rnd(n, 0.25, 0.8, dev)) ** 2)
-    light = light * torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.3, 1 - rnd(n, 0.3, 0.85, dev) * dark, 1.)
+    dark = dark * rnd(n, 0.2, 0.65, dev) * (torch.rand(n, 1, 1, 1, device=dev) < 0.15)
     gain = gain * torch.where(torch.rand(n, 1, 1, 1, device=dev) < colored, torch.exp(torch.randn(n, 3, 1, 1, device=dev) * 0.6 - 0.3), 1.)
     # a room lit in one color, red more often than others: the other two channels are nearly dark, and noisy
     one = F.one_hot(torch.multinomial(torch.tensor([.55, .15, .3], device=dev).expand(n, 3), 1)[:, 0], 3).float()[..., None, None]
     party = torch.where(one > 0, rnd(n, 0.8, 1.5, dev), torch.exp(-rnd(n, 0.5, 2.8, dev) + torch.randn(n, 3, 1, 1, device=dev) * 0.2))
     gain = gain * torch.where(torch.rand(n, 1, 1, 1, device=dev) < colored / 2, party, 1.)
-    def tone(v):
-        v = (v.clamp(1e-4, 1) ** gamma * gain * light)
+    def tone(v, shade):
+        v = (v.clamp(1e-4, 1) ** gamma * gain * light * (1 - shade))
         v = v / (1 + (v - 0.9).clamp(min=0))  # soft highlight clipping
         return (v + (v.mean(1, keepdim=True) - v) * grey).clamp(0, 1)
-    a, b = tone(a), tone(b)
+    a, b = tone(a, dark), tone(b, dark * 0.35)
     # a hazy lens, a flat screen-lit face, a camera that brightens the dark: less contrast
     flat = torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.65, rnd(n, 0.35, 1, dev), 1.); lift = rnd(n, -0.08, 0.1, dev)
     near = lambda v: F.interpolate(F.avg_pool2d(v, s // 3), size=(s, s), mode='bicubic', align_corners=False)
@@ -171,8 +172,8 @@ def main():
     p.add_argument('--batch', type=int, default=64); p.add_argument('--lr', type=float, default=2e-4); p.add_argument('--gan', type=float, default=0.15)
     p.add_argument('--gan-start', type=float, default=0.25); p.add_argument('--minutes', type=float, default=1e9); p.add_argument('--check', type=int, default=1000)
     p.add_argument('--covers', type=float, default=0.5, help='share of patches with a hand or object in front')
-    p.add_argument('--shut', type=float, default=0.06, help='share of patches where the eye is closed already')
-    p.add_argument('--half', type=float, default=0.25, help='share of patches where the eye is on its way down')
+    p.add_argument('--shut', type=float, default=0, help='share of patches where the eye is closed already and stays as it is. With 3% or more the network left narrow eyes with dark lashes alone, taking them for closed')
+    p.add_argument('--half', type=float, default=0.3, help='share of patches where the eye is on its way down')
     p.add_argument('--add', action='store_true', help='a network that adds to the photo, as before (model.py)')
     p.add_argument('--data', default='patches384.npz')
     p.add_argument('--l1', type=float, default=2, help='weight of the difference of each pixel, which blurs what cannot be known')
@@ -180,7 +181,7 @@ def main():
     p.add_argument('--detail', type=float, default=0.12, help='weight of having as much fine detail as the real thing')
     p.add_argument('--match', type=float, default=1.0, help='weight of looking like the real thing to the critic, layer by layer')
     p.add_argument('--soft', type=float, default=0.85); p.add_argument('--sharper', type=float, default=0.3); p.add_argument('--colored', type=float, default=0.2)
-    p.add_argument('--wide', type=float, default=1.0, help='show up to this much more of the face around the eye')
+    p.add_argument('--wide', type=float, default=1.35, help='show up to this much more of the face around the eye')
     p.add_argument('--hue', type=float, default=1.5, help='weight of the loss against patches of wrong color')
     p.add_argument('--resume', help='start from these weights: RUN/last.pt')
     a = p.parse_args()
@@ -194,6 +195,8 @@ def main():
     H = torch.from_numpy(d['half']).permute(0, 3, 1, 2); T = lambda m: torch.from_numpy(np.flatnonzero(m))
     LID, WINK, VLID = H[T(~hh & ~sh)].to(dev), H[T(~hh & sh)].to(dev), H[T(hh & ~sh)].to(dev)
     LID_OF = torch.from_numpy(row[of[~hh & ~sh]]).to(dev); VLID_TO = torch.from_numpy(d['closed'][of[hh & ~sh]]).permute(0, 3, 1, 2).to(dev)
+    if not a.shut:  # a closed eye becomes a closed eye like any other, so that there is never a reason to change nothing
+        LID, LID_OF, WINK = torch.cat([LID, WINK]), torch.cat([LID_OF, torch.from_numpy(row[of[~hh & sh]]).to(dev)]), WINK[:0]
     print(f'{len(LID)} on their way down, {len(WINK)} winks', flush=True); del H, d
     print(f'{len(A)} training patches, {len(VA)} from {len(set(person[held]))} held-out people', flush=True)
     import lpips

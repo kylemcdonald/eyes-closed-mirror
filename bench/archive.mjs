@@ -1,6 +1,6 @@
 // The page's own code on every archived photo, against what the image API made of the same one. Prints totals only.
 //
-//   node bench/archive.mjs DIR [--model FILE.onnx] [--out FILE.json] [--save DIR2]
+//   node bench/archive.mjs DIR [--model FILE.onnx] [--public DIR] [--out FILE.json] [--save DIR2]
 //
 // DIR holds <day>/<id>/{in,out}.jpg (lib/archive.js). These are photos of visitors, kept for testing: they stay on this
 // computer, are never trained on, and don't belong in the repo. --save writes the closed eyes next to nothing else, for a
@@ -10,7 +10,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const args = process.argv.slice(2), dir = args[0], opt = (k) => (args.includes(k) ? args[args.indexOf(k) + 1] : null);
-const { chromium } = createRequire(import.meta.url)('playwright'), pub = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'public');
+const { chromium } = createRequire(import.meta.url)('playwright'), pub = opt('--public') || path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'public');
 const model = opt('--model'), save = opt('--save');
 const ids = fs.readdirSync(dir).flatMap((day) => fs.readdirSync(path.join(dir, day)).map((id) => `${day}/${id}`)).filter((p) => fs.existsSync(path.join(dir, p, 'in.jpg'))).sort();
 const browser = await chromium.launch({ channel: 'chromium', args: ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan', '--ignore-gpu-blocklist'] });
