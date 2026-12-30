@@ -27,6 +27,13 @@ test('reports never forward free text, arbitrary arrays or unexpected types', ()
   assert.equal(parseDiagnostics({ page: [page], events: [event] }), null);
 });
 
+test('why the network did not start is one of a few words, never the text of the error', () => {
+  const failed = { event: 'eyelids-failed', ms: 10, attempt: 1, why: 'memory', tries: 2 };
+  assert.deepEqual(parseDiagnostics({ page, events: [failed] }).events, [failed]);
+  const { why, ...rest } = failed;
+  assert.deepEqual(parseDiagnostics({ page, events: [{ ...failed, why: 'RangeError: Out of memory' }] }).events, [rest]);
+});
+
 test('diagnostics have separate limits and log just the validated events', async t => {
   const logs = [];
   t.mock.method(console, 'log', row => logs.push(row));

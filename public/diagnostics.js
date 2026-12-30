@@ -47,7 +47,7 @@ export function startTrace(state, canvas, coarse) {
   }
   function error(e, ticket = current) {
     const name = ['AbortError', 'NotAllowedError', 'InvalidStateError', 'EncodingError',
-      'NetworkError', 'NotReadableError', 'TypeError', 'RangeError', 'SecurityError'].includes(e?.name) ? e.name : 'other';
+      'NetworkError', 'NotReadableError', 'TypeError', 'RangeError', 'SecurityError', 'RuntimeError'].includes(e?.name) ? e.name : 'other';
     note('error', { error: name }, ticket);
   }
   note('start', { coarse, navigation: performance.getEntriesByType('navigation')[0]?.type });

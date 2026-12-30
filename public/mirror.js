@@ -993,6 +993,7 @@ const state = {
   lockedAt: -1e9, // last time the head lock was confident
   sure: 1, // 0..1, fades the eyes out when the face has been gone for a while, and back in
   occludedAt: -1e9, // last time a hand covered the eye band
+  help: '', // what a visitor can do when closing the eyes keeps failing
   takes: 0, best: null, // photos taken because an eye stayed open, and the best one so far
 };
 
@@ -1002,6 +1003,7 @@ function faceMetrics(lm) {
 
 const guide = $('#guide');
 function guideCapture(message) {
+  message ||= state.help;
   if (guide.textContent !== message) guide.textContent = message;
 }
 
@@ -1063,10 +1065,25 @@ let eyelids = null;
 // Safari does this on the CPU: it is one photo, and on an iPhone the live version left an eye open, which may have been
 // its GPU (that runs the other two models at the same time). ?test=1 compares the two there and reports the difference.
 const SAFARI = navigator.vendor.startsWith('Apple');
-const loadEyelids = () => (eyelids ??= import('./eyelids.js').then((m) => m.loadEyelids({ backend: SAFARI ? 'wasm' : null })).catch((e) => { eyelids = null; throw e; }));
+// Why it didn't start, each time: goes to the log with the next photo, because the log isn't there yet when the page opens.
+const trouble = [];
+const loadEyelids = () => (eyelids ??= import('./eyelids.js').then((m) => m.loadEyelids({ backend: SAFARI ? 'wasm' : null, failed: (why) => trouble.push(why) }))
+  .then((net) => { startedOver(false); return net; }, (e) => { eyelids = null; if (startedOver(true)) throw e; reportTrouble(); location.reload(); return new Promise(() => {}); }));
+// Several attempts have failed: load the page again, but only once. Returns whether that has been done already.
+function startedOver(now) {
+  try {
+    const before = sessionStorage.getItem('ecm.again');
+    if (!now) sessionStorage.removeItem('ecm.again'); else if (!before) sessionStorage.setItem('ecm.again', '1');
+    return !!before;
+  } catch { return true; } // no storage: it might go on forever
+}
+function reportTrouble(ticket) {
+  if (trouble.length) trace?.note('eyelids-failed', { why: trouble.at(-1), tries: trouble.length }, ticket);
+  if (trace) trouble.length = 0;
+}
 if (!API && !LIVE) loadEyelids().catch(() => {}).then(() => bar.ready('network')); // a failure is reported at the first photo
 async function localEdit(cropC, cropLm, ticket) {
-  const net = await loadEyelids();
+  const net = await loadEyelids().finally(() => reportTrouble(ticket));
   bar.step('photo');
   let first = true;
   const { canvas: closed, shut, tries, ms } = await net.close(cropC, cropLm, async (c) => {
@@ -1077,7 +1094,7 @@ async function localEdit(cropC, cropLm, ticket) {
     }
     first = false;
     return eyes;
-  });
+  }).catch((e) => { eyelids = null; trouble.push('run'); reportTrouble(ticket); throw e; }); // it starts afresh for the next photo
   const [right, left] = (shut ?? [0, 0]).map((v) => Math.round(v * 100));
   if (params.has('stages') || LOOK) state.stages = { photo: cropC, lm: cropLm, edit: closed, shut, tries, ms, backend: net.backend }; // bench/stages.js, look.js
   console.info(`eyes closed on this device in ${Math.round(ms)} ms (${net.backend}), ${tries} tries: right ${right}%, left ${left}%`);
@@ -1127,9 +1144,11 @@ async function requestEdit(cropC, id, ticket, cropLm) {
 function failed(id, e) {
   if (id !== state.genId || e.name === 'AbortError') return;
   nextCapture = 'retry';
-  // back off: 4 s, 8 s, 16 s … up to 2 min, or longer if the server asks (Retry-After)
+  // back off: 4 s, 8 s, 16 s … up to 2 min, or longer if the server asks (Retry-After). On this device a new photo costs
+  // nothing: 0.5 s, 1 s, 2 s … up to 30 s
   state.failures = (state.failures || 0) + 1;
-  const wait = Math.max(Math.min(4000 * 2 ** (state.failures - 1), 120000), (e.retryAfter || 0) * 1000);
+  const wait = Math.max(API ? Math.min(4000 * 2 ** (state.failures - 1), 120000) : Math.min(500 * 2 ** (state.failures - 1), 30000), (e.retryAfter || 0) * 1000);
+  if (!API && state.failures > 1) state.help = 'please reload the page';
   state.phase = 'error'; state.message = `edit failed: ${e.message} (retrying in ${Math.round(wait / 1000)} s)`; console.error(e);
   state.retryAt = performance.now() + wait; // also holds off auto-capture for the next person
   setTimeout(() => { if (state.phase === 'error') state.phase = 'idle'; }, wait);
@@ -1176,7 +1195,7 @@ function editPyramid(image) {
 
 // Install a generated image: landmarks in it, mesh, texture. `photo`: what it was made from, and the landmarks in that.
 async function applyEdit(blob, photo, t0, apiMs, model = settings.model, ticket) {
-  state.failures = 0;
+  state.failures = 0; state.help = '';
   if (ticket) ticket.stage = 'decode';
   const bmp = await createImageBitmap(blob);
   if (ticket) ticket.stage = 'landmarks';
@@ -1332,7 +1351,8 @@ function selfOccDiff() {
 let cameraAt = 0, begunAt = 0;
 function maybeReveal(active) {
   if (state.revealed || !imageLM) return;
-  if ((state.phase === 'ready' && active) || state.phase === 'error' || !settings.auto || bench) {
+  // Without closed eyes this is only a camera. If they fail here, the feed stays frosted and the next photo follows soon.
+  if ((state.phase === 'ready' && active) || (state.phase === 'error' && API) || !settings.auto || bench) {
     guideCapture('');
     bar.finish();
     state.revealed = true;

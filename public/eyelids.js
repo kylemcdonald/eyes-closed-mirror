@@ -8,8 +8,8 @@
 // The geometry must stay identical to train/eyes.py.
 //
 // The network doesn't close every eye at the first try: deep-set eyes under low brows, or harsh light, can leave one half
-// open. So `judge(canvas)` says how closed each eye looks, [right, left] in 0..1 (or a promise of that), and where one isn't, the network gets the
-// patch again cut a little differently. Each eye keeps its best try.
+// open. So `judge(canvas)` says how closed each eye looks, [right, left] in 0..1 (or a promise of that), and where one isn't,
+// the network gets the patch again cut a little differently. Each eye keeps its best try.
 const SHUT = 0.6; // closed enough to stop trying
 const TRIES = [{}, { zoom: 1.4 }, { zoom: 1.7, passes: 3 }, { zoom: 1.7, up: -0.08 }, { zoom: 1.5, passes: 2 }, { zoom: 1.7 }];
 const PATIENCE = 2000; // ms, for slow devices: no new try after this
@@ -80,15 +80,44 @@ export function drawing(n) {
   return x;
 }
 
-export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null } = {}) {
-  const t0 = performance.now();
-  const ort = await import(`${ORT}ort.webgpu.min.mjs`);
+// ONNX Runtime reserves 4 GB for its memory, however small the network: this one uses 86 MB. Safari keeps such a reservation
+// for a while after the page is gone, so after a few reloads there is no room for another one ("Out of memory"). Ask for less.
+const PAGES = 256 * 16; // 256 MB
+function reserveLess() {
+  const { Memory } = WebAssembly;
+  WebAssembly.Memory = function (d) { return new Memory(d.shared && d.maximum > PAGES ? { ...d, maximum: PAGES } : d); };
+  WebAssembly.Memory.prototype = Memory.prototype;
+  return () => { WebAssembly.Memory = Memory; };
+}
+
+// Starting the network can fail for a reason that passes, like memory or the connection. `failed(why)` hears of each time.
+// `why`: 'memory', 'download', 'wrong' (the answer to the drawings) or 'runtime' (anything else).
+const WAIT = [200, 1000, 2500]; // ms before each new attempt
+let copies = 0;
+export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null, failed = null } = {}) {
+  const done = reserveLess(), kept = {};
+  try {
+    for (let again = 0; ; again++) {
+      try { return await load(url, backend, kept); } catch (e) {
+        failed?.(e.why ??= /memory/i.test(e.message) ? 'memory' : 'runtime');
+        if (again === WAIT.length) throw e;
+        console.warn(`eyelids: attempt ${again + 1} failed (${e.why})`, e);
+        await new Promise((r) => setTimeout(r, WAIT[again]));
+      }
+    }
+  } finally { done(); }
+}
+
+async function load(url, backend, kept) {
+  const t0 = performance.now(), download = (work) => work.catch((e) => { throw Object.assign(e, { why: 'download' }); });
+  // Once its start has failed, ONNX Runtime refuses every other one. Under another address it is a new copy that doesn't know.
+  const copy = copies++, ort = await download(import(`${ORT}ort.webgpu.min.mjs${copy ? `?${copy}` : ''}`));
   ort.env.wasm.wasmPaths = ORT;
   ort.env.wasm.numThreads = 1; // more would need cross-origin isolation headers
   ort.env.logLevel = 'error';
-  const [res, answers] = await Promise.all([fetch(url), fetch(url.replace(/onnx$/, 'json')).then((r) => (r.ok ? r.json() : null)).catch(() => null)]);
-  if (!res.ok) throw new Error(`eyelid model: HTTP ${res.status}`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
+  const [bytes, answers] = kept.files ??= await download(Promise.all([
+    fetch(url).then(async (r) => { if (!r.ok) throw new Error(`eyelid model: HTTP ${r.status}`); return new Uint8Array(await r.arrayBuffer()); }),
+    fetch(url.replace(/onnx$/, 'json')).then((r) => (r.ok ? r.json() : null)).catch(() => null)]));
   // Some browsers offer WebGPU on an emulated GPU, which is far slower than the CPU. Skip those, and time the rest:
   // a slow GPU has to beat the CPU to be used.
   const gpu = await navigator.gpu?.requestAdapter().catch(() => null);
@@ -108,13 +137,17 @@ export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null
     if (!(off < 0.03)) throw Object.assign(new Error(`wrong by ${off}`), { wrong: true }); // also when it is NaN
     return { ep, n, input, run, ms, off };
   };
-  let net = null, why, gpuWrong = false;
+  let net = null, error, gpuWrong = false;
   for (const ep of backend ? [backend] : [...(realGpu ? ['webgpu'] : []), 'wasm']) {
     if (net && net.ms < 500) break;
     try { const other = await tryOn(ep); if (!net || other.ms < net.ms) net = other; }
-    catch (e) { why = e; gpuWrong ||= !!e.wrong && ep === 'webgpu'; console.warn(`eyelids: ${ep} unavailable`, e); }
+    catch (e) {
+      // after the first one, the next only says that the runtime didn't start
+      if (!error || e.wrong) error = e;
+      gpuWrong ||= !!e.wrong && ep === 'webgpu'; console.warn(`eyelids: ${ep} unavailable`, e);
+    }
   }
-  if (!net) throw why;
+  if (!net) throw Object.assign(error, error.wrong && { why: 'wrong' });
   const { n, input, run } = net, plane = n * n;
   const alpha = feather(n), patch = canvas(n), px = patch.getContext('2d', { willReadFrequently: true });
   const loadMs = performance.now() - t0;

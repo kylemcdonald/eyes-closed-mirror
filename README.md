@@ -61,11 +61,17 @@ A missing face or a clipped eye prompts **Center your face**. A turned head
 prompts **Face the camera**. The camera frame and its landmarks stay local
 until the pose is suitable, and after that too unless `?api=true` is set. Then the editor receives one face crop.
 
-While the visitor gets into position, the feed stays frosted and the loading
-bar slowly approaches 30%. At capture the bar continues from its current
-position using the estimated edit time (4.8 seconds for GPT Image, 9.1 for
-MAI-Image). The Worker signals a fallback in the response headers so the bar
-can change pace without jumping. The first rendered edit completes the bar.
+While all that happens the feed stays frosted, and the bar moves so that it arrives when the mirror opens
+(`public/progress.js`). On a first visit most of the time is the download, so the bytes of the four big files are counted as
+they arrive. The rest is estimated from the log of an iPhone: start the models, find a face that holds still, close the eyes
+(4.8 s for GPT Image, 9.1 for MAI-Image; the Worker signals a fallback in the response headers). Late steps slow the bar
+down, it never goes back, and only the first picture with closed eyes completes it. What that picture doesn't need, the hand
+model, waits until it is there. `bench/loading.mjs` compares the bar with a straight line on slow connections and slow devices.
+
+ONNX Runtime can fail to start: it reserves 4 GB for a network that uses 86 MB, and Safari has no room for that after a few
+reloads. So it gets 256 MB, and if it still fails, three more attempts with a fresh copy, then one reload of the page. The
+mirror never opens with the plain video: the feed stays frosted and says "please reload the page" while the attempts go on.
+The log has the reason (`eyelids-failed`: memory, download, wrong answer, runtime). `bench/failures.mjs` makes it fail.
 
 ### Every frame
 
