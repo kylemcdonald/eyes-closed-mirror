@@ -68,8 +68,8 @@ they arrive. The rest is estimated from the log of an iPhone: start the models, 
 down, it never goes back, and only the first picture with closed eyes completes it. What that picture doesn't need, the hand
 model, waits until it is there. `bench/loading.mjs` compares the bar with a straight line on slow connections and slow devices.
 
-ONNX Runtime can fail to start: it reserves 4 GB for a network that uses 86 MB, and Safari has no room for that after a few
-reloads. So it gets 256 MB, and if it still fails, three more attempts with a fresh copy, then one reload of the page. The
+ONNX Runtime can fail to start: it sets 4 GB of address space aside for a network that uses 82 MB, and Safari has no room for
+that after a few reloads. So its limit is 128 MB, and if it still fails, three more attempts with a fresh copy, then one reload of the page. The
 mirror never opens with the plain video: the feed stays frosted and says "please reload the page" while the attempts go on.
 The log has the reason (`eyelids-failed`: memory, download, wrong answer, runtime). `bench/failures.mjs` makes it fail.
 

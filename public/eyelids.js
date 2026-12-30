@@ -80,9 +80,11 @@ export function drawing(n) {
   return x;
 }
 
-// ONNX Runtime reserves 4 GB for its memory, however small the network: this one uses 86 MB. Safari keeps such a reservation
-// for a while after the page is gone, so after a few reloads there is no room for another one ("Out of memory"). Ask for less.
-const PAGES = 256 * 16; // 256 MB
+// ONNX Runtime lets its memory grow to 4 GB, however small the network. Safari sets that much of its address space aside from
+// the start, and keeps it for a while after the page is gone, so after a few reloads there is no room for another one ("Out of
+// memory"). This network grows to 82 MB, whatever the photo and the number of tries. It still runs with a limit of 80, not
+// with 72: then it doesn't start. A larger network needs a higher limit.
+const PAGES = 128 * 16; // 128 MB
 function reserveLess() {
   const { Memory } = WebAssembly;
   WebAssembly.Memory = function (d) { return new Memory(d.shared && d.maximum > PAGES ? { ...d, maximum: PAGES } : d); };
