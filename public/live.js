@@ -30,6 +30,40 @@ void main() {
 const ZOOM = 1.2;
 const HOLD = 1500; // ms to go on where the eyes last were once the face is lost. The effect fades out at the end
 
+// Flicker. The face model's points tremble by half a percent of the distance between the eyes, and the network draws a
+// slightly different lid for every slightly different crop: that is most of the flicker, camera noise is the rest. So the
+// crop glides after the face instead of jumping with it. The lid still lands in the right place, because it goes back with
+// the same matrix it was cut out with; the eye is only a little off the middle of the patch.
+const CORNERS = [33, 133, 263, 362], GLIDE = 0.05, LOOSE = 0.05; // share of the way per 1/30 s at rest; how far off (in eye distances) it may be
+function glide(was, lm, W, H, dt) {
+  const to = CORNERS.map((i) => [lm[i].x * W, lm[i].y * H]);
+  if (!was) return to;
+  const dist = Math.hypot(to[0][0] - to[2][0], to[0][1] - to[2][1]), off = Math.max(...to.map((p, i) => Math.hypot(p[0] - was[i][0], p[1] - was[i][1]))) / dist;
+  if (off > 0.5) return to; // somebody else
+  const k = 1 - (1 - Math.min(1, GLIDE + (off / LOOSE) ** 2)) ** Math.min(4, dt / 33);
+  return to.map((p, i) => [was[i][0] + k * (p[0] - was[i][0]), was[i][1] + k * (p[1] - was[i][1])]);
+}
+// Then blend each lid with the last one, wherever the camera shows the same as before. Where it changed (a finger, a turn of
+// the head), the new picture counts at once, so nothing trails behind.
+const KEEP = 0.85, CELL = 4;
+function steady(was, r) {
+  const n = r.n, w = n / CELL, h = 2 * w, mean = new Float32Array(w * h * 3), out = new Float32Array(n * n * 2 * 3);
+  for (let j = 0, i = 0; j < 2 * n; j++) for (let u = 0; u < n; u++, i += 4) {
+    const c = ((j / CELL | 0) * w + (u / CELL | 0)) * 3;
+    mean[c] += r.before[i]; mean[c + 1] += r.before[i + 1]; mean[c + 2] += r.before[i + 2];
+  }
+  const keep = new Float32Array(w * h);
+  if (was) for (let c = 0; c < keep.length; c++) {
+    let d = 0; for (let k = 0; k < 3; k++) d = Math.max(d, Math.abs(mean[c * 3 + k] - was.mean[c * 3 + k]) / CELL ** 2);
+    keep[c] = KEEP * Math.max(0, Math.min(1, 1 - (d - 4) / 10));
+  }
+  for (let j = 0, i = 0, o = 0; j < 2 * n; j++) for (let u = 0; u < n; u++, i += 4, o += 3) {
+    const k = keep[(j / CELL | 0) * w + (u / CELL | 0)];
+    for (let c = 0; c < 3; c++) r.after[i + c] = out[o + c] = k ? was.out[o + c] * k + r.after[i + c] * (1 - k) : r.after[i + c];
+  }
+  return { mean, out };
+}
+
 export function createLive(gl, compile, texture) {
   const prog = compile(VS, FS), vao = gl.createVertexArray(), before = texture(), after = texture();
   gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -40,16 +74,19 @@ export function createLive(gl, compile, texture) {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, n, 2 * n, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.generateMipmap(gl.TEXTURE_2D);
   };
-  const mats = new Float32Array(18); let now = null;
+  const mats = new Float32Array(18); let now = null, last = null;
   const me = {
-    ms: 0, sure: 1, seen: -1e9, lm: null, get ready() { return !!now; },
+    ms: 0, sure: 1, seen: -1e9, at: null, get ready() { return !!now; },
     // Close the eyes in this frame. `lm`: its landmarks, or null when the face was lost, as behind a hand: then where it last was.
     async see(gpu, frame, lm, t) {
-      if (lm) { me.lm = lm; me.seen = t; }
-      if (!me.lm || t - me.seen > HOLD) { now = null; return; }
+      const W = frame.width, H = frame.height;
+      if (lm) { me.at = glide(me.at, lm, W, H, t - me.seen); me.seen = t; }
+      if (!me.at || t - me.seen > HOLD) { now = me.at = last = null; return; }
       me.sure = Math.min(1, (HOLD - (t - me.seen)) / 400);
-      const t0 = performance.now(), W = frame.width, H = frame.height, ms = EYES.map((eye) => patchMatrix(me.lm, eye, W, H, 128, ZOOM));
+      const t0 = performance.now(), lm4 = []; CORNERS.forEach((i, k) => { lm4[i] = { x: me.at[k][0], y: me.at[k][1] }; });
+      const ms = EYES.map((eye) => patchMatrix(lm4, eye, 1, 1, 128, ZOOM));
       const r = await gpu.lids(frame, ms);
+      last = steady(last, r);
       me.ms += (performance.now() - t0 - me.ms) * (me.ms ? 0.1 : 1);
       now = { ...r, ms };
     },
