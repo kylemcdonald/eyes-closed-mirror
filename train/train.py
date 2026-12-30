@@ -120,11 +120,13 @@ def detail(v):
     return torch.cat(out, 1)
 
 
-def camera(a, b, soft_share=0.6, colored=0.12):
+def camera(a, b, soft_share=0.85, colored=0.2, sharper=0.3):
     """Make both look like they came through the same poor camera: exposure, color cast, softness, side light, noise.
-    The noise on the target is much weaker: the network should not learn to paint noise."""
+    Both get the very same noise. The network can't invent it, but it can leave the photo's own grain on the lid, which
+    otherwise looks smoothed over between grainy skin."""
     n, _, s, _ = a.shape; dev = a.device
-    gain = torch.exp(torch.randn(n, 3, 1, 1, device=dev) * 0.08) * torch.exp(torch.randn(n, 1, 1, 1, device=dev) * 0.22 - 0.05)
+    gain = torch.exp(torch.randn(n, 3, 1, 1, device=dev) * 0.08) * torch.exp(torch.randn(n, 1, 1, 1, device=dev) * 0.3 - 0.05)
+    gain = gain * torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.06, rnd(n, 0.04, 0.4, dev), 1.)  # hardly any light at all
     gamma = torch.exp(torch.randn(n, 1, 1, 1, device=dev) * 0.2)
     ramp = torch.linspace(-1, 1, s, device=dev)
     light = 1 + torch.randn(n, 1, 1, 1, device=dev) * 0.15 * ramp[None, None, None] + torch.randn(n, 1, 1, 1, device=dev) * 0.1 * ramp[None, None, :, None]
@@ -132,6 +134,10 @@ def camera(a, b, soft_share=0.6, colored=0.12):
     # now and then harsh light from one side, or colored light
     harsh = F.interpolate(torch.randn(n, 1, 3, 3, device=dev) * 0.5, size=(s, s), mode='bicubic', align_corners=True).exp()
     light = light * torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.25, harsh, 1.)
+    # the eye, or one end of it, in the shadow of the brow or the nose
+    at = lambda sd: torch.randn(n, 1, 1, 1, device=dev) * sd
+    dark = torch.exp(-((ramp[None, None, None] - at(0.45)) / rnd(n, 0.3, 0.9, dev)) ** 2 - ((ramp[None, None, :, None] - at(0.2)) / rnd(n, 0.25, 0.8, dev)) ** 2)
+    light = light * torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.3, 1 - rnd(n, 0.3, 0.85, dev) * dark, 1.)
     gain = gain * torch.where(torch.rand(n, 1, 1, 1, device=dev) < colored, torch.exp(torch.randn(n, 3, 1, 1, device=dev) * 0.6 - 0.3), 1.)
     # a room lit in one color, red more often than others: the other two channels are nearly dark, and noisy
     one = F.one_hot(torch.multinomial(torch.tensor([.55, .15, .3], device=dev).expand(n, 3), 1)[:, 0], 3).float()[..., None, None]
@@ -142,14 +148,21 @@ def camera(a, b, soft_share=0.6, colored=0.12):
         v = v / (1 + (v - 0.9).clamp(min=0))  # soft highlight clipping
         return (v + (v.mean(1, keepdim=True) - v) * grey).clamp(0, 1)
     a, b = tone(a), tone(b)
-    # softness: scale down and up again, with a different factor for each half of the batch
-    for part in torch.arange(n, device=dev).chunk(4):
+    # a hazy lens, a flat screen-lit face, a camera that brightens the dark: less contrast
+    flat = torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.65, rnd(n, 0.35, 1, dev), 1.); lift = rnd(n, -0.08, 0.1, dev)
+    near = lambda v: F.interpolate(F.avg_pool2d(v, s // 3), size=(s, s), mode='bicubic', align_corners=False)
+    base = near(a); a, b = ((base + (v - base) * flat + lift * (1 - flat)).clamp(0, 1) for v in (a, b))
+    # Softness: scale down and up again. Real photos have about a third of the fine detail of the generated ones, some only a
+    # tenth, and an eye that is hard to make out must be closed too. The answer is a little sharper than the question.
+    for part in torch.randperm(n, device=dev).chunk(8):
         if torch.rand(()) < soft_share:
-            k = max(16, int(s * float(torch.empty(()).uniform_(0.35, 0.95) * min(1, 1.2 * 128 / s))))
-            soft = lambda v: F.interpolate(F.interpolate(v, size=(k, k), mode='area'), size=(s, s), mode='bicubic', align_corners=False).clamp(0, 1)
-            a[part], b[part] = soft(a[part]), soft(b[part])
-    noise = torch.randn_like(a) * rnd(n, -0.01, 0.035, dev).clamp(min=0)
-    return (a + noise).clamp(0, 1), b
+            k = 20 * (s / 20) ** float(torch.empty(()).uniform_(0, 0.97)); fine = k * (s / k) ** sharper
+            soft = lambda v, k: F.interpolate(F.interpolate(v, size=(round(k), round(k)), mode='bilinear', antialias=True), size=(s, s), mode='bicubic', align_corners=False).clamp(0, 1)
+            a[part], b[part] = soft(a[part], k), soft(b[part], fine)
+    noise = torch.randn_like(a); noise = torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.5, noise, noise.mean(1, keepdim=True) * 1.7)
+    coarse = F.avg_pool2d(F.pad(noise, (1, 1, 1, 1), mode='reflect'), 3, 1) * 2.2  # most cameras leave it in blots larger than a pixel
+    noise = torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.6, coarse, noise) * rnd(n, -0.015, 0.04, dev).clamp(min=0)
+    return (a + noise).clamp(0, 1), (b + noise).clamp(0, 1)
 
 
 def main():
@@ -158,7 +171,7 @@ def main():
     p.add_argument('--batch', type=int, default=64); p.add_argument('--lr', type=float, default=2e-4); p.add_argument('--gan', type=float, default=0.15)
     p.add_argument('--gan-start', type=float, default=0.25); p.add_argument('--minutes', type=float, default=1e9); p.add_argument('--check', type=int, default=1000)
     p.add_argument('--covers', type=float, default=0.5, help='share of patches with a hand or object in front')
-    p.add_argument('--shut', type=float, default=0.1, help='share of patches where the eye is closed already')
+    p.add_argument('--shut', type=float, default=0.06, help='share of patches where the eye is closed already')
     p.add_argument('--half', type=float, default=0.25, help='share of patches where the eye is on its way down')
     p.add_argument('--add', action='store_true', help='a network that adds to the photo, as before (model.py)')
     p.add_argument('--data', default='patches384.npz')
@@ -166,10 +179,10 @@ def main():
     p.add_argument('--low', type=float, default=3, help='weight of the same difference between blurred pictures, which does not')
     p.add_argument('--detail', type=float, default=0.12, help='weight of having as much fine detail as the real thing')
     p.add_argument('--match', type=float, default=1.0, help='weight of looking like the real thing to the critic, layer by layer')
-    p.add_argument('--soft', type=float, default=0.5); p.add_argument('--colored', type=float, default=0.2)
+    p.add_argument('--soft', type=float, default=0.85); p.add_argument('--sharper', type=float, default=0.3); p.add_argument('--colored', type=float, default=0.2)
     p.add_argument('--wide', type=float, default=1.0, help='show up to this much more of the face around the eye')
     p.add_argument('--hue', type=float, default=1.5, help='weight of the loss against patches of wrong color')
-    p.add_argument('--resume', help='start from the weights of this run')
+    p.add_argument('--resume', help='start from these weights: RUN/last.pt')
     a = p.parse_args()
     dev = 'cuda'; torch.manual_seed(0); torch.backends.cudnn.benchmark = True
     d = np.load(ROOT / a.data); person = d['who'] // 2
@@ -186,7 +199,7 @@ def main():
     import lpips
     percep = lpips.LPIPS(net='vgg', verbose=False).to(dev).eval().requires_grad_(False)
     net = EyelidNet(a.size, WIDTHS[a.size], blend=not a.add).to(dev).to(memory_format=torch.channels_last); 
-    if a.resume: net.load_state_dict(torch.load(ROOT / 'runs' / a.resume / 'model.pt', map_location=dev, weights_only=True)['ema'])
+    if a.resume: net.load_state_dict(torch.load(ROOT / 'runs' / a.resume, map_location=dev, weights_only=True)['ema'])
     ema = copy.deepcopy(net).eval().requires_grad_(False)
     critic = Critic().to(dev); covers = Covers(dev) if a.covers else None
     og = torch.optim.AdamW(net.parameters(), a.lr, betas=(0.9, 0.99), weight_decay=1e-3)
@@ -238,7 +251,7 @@ def main():
         x, y = crop(x.float() / 255, y.float() / 255, a.size, True, a.wide)
         x = torch.where(kind == 0, y, disguise(x))  # an eye that is already closed stays as it is
         x, y, _ = covers.lay(x, y, a.covers) if covers else (x, y, None)
-        x, y = camera(x, y, a.soft, a.colored)
+        x, y = camera(x, y, a.soft, a.colored, a.sharper)
         with torch.autocast(dev, torch.bfloat16):
             g = net(x.to(memory_format=torch.channels_last), *([] if a.add else [True]))
         if not a.add: g, gate = g
