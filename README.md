@@ -26,7 +26,7 @@ from, and `bench/modes.mjs` checks that nothing is uploaded.
 and no hand mask (`public/live.js`). It was trained with rendered hands in front of the eyes (`train/hands.py`) and leaves
 them alone. It runs in LiteRT.js next to the landmarks, needs WebGPU, and spares the visitor ONNX Runtime and the segmenter.
 `train/video.py` compares it with the mirror on recordings. If a hand hides so much that the face is lost, it stays where
-the eyes last were for 1.5 s. It does not flicker more than the normal page: the crop glides after the face instead of
+the eyes last were for 1.5 s. To keep the lids from flickering, the crop glides after the face instead of
 trembling with its landmarks, and each lid is blended with the last one where the camera picture stayed the same.
 
 **`?api=true`** uses an image-edit API instead, for demos on a slow device or connection: a photo is about 0.12 MB up and
