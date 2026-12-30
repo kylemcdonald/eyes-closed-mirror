@@ -61,7 +61,7 @@ The face tracker starts as the page loads. The photo then waits for the camera's
 | Eyes large enough | over 40 px between the outer corners, always | Move closer |
 | Room around the eyes, in distances between the outer corners (d) | 0.3 d to the edge of the picture, 0.15 d to the edge of the screen | Center your face |
 | Face towards the camera: nose along the eye line, depth across the eyes and from forehead to chin | about 20° | Face the camera |
-| No hand in front of the eyes or brows, once the hand mask runs | 5% | Show both eyes |
+| No hand in front of the eyes or brows (a photo waits up to 1.5 s for the hand mask to start) | 5% | Show both eyes |
 | Head still, over 120 ms | 0.7 d per second | Hold still |
 
 Of the frames that pass, the one with the sharpest eyes becomes the photo. As long as the network is still downloading, a

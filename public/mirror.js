@@ -79,7 +79,7 @@ async function loadModels() {
   if (!gpu && !occ.seg && settings.occlusion) {
     try { occ.seg = await createSegmenter(); } catch (e) { trace?.note('segmenter-error'); console.warn('occlusion segmenter unavailable', e); }
   }
-  occ.loading = false;
+  occ.loading = false; occ.none = !gpu && !occ.seg;
 }
 let drops = 0;
 function dropGpu(e) {
@@ -109,17 +109,18 @@ async function findFace(t) {
   return gpu.trusted && own ? { ...result, faceLandmarks: [own] } : result;
 }
 // A browser can get a shader wrong and not say so. WebGPU takes over once it puts the landmarks where MediaPipe does, and
-// finds skin on that face and something else around it.
+// finds skin on that face, or a hand in front of it, and something else around it.
 async function agrees(lm, own) {
   if (++gpu.tries > 60) throw new Error('its results differ from MediaPipe');
   if (!own || stableDrift(lm, own) > 0.05) return false;
   if (LIVE) return true;
   const [tight, wide] = await (await gpu.masks(frameSource, eyeBand(bandOf(lm)).crops)).read();
-  const skin = [1, 4, 5, 50, 280, 151].filter((i) => { // nose, cheeks, forehead
-    const u = Math.floor((lm[i].x * W - tight.x) / tight.s * OCC_N), v = Math.floor((lm[i].y * H - tight.y) / tight.s * OCC_N);
-    return tight.live[v * OCC_N + u] < 128;
-  });
-  return skin.length > 2 && (!wide || [0, OCC_N - 1, OCC_N * (OCC_N - 1), OCC_N * OCC_N - 1].some((i) => wide.live[i] > 128));
+  let skin = 0, hand = 0;
+  for (const i of [1, 4, 5, 50, 280, 151]) { // nose, cheeks, forehead
+    const u = Math.floor((lm[i].x * W - tight.x) / tight.s * OCC_N), v = Math.floor((lm[i].y * H - tight.y) / tight.s * OCC_N), at = v * OCC_N + u;
+    if (tight.live[at] < 128) skin++; else if (tight.body[at] > 128) hand++;
+  }
+  return skin > 0 && skin + hand > 2 && (!wide || [0, OCC_N - 1, OCC_N * (OCC_N - 1), OCC_N * OCC_N - 1].some((i) => wide.live[i] > 128 && (skin > 2 || wide.body[i] < 128)));
 }
 // Landmarks in a still, from the model that follows the live face: each has its own habits, and they should cancel out.
 async function measure(image, lm) {
@@ -753,7 +754,7 @@ const OCC_N = 256;
 const occ = {
   seg: null, // MediaPipe's segmenter, when WebGPU isn't doing it
   get ready() { return !!(gpu?.trusted || this.seg); },
-  loading: false, on: false, rect: new Float32Array([0, 0, 1, 1]), frac: 0, ms: 0, last: 0,
+  loading: false, none: false, on: false, rect: new Float32Array([0, 0, 1, 1]), frac: 0, ms: 0, last: 0,
   tight: +(params.get('occcrop') ?? 1.6), wide: +(params.get('occwide') ?? 3.2), // crop sizes; wide 0 = off
   lo: 0.25, hi: 0.6, // where the mask's edge sits (smoothstep on 1 - face skin)
   layers: {},        // tight / wide: the segmentation of each crop
@@ -1355,11 +1356,15 @@ function update(result, t) {
 }
 
 // Is this frame good enough for the photo, or is there a better one? After the hand mask, which belongs to the same frame.
+let handsBy; // until when a photo waits for the hand mask
 function considerPhoto(result, t) {
   const lm = !dropped(t) && result?.faceLandmarks?.[0];
   if (!lm || (state.phase !== 'idle' && state.phase !== 'watching')) return;
   if (!settings.auto) { state.phase = 'idle'; return; }
-  const first = !state.revealed, hand = occ.on ? occ.frac : 0, blink = eyesClosedScore(result) ?? 0;
+  // The hand mask starts at about the time of the first photo. Give it a moment, but don't make anybody wait for it.
+  if (photoWorks && exposure.settled) handsBy ??= performance.now() + 1500;
+  const coming = settings.occlusion && !occ.on && !occ.none && !(performance.now() > handsBy);
+  const first = !state.revealed, hand = occ.on ? occ.frac : coming ? null : 0, blink = eyesClosedScore(result) ?? 0;
   state.phase = 'watching'; kept.now = result;
   const { hint, take } = guard.look({ lm, w: W, h: H, viewW: canvas.clientWidth || W, viewH: canvas.clientHeight || H, pose: faceMetrics(lm), t,
     sharp: () => sharpness(frameSource, lm, W, H), hold: first ? HOLD.first : HOLD.later, hand,

@@ -64,6 +64,15 @@ test('a hand in front of an eye is never the better photo, however sharp its edg
   assert.equal(always.kept, 20);
 });
 
+test('as long as nobody knows about hands there is no photo, and none of a hand once it is known', () => {
+  const r = visit((k) => ({ sharp: k < 20 ? 90 : 10, hand: k < 20 ? null : k < 50 ? 0.4 : 0 }));
+  assert.ok(r.kept >= 50 && r.at > 50, JSON.stringify(r)); assert.deepEqual(r.hints, ['Show both eyes']);
+  const calm = visit((k) => ({ sharp: k === 15 ? 20 : 10, hand: k < 20 ? null : 0 })); // no hand: no time lost, and the sharpest frame of just now
+  assert.deepEqual(calm, { kept: 15, at: 20, hints: [] });
+  const stays = visit((k) => ({ hand: k < 100 ? null : 0.4 })); // and nobody gets stuck
+  assert.ok(stays.at > 100 && stays.at <= 146, JSON.stringify(stays));
+});
+
 test('somebody else starts from the beginning', () => {
   const r = visit((k) => (k < 6 ? { sharp: 50 } : k < 40 ? null : {}));
   assert.ok(r.kept >= 40, JSON.stringify(r));

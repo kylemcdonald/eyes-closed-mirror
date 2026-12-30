@@ -14,6 +14,7 @@ const HAND = 0.05;           // share of the eyes and brows behind a hand
 export const HOLD = { first: 250, later: 700 }; // ms that all of it has to last
 const WINDOW = 120;          // ms over which the speed is measured: the landmarks tremble from frame to frame
 const PATIENCE = 3000;       // ms with both eyes in the picture, then the best frame so far has to do
+const SETTLE = 1500;         // of them, what is left once a hand turns out to be in front
 const SLOW = 500;            // ms before "hold still" or "center your face" shows because of what is only wanted
 const CENTER = 'Center your face', FACE = 'Face the camera', EYES = 'Show both eyes', STILL = 'Hold still';
 const N = 48;                // size of an eye when its sharpness is measured
@@ -59,10 +60,10 @@ export function steps(d, w, h) {
 export class PhotoGuard {
   // `keep()`: put this frame aside, it is the best one so far.
   constructor(keep = () => {}) { this.keep = keep; this.reset(); }
-  reset() { this.path = []; this.good = this.spent = 0; this.last = -1e9; this.best = null; this.wait = { why: '', since: 0 }; this.speed = 0; }
+  reset() { this.path = []; this.good = this.spent = 0; this.blind = false; this.last = -1e9; this.best = null; this.wait = { why: '', since: 0 }; this.speed = 0; }
 
   // One frame with a face. `pose`: capturePose() of it. `sharp()`: how sharp the eyes are. `blocked`: another reason against
-  // a photo. `hand`: how much of the eyes and brows is behind one, 0..1. Returns
+  // a photo. `hand`: how much of the eyes and brows is behind one, 0..1, or null as long as nobody knows, but will soon. Returns
   // why this frame isn't good (''), the `hint` for the visitor, and whether to `take` the best one now.
   look({ lm, w, h, viewW, viewH, pose, sharp, hold = HOLD.first, blocked = '', hand = 0, t }) {
     if (t - this.last > 500) this.reset();
@@ -71,14 +72,19 @@ export class PhotoGuard {
     const never = !pose.framed ? CENTER : iod <= 40 ? 'Move closer' : blocked;
     if (never) { this.good = 0; return { ...this.say(never, t, 0), take: false }; }
     this.spent += passed;
+    // Frames from before the hands were known may have one in front of the eyes. If there is one now, or if the best frame is
+    // older than it takes to lower a hand, look again, and leave the visitor the time to take it away.
+    if (this.blind && hand !== null && (hand > HAND || t - (this.best?.t ?? t) > 500)) this.best = null;
+    if (this.blind && hand > HAND) this.spent = Math.min(this.spent, PATIENCE - SETTLE);
+    this.blind = hand === null;
     const tight = room < ROOM || seen < SEEN, why = tight ? CENTER : !pose.facing ? FACE : hand > HAND ? EYES : speed > SPEED ? STILL : '';
     // A good frame is better than any other. Among the others it counts how much is wrong, more than how sharp they are.
     const over = (v, limit) => Math.max(0, v / limit - 1), good = !why;
     const score = sharp() / (1 + over(speed, SPEED) + 3 * over(pose.turn, 1) + (hand > HAND ? 2 + 20 * hand : 0) + (tight ? 2 : 0));
     const known = this.path.length > 2; // whether the head moves, which one or two frames can't tell
-    if (known && (!this.best || good > this.best.good || (good === this.best.good && score > this.best.score))) { this.best = { good, score, why }; this.keep(); }
+    if (known && (!this.best || good > this.best.good || (good === this.best.good && score > this.best.score))) { this.best = { good, score, why, t }; this.keep(); }
     this.good = good ? this.good || t : 0;
-    return { ...this.say(why, t, why === FACE ? 0 : SLOW), take: (good && t - this.good >= hold) || this.spent >= PATIENCE };
+    return { ...this.say(why, t, why === FACE ? 0 : SLOW), take: !this.blind && ((good && t - this.good >= hold) || this.spent >= PATIENCE) };
   }
   // A hint that comes and goes with every tremble helps nobody.
   say(why, t, delay) {
