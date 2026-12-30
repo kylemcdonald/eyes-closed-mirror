@@ -7,7 +7,7 @@
 //    FaceSubstitution clone trick: out = src + blur(live) - blur(src), with both blurs masked to the mesh.
 // 5. Occlusion: a segmenter labels the face skin; the eyes are drawn only there, so anything in front stays on top.
 // A camera frame is drawn once everything about it is known, from that same frame. It may be late, but never out of step.
-import { createLandmarker, createSegmenter, capturePose, captureHint, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, eyesClosedScore, eyesShut, stableDrift, faceTriangles, bridgePlane, faceNormal, projectLids, EYE_BANDS } from './face.js';
+import { createLandmarker, createSegmenter, drawSquare, cutFault, capturePose, captureHint, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, eyesClosedScore, eyesShut, stableDrift, faceTriangles, bridgePlane, faceNormal, projectLids, EYE_BANDS } from './face.js';
 import { createGpuModels } from './gpu.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { createLive } from './live.js';
@@ -779,7 +779,7 @@ function segmentCrop({ x, y, s }, i) {
   });
   L.ctx ??= L.canvas.getContext('2d', { alpha: false });
   L.ctx.fillStyle = '#808080'; L.ctx.fillRect(0, 0, OCC_N, OCC_N);
-  L.ctx.drawImage(frameSource, x, y, s, s, 0, 0, OCC_N, OCC_N);
+  drawSquare(L.ctx, frameSource, x, y, s, OCC_N);
   const r = occ.seg.segment(L.canvas), get = (c) => r.confidenceMasks[c].getAsFloat32Array();
   const body = get(SEG_BODY_SKIN), clothes = get(SEG_CLOTHES), face = get(SEG_FACE_SKIN);
   for (let i = 0; i < L.live.length; i++) { L.body[i] = 255 * Math.min(1, body[i] + clothes[i]); L.live[i] = 255 * Math.max(0, Math.min(1, 1 - face[i])); }
@@ -1012,8 +1012,15 @@ function faceCrop(lm) {
 function cropCanvas(src, crop) {
   const N = 1024, c = document.createElement('canvas'); c.width = c.height = N;
   const ctx = c.getContext('2d'); ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, N, N);
-  ctx.drawImage(src, crop.x, crop.y, crop.s, crop.s, 0, 0, N, N);
+  drawSquare(ctx, src, crop.x, crop.y, crop.s, N);
   return c;
+}
+// Where the face is in the photo itself, whatever happened on the way from the camera frame. `lm`: where it should be.
+// `state.moved`: how far apart the two are, in distances between the eyes.
+function photoLandmarks(photo, lm) {
+  const own = imageLM.detect(photo).faceLandmarks?.[0], off = own ? stableDrift(lm, own) : null;
+  state.moved = off;
+  return off != null && off < 0.5 ? own : lm; // further away it is somebody else
 }
 const cropLandmarks = (lm, crop) => lm.map((p) => ({ x: (p.x * W - crop.x) / crop.s, y: (p.y * H - crop.y) / crop.s, z: p.z * W / crop.s }));
 
@@ -1056,10 +1063,12 @@ async function localEdit(cropC, cropLm, ticket) {
   const [right, left] = (shut ?? [0, 0]).map((v) => Math.round(v * 100));
   if (params.has('stages') || LOOK) state.stages = { photo: cropC, lm: cropLm, edit: closed, shut, tries, ms, backend: net.backend }; // bench/stages.js, look.js
   console.info(`eyes closed on this device in ${Math.round(ms)} ms (${net.backend}), ${tries} tries: right ${right}%, left ${left}%`);
-  trace?.note('eyelids', { gpu: net.backend === 'webgpu', wrong: net.gpuWrong, off: Math.round(net.off * 1000), tries, took: Math.round(ms), right, left }, ticket);
+  trace?.note('eyelids', { gpu: net.backend === 'webgpu', wrong: net.gpuWrong, off: Math.round(net.off * 1000), tries, took: Math.round(ms), right, left,
+    drift: state.moved == null ? undefined : Math.round(state.moved * 1000) }, ticket);
   if (SAFARI && params.has('test') && !demo) setTimeout(async () => {
     const off = await net.compare().catch((e) => { console.warn('eyelids on the GPU', e); return e.wrong ? 8 : 9; });
     trace?.note('eyelids', { gpu: true, off: Math.round(off * 1000) }, ticket);
+    trace?.note('look', { part: 'cut', off: Math.round(cutFault() * 1000) }, ticket);
   }, 4000);
   return { blob: await new Promise((res) => closed.toBlob(res, 'image/jpeg', 0.95)), apiMs: Math.round(ms), model: 'local', shut: shut && Math.min(...shut) };
 }
@@ -1119,7 +1128,7 @@ async function capture(result, cause = 'manual') {
   const crop = faceCrop(lm);
   const c = cropCanvas(frameSource, crop);
   // The cached demo output is an edit of the whole test image, so it is compared with that image.
-  const photo = demo && API ? { image: demoImg, lm: imageLM.detect(demoImg).faceLandmarks[0] } : { image: c, lm: cropLandmarks(lm, crop) };
+  const photo = demo && API ? { image: demoImg, lm: imageLM.detect(demoImg).faceLandmarks[0] } : { image: c, lm: photoLandmarks(c, cropLandmarks(lm, crop)) };
   state.phase = 'generating'; state.message = API ? `sending to ${settings.model}…` : 'closing the eyes on this device…';
   const t0 = performance.now();
   try {

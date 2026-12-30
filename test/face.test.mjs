@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { STABLE, EYE_L, EYE_R, EYE_BANDS, faceNormal, projectLids, bridgePlane, capturePose, captureHint } from '../public/face.js';
+import { drawSquare, STABLE, EYE_L, EYE_R, EYE_BANDS, faceNormal, projectLids, bridgePlane, capturePose, captureHint } from '../public/face.js';
 
 // A level face in a 1000 × 500 camera image. As in the detector, z uses
 // units of image width even for a non-square input.
@@ -138,4 +138,14 @@ test('only a narrowing far eye widens the bridge during a detector dropout', () 
   seen[2 * STABLE.indexOf(263)] += 25;
   assert.ok(clip(132, 0) < lost);
   assert.equal(clip(700, 0), initial);
+});
+
+test('a square that sticks out of the picture only asks for pixels that exist, and puts them in the same place', () => {
+  const img = { width: 720, height: 1280 }, calls = [], ctx = { drawImage: (i, ...a) => calls.push(a) };
+  drawSquare(ctx, img, -120, 140, 960, 480); // twice as large as drawn, 120 px over both sides
+  assert.deepEqual(calls.pop(), [0, 140, 720, 960, 60, 0, 360, 480]);
+  drawSquare(ctx, img, 100, 200, 400, 400); // inside: as it is
+  assert.deepEqual(calls.pop(), [100, 200, 400, 400, 0, 0, 400, 400]);
+  drawSquare(ctx, img, 800, 0, 100, 256); // nothing of it is in the picture
+  assert.equal(calls.length, 0);
 });

@@ -1,12 +1,12 @@
 // ?test=1&look=1: each step of closing the eyes, live, side by side for both eyes, to find the one that leaves a piece open.
 // No picture leaves the device. The share of each half of each eye that is covered goes to the logs as plain percentages.
 // mirror.js hands over its insides, and loads this file only when asked.
-import { createSegmenter, SEG_FACE_SKIN } from './face.js';
+import { createSegmenter, drawSquare, SEG_FACE_SKIN } from './face.js';
 
 // The lids from the outer corner to the inner one: the subject's left eye, then the right.
 const LIDS = [{ name: 'left', up: [263, 466, 388, 387, 386, 385, 384, 398, 362], lo: [263, 249, 390, 373, 374, 380, 381, 382, 362] },
   { name: 'right', up: [33, 246, 161, 160, 159, 158, 157, 173, 133], lo: [33, 7, 163, 144, 145, 153, 154, 155, 133] }];
-const STEPS = ['1  Camera', '2  Photo, eyes closed', '3  Laid over your face', '4  White = closed eye used', '5  Result'];
+const STEPS = ['1  Camera', '2  Photo', '3  Photo, eyes closed', '4  Laid over your face', '5  White = closed eye used', '6  Result'];
 
 export function createLook(m) {
   const box = document.createElement('div'), view = document.createElement('canvas'), text = document.createElement('div'), bar = document.createElement('div');
@@ -42,7 +42,7 @@ export function createLook(m) {
     const { W, H, frameSource, lastResult, displayed } = m.now(), lm = lastResult?.faceLandmarks?.[0], s = m.state.stages;
     if (!lm || !s || m.state.phase !== 'ready' || !displayed.active) return false;
     if (frame.width !== W || frame.height !== H) { frame.width = W; frame.height = H; }
-    const w = Math.min(innerWidth - 12, 460) / 2 - 2, h = Math.min(w * 0.5, innerHeight * 0.095), px = Math.min(3, devicePixelRatio);
+    const w = Math.min(innerWidth - 12, 460) / 2 - 2, h = Math.min(w * 0.5, innerHeight * 0.082), px = Math.min(3, devicePixelRatio);
     view.width = (2 * w + 4) * px; view.height = STEPS.length * (h + 2) * px; view.style.width = `${2 * w + 4}px`; const c = view.getContext('2d'); c.scale(px, px);
     // `points`: the landmarks in `img`. In a mirror the left eye is on the left.
     const row = (i, img, points, iw, ih) => LIDS.forEach((eye, e) => {
@@ -50,14 +50,14 @@ export function createLook(m) {
       c.save(); c.translate(col * (w + 4) + w / 2, i * (h + 2) + h / 2); if (m.settings.mirror) c.scale(-1, 1);
       c.drawImage(img, x - len / 2, y - len * h / w / 2, len, len * h / w, -w / 2, -h / 2, w, h); c.restore();
     });
-    row(0, frameSource, lm, W, H); row(1, s.edit, s.lm, s.edit.width, s.edit.height);
-    layer(11, true, W, H); row(2, frame, lm, W, H);
-    layer(9, true, W, H); row(3, frame, lm, W, H); const used = shares(lm, W, H);
+    row(0, frameSource, lm, W, H); row(1, s.photo, s.lm, s.photo.width, s.photo.height); row(2, s.edit, s.lm, s.edit.width, s.edit.height);
+    layer(11, true, W, H); row(3, frame, lm, W, H);
+    layer(9, true, W, H); row(4, frame, lm, W, H); const used = shares(lm, W, H);
     const off = m.occ.off; m.occ.off = true; layer(9, true, W, H); const mesh = shares(lm, W, H); m.occ.off = off;
-    layer(0, true, W, H); row(4, frame, lm, W, H); m.composite(0, displayed.active);
+    layer(0, true, W, H); row(5, frame, lm, W, H); m.composite(0, displayed.active);
     const tight = m.occ.layers.tight;
     last = { lm, W, H, used, mesh, tight, mask: m.occ.on && tight ? layerShares(lm, W, H, tight, tight.live) : null };
-    if (tight) { const n = 256; last.crop = Object.assign(document.createElement('canvas'), { width: n, height: n }); const g = last.crop.getContext('2d', { alpha: false }); g.fillStyle = '#808080'; g.fillRect(0, 0, n, n); g.drawImage(frameSource, tight.x, tight.y, tight.s, tight.s, 0, 0, n, n); }
+    if (tight) { const n = 256; last.crop = Object.assign(document.createElement('canvas'), { width: n, height: n }); const g = last.crop.getContext('2d', { alpha: false }); g.fillStyle = '#808080'; g.fillRect(0, 0, n, n); drawSquare(g, frameSource, tight.x, tight.y, tight.s, n); }
     c.font = '600 12px system-ui'; c.textAlign = 'center'; c.lineWidth = 3; c.lineJoin = 'round'; c.strokeStyle = '#000'; c.fillStyle = '#fff';
     STEPS.forEach((t, i) => { c.strokeText(t, w + 2, i * (h + 2) + 13); c.fillText(t, w + 2, i * (h + 2) + 13); });
     text.textContent = `Closed eye used: left ${used[0][0]}% outside, ${used[0][1]}% at the nose. Right ${used[1][0]}%, ${used[1][1]}%.`;

@@ -126,6 +126,23 @@ export function captureHint(pose) {
   return '';
 }
 
+// Draw a square of a picture onto all of an N x N canvas. The square may stick out of the picture, as around a face close to
+// the camera. Only ask for pixels that exist: Safari has a history of placing the rest wrong
+// (https://bugs.webkit.org/show_bug.cgi?id=116991), and a photo that shifts leaves its landmarks behind.
+export function drawSquare(ctx, img, x, y, s, N) {
+  const k = N / s, x0 = Math.max(0, x), y0 = Math.max(0, y), w = Math.min(img.width, x + s) - x0, h = Math.min(img.height, y + s) - y0;
+  if (w > 0 && h > 0) ctx.drawImage(img, x0, y0, w, h, (x0 - x) * k, (y0 - y) * k, w * k, h * k);
+}
+// For ?test=1: how far this browser moves a picture when the square does stick out, as a share of the square. 0 = it doesn't.
+export function cutFault() {
+  const c = document.createElement('canvas'), o = document.createElement('canvas'), x = c.getContext('2d', { alpha: false, willReadFrequently: true }), y = o.getContext('2d');
+  c.width = 720; c.height = 1280; o.width = o.height = 256; x.fillStyle = '#fff'; x.fillRect(340, 580, 80, 80);
+  y.fillRect(0, 0, 256, 256); y.drawImage(c, -120, 140, 960, 960, 0, 0, 256, 256);
+  const d = y.getImageData(0, 0, 256, 256).data; let u = 0, v = 0, n = 0;
+  for (let i = 0; i < 65536; i++) if (d[i * 4] > 128) { u += i % 256 + 0.5; v += (i >> 8) + 0.5; n++; }
+  return n ? Math.hypot(u / n / 256 - 500 / 960, v / n / 256 - 480 / 960) : 9;
+}
+
 export function blendshape(result, name) {
   const cats = result?.faceBlendshapes?.[0]?.categories;
   return cats?.find((c) => c.categoryName === name)?.score ?? null;

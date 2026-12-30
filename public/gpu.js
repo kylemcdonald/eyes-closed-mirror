@@ -2,7 +2,7 @@
 // LiteRT.js. The page stays free while the GPU works, and mirror.js holds the camera frame back until its answers are in.
 // Where this can't load, or stops working, mirror.js goes back to MediaPipe (face.js).
 import { drawing } from './eyelids.js';
-import { MODEL, SEG_MODEL, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES } from './face.js';
+import { MODEL, SEG_MODEL, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, drawSquare } from './face.js';
 
 const LITERT = 'https://cdn.jsdelivr.net/npm/@litertjs/core@2.6.0';
 const N = 256; // both models look at 256x256 pictures
@@ -203,7 +203,7 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers) {
     const outs = await Promise.all(rects.map(({ x, y, s }, i) => {
       const { ctx } = crops[i];
       ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, N, N);
-      ctx.drawImage(frame, x, y, s, s, 0, 0, N, N);
+      drawSquare(ctx, frame, x, y, s, N);
       return crops[i].run();
     }));
     const encoder = device.createCommandEncoder();
