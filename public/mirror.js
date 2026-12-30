@@ -1053,6 +1053,7 @@ async function localEdit(cropC, cropLm, ticket) {
   const net = await loadEyelids();
   const { canvas: closed, shut, tries, ms } = await net.close(cropC, cropLm, (c) => eyesShut(imageLM.detect(c)));
   const [right, left] = (shut ?? [0, 0]).map((v) => Math.round(v * 100));
+  if (params.has('stages')) state.stages = { photo: cropC, lm: cropLm, edit: closed, shut, tries, ms, backend: net.backend }; // bench/stages.js
   console.info(`eyes closed on this device in ${Math.round(ms)} ms (${net.backend}), ${tries} tries: right ${right}%, left ${left}%`);
   trace?.note('eyelids', { gpu: net.backend === 'webgpu', wrong: net.gpuWrong, off: Math.round(net.off * 1000), tries, took: Math.round(ms), right, left }, ticket);
   if (SAFARI && params.has('test') && !demo) setTimeout(async () => {
@@ -1680,6 +1681,8 @@ function showError(msg) {
         live: () => ({ W, H, fps, trackMs, trackLast, lastResult, frameSource, warpCount, models: gpu?.trusted ? 'WebGPU' : 'MediaPipe' }),
       });
     }
+    if (params.has('stages')) import('/bench/stages.js').then((m) => m.createStages({ state, settings, tracker, occ, depth, STABLE, composite, idle,
+      now: () => ({ W, H, gl, canvas, frameSource, lastResult, displayed, pts: lastPts && projected, models: gpu?.trusted ? 'WebGPU' : 'MediaPipe' }) })).catch(() => {}); // only on the development server
     if (!bench) requestAnimationFrame(loop);  // the camera is on screen (frosted) from here
     setupUI().catch((e) => console.error('ui', e));
     await trackerReady;
