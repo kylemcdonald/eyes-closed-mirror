@@ -11,6 +11,7 @@ import { createLandmarker, createSegmenter, drawSquare, cutFault, capturePose, c
 import { createGpuModels } from './gpu.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { createLive } from './live.js';
+import { Progress, TIMES, course, countDownloads } from './progress.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
 const phone = matchMedia('(pointer: coarse)').matches;
@@ -49,6 +50,9 @@ const settings = {
 const LIVE = params.get('live') === '1' && !API && settings.gpu;
 const LOOK = params.has('test') && params.has('look') && !LIVE; // look.js: every step of the eyes, on this device
 let live = null;
+const EDIT_MS = { 'gpt-image-2.6-flare@low-816': 4800, 'mai-image-2.7-flash': 9100 };
+const progress = new Progress({ network: !API && !LIVE, photo: API ? EDIT_MS[settings.model] ?? 6000 : TIMES.photo });
+countDownloads(progress);
 // Start the tracker while the intro is visible or the camera is opening.
 // A detector result from the actual snapshot is required before capture.
 let imageLM = null, videoLM = null;
@@ -1024,31 +1028,35 @@ function photoLandmarks(photo, lm) {
 }
 const cropLandmarks = (lm, crop) => lm.map((p) => ({ x: (p.x * W - crop.x) / crop.s, y: (p.y * H - crop.y) / crop.s, z: p.z * W / crop.s }));
 
-// Animate the dark part of the page on the compositor, even while the
-// tracker is starting up. Each new stage takes over at the visible position.
-const EDIT_MS = { local: 300, 'gpt-image-2.6-flare@low-816': 4800, 'mai-image-2.7-flash': 9100 };
+// The loading bar: the dark part of the page shrinks as the time runs out that progress.js expects. It is animated on the
+// compositor, so it moves on while the page is busy starting the models. With every bit of news it takes a new course from
+// where it is.
 const bar = {
-  el: $('#bar'),
-  play(steps) {
-    if (state.revealed || bench) return;
-    const dark = this.anim ? new DOMMatrix(getComputedStyle(this.el).transform).a : 1;
-    const duration = steps.at(-1)[0];
-    this.anim?.cancel();
-    const frames = steps.map(([ms, progress]) => ({
-      offset: ms / duration, transform: `scaleX(${dark * (1 - progress)})`,
-    }));
-    this.anim = this.el.animate(frames, { duration, fill: 'forwards' });
+  el: $('#bar'), on: false,
+  // `steer(dark)`: [ms from now, how much of the dark part is gone by then], for the part of the page that is still dark.
+  // Only at a frame is it known where the bar is, and it goes on from that very moment. Otherwise it would lose a little
+  // time with every change of course, or twitch back after the page was busy.
+  play(steer) {
+    cancelAnimationFrame(this.next);
+    this.next = requestAnimationFrame(() => {
+      const dark = this.anim ? new DOMMatrix(getComputedStyle(this.el).transform).a : 1;
+      const steps = steer(dark), duration = steps.at(-1)[0];
+      const frames = steps.map(([ms, progress]) => ({ offset: ms / duration, transform: `scaleX(${dark * (1 - progress)})` }));
+      this.anim?.cancel();
+      this.anim = this.el.animate(frames, { duration, fill: 'forwards' });
+      this.anim.startTime = document.timeline.currentTime;
+    });
   },
-  wait() {
-    // Slowly approach 30% while waiting for a usable face.
-    this.play([0, 1, 2, 4, 8, 16, 32, 64, 128, 256].map(s => [s * 1000, 0.3 * s / (s + 9)]));
+  // It starts with the first picture of the camera. Before that the page is black, and so is the bar.
+  start() {
+    if (bench || state.revealed) return;
+    this.on = true; this.follow();
+    const timer = setInterval(() => { if (this.on && progress.downloading) this.follow(); else clearInterval(timer); }, 250);
   },
-  edit(model) {
-    const ms = EDIT_MS[model] ?? 6000;
-    // Leave room for a slow response. Only the actual reveal finishes the bar.
-    this.play([[0, 0], [0.8 * ms, 0.8], [ms, 0.93], [1.5 * ms, 0.97], [3 * ms, 0.99]]);
-  },
-  finish() { this.play([[0, 0], [220, 1]]); },
+  follow() { if (this.on) this.play(() => course(...progress.remaining(performance.now()))); },
+  step(name) { progress.step(name, performance.now()); this.follow(); },
+  ready(name) { progress.ready(name, performance.now()); this.follow(); },
+  finish() { if (this.on) this.play((dark) => [[0, 0], [150 + 300 * dark, 1]]); this.on = false; },
 };
 // Close the eyes with a small network in this browser (eyelids.js). The photo isn't sent anywhere.
 let eyelids = null;
@@ -1056,10 +1064,20 @@ let eyelids = null;
 // its GPU (that runs the other two models at the same time). ?test=1 compares the two there and reports the difference.
 const SAFARI = navigator.vendor.startsWith('Apple');
 const loadEyelids = () => (eyelids ??= import('./eyelids.js').then((m) => m.loadEyelids({ backend: SAFARI ? 'wasm' : null })).catch((e) => { eyelids = null; throw e; }));
-if (!API && !LIVE) loadEyelids().catch(() => {}); // a failure is reported at the first photo
+if (!API && !LIVE) loadEyelids().catch(() => {}).then(() => bar.ready('network')); // a failure is reported at the first photo
 async function localEdit(cropC, cropLm, ticket) {
   const net = await loadEyelids();
-  const { canvas: closed, shut, tries, ms } = await net.close(cropC, cropLm, (c) => eyesShut(imageLM.detect(c)));
+  bar.step('photo');
+  let first = true;
+  const { canvas: closed, shut, tries, ms } = await net.close(cropC, cropLm, async (c) => {
+    const eyes = eyesShut(imageLM.detect(c));
+    if (first && eyes?.some((v) => v < net.enough)) { // the next tries leave no time for the bar, so let it take its new course now
+      bar.step('again');
+      await new Promise((r) => { requestAnimationFrame(() => setTimeout(r)); setTimeout(r, 100); });
+    }
+    first = false;
+    return eyes;
+  });
   const [right, left] = (shut ?? [0, 0]).map((v) => Math.round(v * 100));
   if (params.has('stages') || LOOK) state.stages = { photo: cropC, lm: cropLm, edit: closed, shut, tries, ms, backend: net.backend }; // bench/stages.js, look.js
   console.info(`eyes closed on this device in ${Math.round(ms)} ms (${net.backend}), ${tries} tries: right ${right}%, left ${left}%`);
@@ -1075,9 +1093,10 @@ async function localEdit(cropC, cropLm, ticket) {
 
 async function requestEdit(cropC, id, ticket, cropLm) {
   if (debugOn) state.sent = { canvas: cropC, kind: captureKind, at: performance.now() };
-  bar.edit(settings.model);
+  bar.step('taken');
   console.info(`photo taken ${Math.round(performance.now() - begunAt)} ms after ${demo ? 'start' : 'BEGIN'}`);
   if (!API) return localEdit(cropC, cropLm, ticket);
+  bar.step('photo');
   if (demo && params.get('gen') !== 'api') {
     await new Promise((r) => setTimeout(r, +(params.get('lat') ?? 0)));
     const r = await fetch(`/bench/out/mai-image-2.7-flash/${demo}-0.jpg`);
@@ -1099,7 +1118,7 @@ async function requestEdit(cropC, id, ticket, cropLm) {
     throw err;
   }
   const model = r.headers.get('X-Model') || settings.model;
-  if (id === state.genId && model !== settings.model) bar.edit(model); // rate limited: a slower model has taken over, its picture is on the way
+  if (id === state.genId && model !== settings.model) { progress.photo = EDIT_MS[model] ?? 6000; bar.step('photo'); } // rate limited: a slower model has taken over, its picture is on the way
   if (ticket) ticket.stage = 'body';
   const blob = await r.blob();
   trace?.note('body', { bytes: blob.size }, ticket);
@@ -1139,7 +1158,7 @@ async function capture(result, cause = 'manual') {
     if (edit.shut != null && !bench) {
       if (state.best?.edit.shut > edit.shut) take = state.best;
       if (take.edit.shut < 0.45 && ++state.takes < 3 && settings.auto) {
-        state.best = take; state.phase = 'idle'; state.steadySince = 0; nextCapture = 'retry'; return;
+        state.best = take; state.phase = 'idle'; state.steadySince = 0; nextCapture = 'retry'; bar.step('face'); return;
       }
       state.best = null; state.takes = 0;
     }
@@ -1213,7 +1232,7 @@ async function applyEdit(blob, photo, t0, apiMs, model = settings.model, ticket)
 function reset(reason) {
   nextCapture = reason === 'face-return' ? reason : 'reset';
   trace?.note('reset', { cause: nextCapture });
-  if (state.phase === 'generating' || state.phase === 'ready') bar.wait();
+  if (state.phase === 'generating' || state.phase === 'ready') bar.step('face');
   state.genId++; state.target = 0; state.phase = 'idle'; state.steadySince = 0; state.takes = 0; state.best = null; resetFilters();
 }
 
@@ -1319,6 +1338,7 @@ function maybeReveal(active) {
     state.revealed = true;
     document.body.classList.remove('loading');
     trace?.note('reveal', { active: !!active });
+    if (!bench) loadModels(); // unless they are here already
     console.info(`revealed ${Math.round(performance.now() - cameraAt)} ms after the camera opened (${state.phase === 'ready' ? 'eyes closed' : state.phase})`);
   }
 }
@@ -1675,7 +1695,6 @@ function showError(msg) {
       trace = startTrace(state, canvas, phone);
     }).catch(() => {}); // Optional. Camera startup must work if logging is unavailable.
     begunAt = performance.now();
-    bar.wait();
     if (P) source = setupSource();
     if (!source) { source = setupSource(); setupGL(); } // the graphics are set up while the camera opens
     await source;
@@ -1696,12 +1715,16 @@ function showError(msg) {
     if (params.has('stages')) import('/bench/stages.js').then((m) => m.createStages(inside)).catch(() => {}); // only on the development server
     if (LOOK) import('./look.js').then((m) => m.createLook(inside)).catch((e) => console.error('look', e));
     if (!bench) requestAnimationFrame(loop);  // the camera is on screen (frosted) from here
+    progress.step('face', cameraAt); bar.start();
     setupUI().catch((e) => console.error('ui', e));
     await trackerReady;
     const trackerAt = performance.now();
     if (state.phase === 'loading') state.phase = 'idle';
     trace?.note('tracker');
-    if (!bench) loadModels();
+    bar.ready('tracker');
+    // The first picture doesn't need these. They would only hold up the network while that is on its way, and the reveal
+    // once a photo is waiting for it: then they are loaded after that.
+    if (!bench) progress.here.then(() => { if (state.phase !== 'generating' || state.revealed) loadModels(); });
     else if (settings.gpu || demoHand || params.has('cap')) await loadModels();
     console.info(`tracker ready ${Math.round(trackerAt - cameraAt)} ms after the camera opened`);
     if (demo) {

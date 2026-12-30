@@ -8,7 +8,7 @@
 // The geometry must stay identical to train/eyes.py.
 //
 // The network doesn't close every eye at the first try: deep-set eyes under low brows, or harsh light, can leave one half
-// open. So `judge(canvas)` says how closed each eye looks, [right, left] in 0..1, and where one isn't, the network gets the
+// open. So `judge(canvas)` says how closed each eye looks, [right, left] in 0..1 (or a promise of that), and where one isn't, the network gets the
 // patch again cut a little differently. Each eye keeps its best try.
 const SHUT = 0.6; // closed enough to stop trying
 const TRIES = [{}, { zoom: 1.4 }, { zoom: 1.7, passes: 3 }, { zoom: 1.7, up: -0.08 }, { zoom: 1.5, passes: 2 }, { zoom: 1.7 }];
@@ -153,7 +153,7 @@ export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null
   }
 
   return {
-    backend: net.ep, size: n, bytes: bytes.length, loadMs, off: net.off, gpuWrong,
+    enough: SHUT, backend: net.ep, size: n, bytes: bytes.length, loadMs, off: net.off, gpuWrong,
     // For ?test=1: the last photo again on the other backend. Resolves to the largest difference in 0..1.
     async compare() {
       const other = await tryOn(net.ep === 'webgpu' ? 'wasm' : 'webgpu'), mine = await run();
@@ -167,7 +167,7 @@ export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null
       const start = performance.now(), best = [null, null]; let tries = 0, out;
       for (const how of TRIES) {
         const eyes = await draw(photo, lm, how); out = lay(photo, eyes); tries++;
-        const shut = judge?.(out);
+        const shut = await judge?.(out);
         if (!shut) { if (tries === 1) return { canvas: out, shut: null, tries, ms: performance.now() - start }; continue; }
         eyes.forEach((eye, e) => { if (!(best[e]?.shut >= shut[e])) best[e] = { ...eye, shut: shut[e], at: tries }; });
         if (best.every((b) => b.shut >= SHUT) || performance.now() - start > PATIENCE) break;
