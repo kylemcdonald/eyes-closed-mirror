@@ -66,6 +66,18 @@ async function handler(req, res) {
       res.writeHead(report ? 204 : 400);
       return res.end();
     }
+    // ?stages=1 (bench/stages.js): pictures of every stage, saved when somebody at the camera taps the button. Only this
+    // development server has it; the Worker doesn't.
+    if (url.pathname === '/api/stages' && req.method === 'POST') {
+      const { info, images } = JSON.parse(await readBody(req, 60e6)), dir = path.join(process.env.STAGES_DIR || path.join(root, 'data', 'stages'), new Date().toISOString().replace(/[:.]/g, '-'));
+      await fs.promises.mkdir(dir, { recursive: true });
+      await fs.promises.writeFile(path.join(dir, 'info.json'), JSON.stringify(info));
+      for (const [name, data] of Object.entries(images)) {
+        if (/^\w+$/.test(name) && data.startsWith('data:image/png;base64,')) await fs.promises.writeFile(path.join(dir, `${name}.png`), Buffer.from(data.slice(22), 'base64'));
+      }
+      console.log('[stages]', dir);
+      res.writeHead(204); return res.end();
+    }
     if (url.pathname === '/api/edit' && req.method === 'POST') {
       const model = url.searchParams.get('model') || DEFAULT_MODEL;
       if (!availableModels().some((m) => m.id === model)) {

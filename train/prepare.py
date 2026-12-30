@@ -1,0 +1,83 @@
+"""Turn portrait pairs into aligned eye patches and drop the pairs where the edit went wrong.
+
+Each edit is registered to its original on the skin around the eyes and matched to its color there, so the only
+difference left to learn is the eyelid.  python prepare.py [--sheet]
+"""
+import argparse, collections, json
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+import cv2, numpy as np
+from eyes import Landmarker, STABLE, R_OUT, L_OUT, patch_matrix, warp
+
+ROOT = Path(__file__).resolve().parent.parent / 'data/eyelid-net'
+SIZE, ZOOM = 256, 1.5  # saved with a margin, for random shifts and zooms in training
+net = None
+
+
+def ring_mask():
+    """The skin that should not change: everything except the eye itself, in patch coordinates (1 = compare here)."""
+    y, x = np.mgrid[0:SIZE, 0:SIZE] / SIZE - 0.5
+    x, y = x * ZOOM, y * ZOOM  # in patch widths
+    return (((x / 0.42) ** 2 + ((y + 0.03) / 0.30) ** 2) > 1) & (abs(x) < 0.7) & (abs(y) < 0.7)
+
+
+def process(i):
+    global net
+    cv2.setNumThreads(1)
+    net = net or Landmarker()
+    o, c = (cv2.imread(str(ROOT / f'pairs/{i}-{k}.jpg'))[..., ::-1] for k in ('open', 'closed'))
+    fo, fc = net(o), net(c)
+    if fo is None or fc is None:
+        return i, 'no single face', []
+    (lo, bo), (lc, bc) = fo, fc
+    dist = np.hypot(*(lo[R_OUT] - lo[L_OUT])[:2])
+    if np.hypot(*(lo[STABLE] - lc[STABLE])[:, :2].T).mean() / dist > 0.08:
+        return i, 'face moved', []
+    out = []; why = 'kept'
+    ring = ring_mask()
+    for side in (0, 1):
+        if bo[side] > 0.45: why = 'was not open'; continue
+        if bc[side] < 0.35: why = 'did not close'; continue
+        m = patch_matrix(lo, side, SIZE, ZOOM)
+        a, b = warp(o, m, SIZE), warp(c, m, SIZE)
+        ga, gb = (cv2.cvtColor(v, cv2.COLOR_RGB2GRAY).astype(np.float32) for v in (a, b))
+        w = np.eye(2, 3, dtype=np.float32)
+        try:
+            _, w = cv2.findTransformECC(ga, gb, w, cv2.MOTION_AFFINE, (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5), ring.astype(np.uint8), 5)
+        except cv2.error:
+            why = 'could not align'; continue
+        if np.abs(w[:, 2]).max() > 0.08 * SIZE or np.abs(w[:, :2] - np.eye(2)).max() > 0.12:
+            why = 'could not align'; continue
+        b = cv2.warpAffine(b, w, (SIZE, SIZE), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+        fa = a.astype(np.float32)
+        b = np.clip((b - b[ring].mean(0)) * np.clip(fa[ring].std(0) / (b[ring].std(0) + 1e-3), 0.8, 1.25) + fa[ring].mean(0), 0, 255)
+        blur = lambda v: cv2.GaussianBlur(v, (0, 0), 3)
+        err = np.abs(blur(fa) - blur(b))[ring].mean() / (fa[ring].std() + 8)
+        if err > 0.22:
+            why = 'skin changed'; continue
+        out.append((side, a, b.round().astype(np.uint8), float(err)))
+    return i, why if len(out) < 2 else 'kept', out
+
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument('--sheet', action='store_true'); ap.add_argument('--workers', type=int, default=8)
+    args = ap.parse_args()
+    ids = sorted(p.stem for p in (ROOT / 'pairs').glob('*.json'))
+    why = collections.Counter(); A, B, who = [], [], []
+    with ProcessPoolExecutor(args.workers) as pool:
+        for i, reason, patches in pool.map(process, ids, chunksize=4):
+            why[reason] += 1
+            for side, a, b, err in patches:
+                A.append(a); B.append(b); who.append(int(i) * 2 + side)
+    np.savez(ROOT / 'patches.npz', open=np.array(A), closed=np.array(B), who=np.array(who))
+    print(f'{len(ids)} pairs -> {len(A)} eye patches;', dict(why))
+    if args.sheet:
+        n = min(len(A), 60)
+        rows = [np.concatenate([np.concatenate([A[j], B[j]], 0) for j in range(k, min(k + 12, n))], 1) for k in range(0, n - n % 12 or n, 12)]
+        w = max(r.shape[1] for r in rows)
+        sheet = np.concatenate([np.pad(r, ((0, 6), (0, w - r.shape[1]), (0, 0))) for r in rows], 0)
+        cv2.imwrite(str(ROOT / 'patches.jpg'), cv2.resize(sheet, None, fx=0.6, fy=0.6, interpolation=cv2.INTER_AREA)[..., ::-1])
+
+
+if __name__ == '__main__':
+    main()

@@ -1,13 +1,47 @@
 # Eyes Closed Mirror
 
-A browser mirror that shows you yourself with your eyes closed. When a new face arrives, one frame is sent to a fast
-image-edit model (GPT Image 2.6 Flare, "close the eyes", ~5 s; while OpenAI rate limits us, MAI-Image-2.7 Flash via OpenRouter, ~9 s). The closed eyelids are then grafted back onto every
+A browser mirror that shows you yourself with your eyes closed. It runs completely on the visitor's device: when a new
+face arrives, a small network in the browser closes the eyes in one frame, and no image is sent to any server. The closed
+eyelids are then grafted back onto every
 frame of the live video: MediaPipe Face Landmarker + pyramidal Lucas-Kanade optical flow for tracking, and a WebGL2 port of the
 [FaceSubstitution](https://github.com/arturoc/FaceSubstitution) clone shader for blending. Anything in front of the
 eyes stays in front: a MediaPipe multiclass segmenter labels the face skin, and the closed eyes are drawn only there.
 Both models run on WebGPU where the browser has it.
 
 **Live:** https://eyes-closed.kylemcdonald.net/ · [camera-free demo](https://eyes-closed.kylemcdonald.net/?demo=synthetic-1)
+
+### Closing the eyes
+
+`public/eyelids.js` cuts a level 128 x 128 patch around each eye, redraws it with the lid down using a small U-Net (5 million
+weights, 10 MB), and lays it back over the photo. It runs with ONNX Runtime Web on WebGPU, or on the CPU where that is
+missing or slower, and always on the CPU in Safari: about 0.26 s for both eyes on one desktop CPU core. Before it gets a photo,
+a backend has to give the known answer for two drawings of an eye (`public/models/eyelids.json`). Some eyes, above all deep-set
+ones under low brows, stay half open at the first try, so MediaPipe checks each eye afterwards. Where one isn't closed, the
+network tries again with the patch cut a little differently, each eye keeps its best try, and if that isn't enough
+the mirror takes another photo, up to three. The network and its runtime add about 15 MB to the
+first visit. `bench/eyelids.html` times it on a phone, `bench/compare-eyelids.mjs` puts it next to the large model it learned
+from, and `bench/modes.mjs` checks that nothing is uploaded.
+
+**`?live=1`** is an experiment, set aside in December 2026: it flickered, and the lids it draws move when the visitor blinks.
+The network redraws the eyes in every camera frame, so there is no photo, no tracking, no mesh and no hand mask
+(`public/live.js`). It was trained with rendered hands in front of the eyes (`train/hands.py`) and leaves them alone. It
+runs in LiteRT.js next to the landmarks, needs WebGPU, and spares the visitor ONNX Runtime and the segmenter.
+`train/video.py` compares it with the mirror on recordings. If a hand hides so much that the face is lost, it stays where
+the eyes last were for 1.5 s. To keep the lids from flickering, the crop glides after the face instead of
+trembling with its landmarks, and each lid is blended with the last one where the camera picture stayed the same.
+
+**`?test=1&look=1`** shows each step for both eyes, live: the camera, the photo with closed eyes, that photo laid over the
+face, how much of it is used, and the result (`public/look.js`). A button turns the hand mask off. No picture leaves the
+device; the covered share of each half of each eye goes to the logs, next to what MediaPipe's own segmenter finds.
+
+**`?api=true`** uses an image-edit API instead, for demos on a slow device or connection: a photo is about 0.12 MB up and
+0.08 MB down (medians of 99 captures). The model is GPT Image 2.6 Flare ("close the
+eyes", ~5 s); while OpenAI rate limits us, MAI-Image-2.7 Flash via OpenRouter, ~9 s. The about card then says that the photo
+is sent and kept. Nothing else turns the API on, and the page never falls back to it: if the network can't load, it retries.
+
+The network is trained in `train/` on synthetic people only: Qwen-Image-2.1-Turbo draws a face, then the same face with its
+eyes closed (`generate.py`), `prepare.py` lines the two up, and `train.py` learns the difference. No visitor's photo was
+used. **Built with Qwen**; the Qwen Research License covers non-commercial use only.
 
 ### Startup
 
@@ -21,7 +55,7 @@ depth differences across the eyes and from forehead to chin. Both eyelid
 contours must fit inside the camera image and the visible screen crop.
 A missing face or a clipped eye prompts **Center your face**. A turned head
 prompts **Face the camera**. The camera frame and its landmarks stay local
-until the pose is suitable. The editor receives one face crop.
+until the pose is suitable, and after that too unless `?api=true` is set. Then the editor receives one face crop.
 
 While the visitor gets into position, the feed stays frosted and the loading
 bar slowly approaches 30%. At capture the bar continues from its current
@@ -57,7 +91,7 @@ Hair and glasses count as "not hand" there, so recall is the number to compare, 
 `bench/occlusion.html` composites real hand photos onto the synthetic faces and scores occluder masks against the
 known hand, inside the eye region: multiclass segmenter (body skin + clothes) IoU 0.82 / recall 0.93 / no false
 positives on clean faces, vs 0.41 for a polygon built from the hand landmarker. Both crops take ~8 ms per frame with WebGPU on
-a laptop, ~20 ms with MediaPipe. A hand over the face keeps the generated image for 10 s instead of 2 s so covering your eyes doesn't trigger a new (paid) edit.
+a laptop, ~20 ms with MediaPipe. A hand over the face keeps the generated image for 10 s instead of 2 s so covering your eyes doesn't trigger a new edit.
 
 ### Tracking during hand movement
 
@@ -276,7 +310,7 @@ bounded only by the limits set on the OpenAI and OpenRouter accounts. A Durable 
 
 ## Edit archive
 
-Every crop sent to the image API is kept with the edit that came back (or the error), plus a small `meta.json`:
+This applies to `?api=true` only; by default there is nothing to keep. Every crop sent to the image API is kept with the edit that came back (or the error), plus a small `meta.json`:
 time, model, capture type, API time, token usage, country, whether the browser disconnected, and
 a visitor tag (a hash that groups one IP within one UTC day; the IP itself is not stored).
 

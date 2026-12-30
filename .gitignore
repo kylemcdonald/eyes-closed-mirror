@@ -13,3 +13,5 @@ data
 test-videos
 
 __pycache__/
+
+.venv/

@@ -1,0 +1,14 @@
+torch==2.14.1
+torchvision
+diffusers>=0.44.0
+transformers>=5.17.0
+accelerate
+pillow
+numpy
+opencv-python-headless
+mediapipe
+onnx
+onnxruntime
+onnxscript
+bitsandbytes
+lpips

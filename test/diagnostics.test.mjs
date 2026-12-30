@@ -92,3 +92,10 @@ test('compare the same pixels across camera and WebGL orientations, accounting f
     assert.deepEqual(eyeSample(gl, camera, 1, 2, mirror, occ), {});
   }
 });
+
+test('the eye check logs percentages of known parts and nothing else', () => {
+  const event = { event: 'look', ms: 10, attempt: 1, part: 'mask', leftOuter: 100, leftInner: 8, rightOuter: 8, rightInner: 0, hand: 0, gpu: true };
+  const [kept] = parseDiagnostics({ page: 'a'.repeat(24), events: [{ ...event, image: 'data:image/png;base64,AAAA', points: [[0.1, 0.2]] }] }).events;
+  assert.deepEqual(kept, event);
+  assert.equal('part' in parseDiagnostics({ page: 'a'.repeat(24), events: [{ ...event, part: 'anything' }] }).events[0], false);
+});

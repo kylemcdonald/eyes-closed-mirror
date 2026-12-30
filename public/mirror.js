@@ -1,14 +1,16 @@
 // Eyes Closed Mirror
 // 1. Find the live face with MediaPipe FaceLandmarker, then follow it with the same model on WebGPU (see gpu.js).
-// 2. Wait for a forward-facing head with both eyes in view, then send the face crop to the editor.
+// 2. Wait for a forward-facing head with both eyes in view, then close the eyes in one photo, on this device
+//    (eyelids.js), or with ?api=true through an image-edit API.
 // 3. Find landmarks in the returned image, triangulate the *stable* eye-region landmarks (not the lids).
 // 4. Every frame: warp the closed-eye image onto the live face with that mesh, then blend it with the
 //    FaceSubstitution clone trick: out = src + blur(live) - blur(src), with both blurs masked to the mesh.
 // 5. Occlusion: a segmenter labels the face skin; the eyes are drawn only there, so anything in front stays on top.
 // A camera frame is drawn once everything about it is known, from that same frame. It may be late, but never out of step.
-import { createLandmarker, createSegmenter, capturePose, captureHint, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, eyesClosedScore, stableDrift, faceTriangles, bridgePlane, faceNormal, projectLids, EYE_BANDS } from './face.js';
+import { createLandmarker, createSegmenter, capturePose, captureHint, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, STABLE, HEAD, WEIGHTS, eyesClosedScore, eyesShut, stableDrift, faceTriangles, bridgePlane, faceNormal, projectLids, EYE_BANDS } from './face.js';
 import { createGpuModels } from './gpu.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
+import { createLive } from './live.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
 const phone = matchMedia('(pointer: coarse)').matches;
@@ -25,8 +27,12 @@ const demo = params.get('demo'); // e.g. ?demo=synthetic-1 uses a test face inst
 const testing = demo || debugOn || params.has('bench') || navigator.webdriver ||
   (params.has('test') && !['false', '0'].includes(params.get('test')));
 const captureKind = testing ? 'testing' : 'user-submitted';
+// Without ?api=true the page says that no image leaves the device (index.html), so nothing else may turn the API on: no
+// saved choice, no other parameter, no failure of the network.
+const API = document.body.classList.contains('api');
+if (!API) document.body.classList.add('keeps-images'); // shows that sentence
 const settings = {
-  model: params.get('model') || localStorage.getItem('ecm.model') || 'gpt-image-2.6-flare@low-816',
+  model: !API ? 'local' : params.get('model') || localStorage.getItem('ecm.model') || 'gpt-image-2.6-flare@low-816',
   view: params.get('view') || 'final', blur: 20, auto: !params.has('bench'), mirror: true,
   hud: params.get('ui') === '1', // settings + HUD hidden by default; double-tap the bottom right corner or press H to show
   pip: false, // the live camera in the top left corner; double-tap there to show
@@ -39,6 +45,10 @@ const settings = {
   occlusion: params.get('occlusion') !== '0',
   gpu: params.get('gpu') !== '0', // both per-frame models on WebGPU, where that works; ?gpu=0 = all MediaPipe
 };
+// ?live=1, an experiment: the eyelid network on every frame, without photo, tracker, mesh and hand mask (live.js).
+const LIVE = params.get('live') === '1' && !API && settings.gpu;
+const LOOK = params.has('test') && params.has('look') && !LIVE; // look.js: every step of the eyes, on this device
+let live = null;
 // Start the tracker while the intro is visible or the camera is opening.
 // A detector result from the actual snapshot is required before capture.
 let imageLM = null, videoLM = null;
@@ -56,7 +66,7 @@ async function loadModels() {
   if (occ.loading) return;
   occ.loading = true;
   if (settings.gpu && !gpu) {
-    try { gpu = Object.assign(await createGpuModels(), { trusted: false, tries: 0 }); } catch (e) {
+    try { gpu = Object.assign(await createGpuModels(LIVE ? { lids: '/models/eyelids.tflite' } : {}), { trusted: false, tries: 0 }); } catch (e) {
       settings.gpu = false; console.info(`models on MediaPipe: ${e.message}`);
     }
   }
@@ -97,6 +107,7 @@ async function findFace(t) {
 async function agrees(lm, own) {
   if (++gpu.tries > 60) throw new Error('its results differ from MediaPipe');
   if (!own || stableDrift(lm, own) > 0.05) return false;
+  if (LIVE) return true;
   const [tight, wide] = await (await gpu.masks(frameSource, eyeBand(bandOf(lm)).crops)).read();
   const skin = [1, 4, 5, 50, 280, 151].filter((i) => { // nose, cheeks, forehead
     const u = Math.floor((lm[i].x * W - tight.x) / tight.s * OCC_N), v = Math.floor((lm[i].y * H - tight.y) / tight.s * OCC_N);
@@ -621,7 +632,7 @@ function resizeTargets() {
 function bindTex(unit, tex, prog, name) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(prog.u[name], unit); }
 function bindOcc(unit, prog) {
   bindTex(unit, occTex, prog, 'uOcc');
-  gl.uniform4fv(prog.u.uOccRect, occ.rect); gl.uniform1f(prog.u.uOccOn, occ.on ? 1 : 0);
+  gl.uniform4fv(prog.u.uOccRect, occ.rect); gl.uniform1f(prog.u.uOccOn, occ.on && !occ.off ? 1 : 0); // off: see look.js
   gl.uniform2f(prog.u.uOccEdge, occ.lo, Math.max(occ.hi, occ.lo + 0.01));
 }
 function maskedBlur(pts) {
@@ -676,6 +687,7 @@ function render(livePts, freshFrame) {
     gl.bindTexture(gl.TEXTURE_2D, camTex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frameSource);
   }
+  if (live && gpu) return live.draw(camTex, W, H, settings.mirror, settings.view === 'final' ? 1 : 0);
 
   const active = livePts && warpCount && state.amount * state.sure > 0;
   gl.bindFramebuffer(gl.FRAMEBUFFER, warpFbo.fb); gl.viewport(0, 0, W, H);
@@ -977,6 +989,7 @@ const state = {
   lockedAt: -1e9, // last time the head lock was confident
   sure: 1, // 0..1, fades the eyes out when the face has been gone for a while, and back in
   occludedAt: -1e9, // last time a hand covered the eye band
+  takes: 0, best: null, // photos taken because an eye stayed open, and the best one so far
 };
 
 function faceMetrics(lm) {
@@ -1006,7 +1019,7 @@ const cropLandmarks = (lm, crop) => lm.map((p) => ({ x: (p.x * W - crop.x) / cro
 
 // Animate the dark part of the page on the compositor, even while the
 // tracker is starting up. Each new stage takes over at the visible position.
-const EDIT_MS = { 'gpt-image-2.6-flare@low-816': 4800, 'mai-image-2.7-flash': 9100 };
+const EDIT_MS = { local: 300, 'gpt-image-2.6-flare@low-816': 4800, 'mai-image-2.7-flash': 9100 };
 const bar = {
   el: $('#bar'),
   play(steps) {
@@ -1030,10 +1043,32 @@ const bar = {
   },
   finish() { this.play([[0, 0], [220, 1]]); },
 };
-async function requestEdit(cropC, id, ticket) {
+// Close the eyes with a small network in this browser (eyelids.js). The photo isn't sent anywhere.
+let eyelids = null;
+// Safari does this on the CPU: it is one photo, and on an iPhone the live version left an eye open, which may have been
+// its GPU (that runs the other two models at the same time). ?test=1 compares the two there and reports the difference.
+const SAFARI = navigator.vendor.startsWith('Apple');
+const loadEyelids = () => (eyelids ??= import('./eyelids.js').then((m) => m.loadEyelids({ backend: SAFARI ? 'wasm' : null })).catch((e) => { eyelids = null; throw e; }));
+if (!API && !LIVE) loadEyelids().catch(() => {}); // a failure is reported at the first photo
+async function localEdit(cropC, cropLm, ticket) {
+  const net = await loadEyelids();
+  const { canvas: closed, shut, tries, ms } = await net.close(cropC, cropLm, (c) => eyesShut(imageLM.detect(c)));
+  const [right, left] = (shut ?? [0, 0]).map((v) => Math.round(v * 100));
+  if (params.has('stages') || LOOK) state.stages = { photo: cropC, lm: cropLm, edit: closed, shut, tries, ms, backend: net.backend }; // bench/stages.js, look.js
+  console.info(`eyes closed on this device in ${Math.round(ms)} ms (${net.backend}), ${tries} tries: right ${right}%, left ${left}%`);
+  trace?.note('eyelids', { gpu: net.backend === 'webgpu', wrong: net.gpuWrong, off: Math.round(net.off * 1000), tries, took: Math.round(ms), right, left }, ticket);
+  if (SAFARI && params.has('test') && !demo) setTimeout(async () => {
+    const off = await net.compare().catch((e) => { console.warn('eyelids on the GPU', e); return e.wrong ? 8 : 9; });
+    trace?.note('eyelids', { gpu: true, off: Math.round(off * 1000) }, ticket);
+  }, 4000);
+  return { blob: await new Promise((res) => closed.toBlob(res, 'image/jpeg', 0.95)), apiMs: Math.round(ms), model: 'local', shut: shut && Math.min(...shut) };
+}
+
+async function requestEdit(cropC, id, ticket, cropLm) {
   if (debugOn) state.sent = { canvas: cropC, kind: captureKind, at: performance.now() };
   bar.edit(settings.model);
   console.info(`photo taken ${Math.round(performance.now() - begunAt)} ms after ${demo ? 'start' : 'BEGIN'}`);
+  if (!API) return localEdit(cropC, cropLm, ticket);
   if (demo && params.get('gen') !== 'api') {
     await new Promise((r) => setTimeout(r, +(params.get('lat') ?? 0)));
     const r = await fetch(`/bench/out/mai-image-2.7-flash/${demo}-0.jpg`);
@@ -1084,13 +1119,22 @@ async function capture(result, cause = 'manual') {
   const crop = faceCrop(lm);
   const c = cropCanvas(frameSource, crop);
   // The cached demo output is an edit of the whole test image, so it is compared with that image.
-  const photo = demo ? { image: demoImg, lm: imageLM.detect(demoImg).faceLandmarks[0] } : { image: c, lm: cropLandmarks(lm, crop) };
-  state.phase = 'generating'; state.message = `sending to ${settings.model}…`;
+  const photo = demo && API ? { image: demoImg, lm: imageLM.detect(demoImg).faceLandmarks[0] } : { image: c, lm: cropLandmarks(lm, crop) };
+  state.phase = 'generating'; state.message = API ? `sending to ${settings.model}…` : 'closing the eyes on this device…';
   const t0 = performance.now();
   try {
-    const edit = await requestEdit(c, id, ticket);
+    const edit = await requestEdit(c, id, ticket, photo.lm);
     if (id !== state.genId) { trace?.note('discarded', {}, ticket); return; }
-    await applyEdit(edit.blob, photo, t0, edit.apiMs, edit.model, ticket);
+    // An eye that stays open in one photo often closes in the next. Take up to three before showing the best of them.
+    let take = { edit, photo };
+    if (edit.shut != null && !bench) {
+      if (state.best?.edit.shut > edit.shut) take = state.best;
+      if (take.edit.shut < 0.45 && ++state.takes < 3 && settings.auto) {
+        state.best = take; state.phase = 'idle'; state.steadySince = 0; nextCapture = 'retry'; return;
+      }
+      state.best = null; state.takes = 0;
+    }
+    await applyEdit(take.edit.blob, take.photo, t0, take.edit.apiMs, take.edit.model, ticket);
   } catch (e) { trace?.error(e, ticket); failed(id, e); }
 }
 
@@ -1161,7 +1205,7 @@ function reset(reason) {
   nextCapture = reason === 'face-return' ? reason : 'reset';
   trace?.note('reset', { cause: nextCapture });
   if (state.phase === 'generating' || state.phase === 'ready') bar.wait();
-  state.genId++; state.target = 0; state.phase = 'idle'; state.steadySince = 0; resetFilters();
+  state.genId++; state.target = 0; state.phase = 'idle'; state.steadySince = 0; state.takes = 0; state.best = null; resetFilters();
 }
 
 // &detdrop=1 (demo): the detector loses the face 60% of the time while a hand is in front, in bursts, as it does on a
@@ -1366,7 +1410,7 @@ async function setupUI() {
   document.addEventListener('visibilitychange', keepAwake);
   const sel = $('#model');
   try {
-    const { models } = await (await fetch('/api/models')).json();
+    const { models } = API ? await (await fetch('/api/models')).json() : { models: [{ id: 'local', label: 'on this device' }] };
     sel.innerHTML = models.map((m) => `<option value="${m.id}">${m.label}</option>`).join('');
     if (!models.find((m) => m.id === settings.model) && models[0]) settings.model = models[0].id;
   } catch { sel.innerHTML = `<option>${settings.model}</option>`; }
@@ -1489,6 +1533,16 @@ let behind = 0; // ms from copying a camera frame to drawing it
 async function see(t) {
   const t0 = performance.now();
   lastResult = await findFace(t);
+  if (LIVE && gpu?.trusted) {
+    live ??= createLive(gl, compile, texture);
+    await live.see(gpu, frameSource, dropped(t) ? null : lastResult?.faceLandmarks?.[0] ?? null, t);
+    if (live.ready && state.phase !== 'ready') { state.phase = 'ready'; state.target = state.amount = 1; state.message = '';
+      setTimeout(() => trace?.note('eyelids', { gpu: true, took: Math.round(live.ms), frames: Math.round(fps), right: Math.round(trackMs), left: Math.round(behind) }), 6000); // how fast it is here
+    }
+    trackLast = performance.now() - t0; trackMs += (trackLast - trackMs) * 0.1;
+    return;
+  }
+  if (LIVE && settings.gpu) return; // until the network is there. Without WebGPU, go on with a photo
   // segment only while something is (or is about to be) drawn over the eyes
   const wanted = settings.occlusion && (warpCount || state.phase === 'watching' || state.phase === 'generating');
   const lm = lastResult?.faceLandmarks?.[0], near = lm ? bandOf(lm) : lastPts;
@@ -1628,6 +1682,10 @@ function showError(msg) {
         live: () => ({ W, H, fps, trackMs, trackLast, lastResult, frameSource, warpCount, models: gpu?.trusted ? 'WebGPU' : 'MediaPipe' }),
       });
     }
+    const inside = { state, settings, tracker, occ, depth, STABLE, composite, idle, note: (...a) => trace?.note(...a),
+      now: () => ({ W, H, gl, canvas, frameSource, lastResult, displayed, pts: lastPts && projected, models: gpu?.trusted ? 'WebGPU' : 'MediaPipe' }) };
+    if (params.has('stages')) import('/bench/stages.js').then((m) => m.createStages(inside)).catch(() => {}); // only on the development server
+    if (LOOK) import('./look.js').then((m) => m.createLook(inside)).catch((e) => console.error('look', e));
     if (!bench) requestAnimationFrame(loop);  // the camera is on screen (frosted) from here
     setupUI().catch((e) => console.error('ui', e));
     await trackerReady;
@@ -1653,7 +1711,7 @@ function showError(msg) {
         requestAnimationFrame(loop);
       }
     }
-    window.__ecm = { state, settings, tracker, occ, depth, selfOccDiff, get gpu() { return gpu; } }; // for debugging / automated screenshots
+    window.__ecm = { state, settings, tracker, occ, depth, selfOccDiff, get live() { return live; }, get speed() { return { fps, trackMs, behind }; }, get gpu() { return gpu; } }; // for debugging / automated screenshots
   } catch (e) {
     trace?.error(e);
     console.error(e);
