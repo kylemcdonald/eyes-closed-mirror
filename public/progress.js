@@ -113,6 +113,9 @@ export function course(now, next) {
     ...[0.25, 0.5, 1, 2, 4, 8, 16, 32].map((k) => [steady + k * slow, (steady + slow * k / (k + 1)) / total])];
 }
 
+// The way ahead while the visitor is asked for something.
+export const PAUSE = [[0, 0], [3000, 0.06], [10000, 0.12], [40000, 0.2]];
+
 // Count what the page downloads, whoever asks for it: MediaPipe and ONNX Runtime fetch their own files. They get the
 // browser's own answer, and a copy of it is counted, so nothing depends on the counting.
 export function countDownloads(progress, clock = () => performance.now()) {

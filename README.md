@@ -52,14 +52,28 @@ only overall numbers, such as how sharp and how bright real photos are, set the 
 If the browser hasn't already granted camera access, the about card is shown first and the camera opens when the
 visitor presses **BEGIN** (the tracker downloads meanwhile). Otherwise the mirror opens directly.
 
-The face tracker starts as the page loads. The first automatic photo waits
-for camera exposure to settle and for 250 ms of continuous, forward-facing
-detections. The tracker checks the nose position along the eye line and the
-depth differences across the eyes and from forehead to chin. Both eyelid
-contours must fit inside the camera image and the visible screen crop.
-A missing face or a clipped eye prompts **Center your face**. A turned head
-prompts **Face the camera**. The camera frame and its landmarks stay local
-until the pose is suitable, and after that too unless `?api=true` is set. Then the editor receives one face crop.
+The face tracker starts as the page loads. The photo then waits for the camera's exposure to settle and for a good moment
+(`public/photo.js`). All of this has to last 250 ms, 700 ms for a photo after the first one:
+
+| What | Limit | Hint |
+| --- | --- | --- |
+| Both eyes whole, on the part of the picture the screen shows | always | Center your face |
+| Eyes large enough | over 40 px between the outer corners, always | Move closer |
+| Room around the eyes, in distances between the outer corners (d) | 0.3 d to the edge of the picture, 0.15 d to the edge of the screen | Center your face |
+| Face towards the camera: nose along the eye line, depth across the eyes and from forehead to chin | about 20° | Face the camera |
+| No hand in front of the eyes or brows, once the hand mask runs | 5% | Show both eyes |
+| Head still, over 120 ms | 0.7 d per second | Hold still |
+
+Of the frames that pass, the one with the sharpest eyes becomes the photo. As long as the network is still downloading, a
+better one replaces it, at no cost. After 3 s with both eyes in the picture the best frame so far has to do, so that nobody gets stuck: somebody
+who can't hold still, or a tablet at a fixed angle. While a hint shows and everything is loaded, the bar all but stops.
+The camera frame and its landmarks stay local, unless `?api=true` is set. Then the editor receives one face crop.
+
+`bench/photo.mjs` has the reasons for the limits. With the eyes less than 0.2 d below the top edge the network needs three
+tries instead of 1.5 and leaves some eyes open; within 0.2 d of the bottom edge the face is often not found at all. Motion
+doesn't keep the eyes from closing, but 2% of d during the exposure costs a quarter of the fine detail on the lids. In four recordings with moving
+heads and hands, started at 148 different moments, both eyes now close in all of them instead of 133, a hand is in
+17 of the photos instead of 75, and the typical wait grows from 0.6 to 2.9 s, because hardly anybody holds still in them. A face that holds still waits no longer than before.
 
 While all that happens the feed stays frosted, and the bar moves so that it arrives when the mirror opens
 (`public/progress.js`). On a first visit most of the time is the download, so the bytes of the four big files are counted as

@@ -11,8 +11,9 @@ import { createLandmarker, createSegmenter, drawSquare, cutFault, capturePose, c
 import { createGpuModels } from './gpu.js';
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { createLive } from './live.js';
-import { Progress, TIMES, course, countDownloads } from './progress.js';
+import { Progress, TIMES, PAUSE, course, countDownloads } from './progress.js';
 import { NoseEdge } from './nose.js';
+import { PhotoGuard, sharpness, HOLD } from './photo.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
 const phone = matchMedia('(pointer: coarse)').matches;
@@ -1017,7 +1018,7 @@ const resetFilters = () => {
 // ---------------------------------------------------------------- capture + generation state machine
 const state = {
   phase: 'loading', // loading | idle | watching | generating | ready | error
-  amount: 0, target: 0, steadySince: 0, lastSeen: 0, genId: 0, last: null, message: '', thumb: null,
+  amount: 0, target: 0, lastSeen: 0, genId: 0, last: null, message: '', thumb: null,
   revealed: false, // false while the feed is frosted (startup)
   lockedAt: -1e9, // last time the head lock was confident
   sure: 1, // 0..1, fades the eyes out when the face has been gone for a while, and back in
@@ -1030,10 +1031,19 @@ function faceMetrics(lm) {
   return capturePose(lm, W, H, canvas.clientWidth || W, canvas.clientHeight || H);
 }
 
+// The best frame for the photo so far, and the landmarks in it (photo.js)
+const kept = { canvas: document.createElement('canvas'), result: null };
+const guard = new PhotoGuard(() => {
+  const c = kept.canvas; if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  kept.ctx ??= c.getContext('2d', { alpha: false, willReadFrequently: true }); kept.ctx.drawImage(frameSource, 0, 0);
+  kept.result = kept.now;
+});
+
 const guide = $('#guide');
 function guideCapture(message) {
   message ||= state.help;
   if (guide.textContent !== message) guide.textContent = message;
+  bar.wait(!!message);
 }
 
 // Square crop (frame px) around a face: 1.8x the landmark bbox.
@@ -1084,7 +1094,14 @@ const bar = {
     this.on = true; this.follow();
     const timer = setInterval(() => { if (this.on && progress.downloading) this.follow(); else clearInterval(timer); }, 250);
   },
-  follow() { if (this.on) this.play(() => course(...progress.remaining(performance.now()))); },
+  follow() { if (this.on) this.play(() => (this.waiting && photoWorks && !progress.downloading ? PAUSE : course(...progress.remaining(performance.now())))); },
+  // It is up to the visitor now, and nobody knows for how long. Once everything is loaded the bar all but stops, instead of
+  // arriving with nothing to show for it.
+  wait(on) {
+    if (this.waiting === on) return;
+    this.waiting = on; if (!on && state.phase !== 'generating') progress.step('face', performance.now());
+    this.follow();
+  },
   step(name) { progress.step(name, performance.now()); this.follow(); },
   ready(name) { progress.ready(name, performance.now()); this.follow(); },
   finish() { if (this.on) this.play((dark) => [[0, 0], [150 + 300 * dark, 1]]); this.on = false; },
@@ -1110,7 +1127,8 @@ function reportTrouble(ticket) {
   if (trouble.length) trace?.note('eyelids-failed', { why: trouble.at(-1), tries: trouble.length }, ticket);
   if (trace) trouble.length = 0;
 }
-if (!API && !LIVE) loadEyelids().catch(() => {}).then(() => bar.ready('network')); // a failure is reported at the first photo
+let photoWorks = API || LIVE; // before the network is here, a photo would only lie around: keep looking for a better one
+if (!photoWorks) loadEyelids().catch(() => {}).then(() => { photoWorks = true; bar.ready('network'); }); // a failure is reported at the first photo
 async function localEdit(cropC, cropLm, ticket) {
   const net = await loadEyelids().finally(() => reportTrouble(ticket));
   bar.step('photo');
@@ -1183,17 +1201,17 @@ function failed(id, e) {
   setTimeout(() => { if (state.phase === 'error') state.phase = 'idle'; }, wait);
 }
 
-async function capture(result, cause = 'manual') {
+async function capture(result, cause = 'manual', frame = frameSource) {
   const lm = result?.faceLandmarks?.[0];
   if (!imageLM || !lm || state.phase === 'generating') return;
-  // The manual shutter also requires a valid pose. Benchmarks install an
+  // The manual shutter also requires a valid pose, the automatic one has seen to that. Benchmarks install an
   // existing edit directly from the untransformed demo portrait.
-  if (!bench && captureHint(faceMetrics(lm))) return;
+  if (!bench && cause === 'manual' && captureHint(faceMetrics(lm))) return;
   guideCapture('');
   const id = ++state.genId;
   const ticket = trace?.begin(cause, W, H);
   const crop = faceCrop(lm);
-  const c = cropCanvas(frameSource, crop);
+  const c = cropCanvas(frame, crop); guard.reset();
   // The cached demo output is an edit of the whole test image, so it is compared with that image.
   const photo = demo && API ? { image: demoImg, lm: imageLM.detect(demoImg).faceLandmarks[0] } : { image: c, lm: photoLandmarks(c, cropLandmarks(lm, crop)) };
   state.phase = 'generating'; state.message = API ? `sending to ${settings.model}…` : 'closing the eyes on this device…';
@@ -1206,7 +1224,7 @@ async function capture(result, cause = 'manual') {
     if (edit.shut != null && !bench) {
       if (state.best?.edit.shut > edit.shut) take = state.best;
       if (take.edit.shut < 0.45 && ++state.takes < 3 && settings.auto) {
-        state.best = take; state.phase = 'idle'; state.steadySince = 0; nextCapture = 'retry'; bar.step('face'); return;
+        state.best = take; state.phase = 'idle'; nextCapture = 'retry'; bar.step('face'); return;
       }
       state.best = null; state.takes = 0;
     }
@@ -1285,7 +1303,7 @@ function reset(reason) {
   nextCapture = reason === 'face-return' ? reason : 'reset';
   trace?.note('reset', { cause: nextCapture });
   if (state.phase === 'generating' || state.phase === 'ready') bar.step('face');
-  state.genId++; state.target = 0; state.phase = 'idle'; state.steadySince = 0; state.takes = 0; state.best = null; resetFilters();
+  state.genId++; state.target = 0; state.phase = 'idle'; guard.reset(); state.takes = 0; state.best = null; resetFilters();
 }
 
 // &detdrop=1 (demo): the detector loses the face 60% of the time while a hand is in front, in bursts, as it does on a
@@ -1297,7 +1315,6 @@ const HOLD_MS = +(params.get('hold') ?? 1500);
 function update(result, t) {
   let lm = result?.faceLandmarks?.[0];
   if (dropped(t)) lm = null;
-  if (t - state.lastSeen > 500) state.steadySince = 0;
   if (lm) state.lastSeen = t;
   // As long as the head lock's patches keep matching, the head is right there, detected or not.
   if (tracker.rigid && tracker.rigidOk) state.lockedAt = t;
@@ -1307,7 +1324,6 @@ function update(result, t) {
   const gone = t - Math.max(state.lastSeen, state.lockedAt) > grace;
   if (gone && state.phase !== 'idle' && state.phase !== 'loading') reset('face-return');
   if (!lm) {
-    state.steadySince = 0;
     if (!state.revealed && settings.auto && (state.phase === 'idle' || state.phase === 'watching')) {
       if (t - state.lastSeen > 200) guideCapture(captureHint(null));
     }
@@ -1335,27 +1351,23 @@ function update(result, t) {
   if (state.unsure && state.phase === 'ready') trace?.note('tracking-back');
   state.unsure = false;
 
-  if (state.phase === 'idle' || state.phase === 'watching') {
-    const first = !state.revealed;
-    const poseHint = captureHint(faceMetrics(lm));
-    const covered = occ.on && occ.frac > 0.05;
-    const blink = eyesClosedScore(result) ?? 0;
-    const hint = poseHint || (!first && covered ? 'hands down' : !first && blink >= 0.45 ? 'eyes open please' : '');
-    if (!settings.auto) {
-      state.phase = 'idle'; state.steadySince = 0;
-    } else {
-      state.phase = 'watching';
-      state.message = hint || 'hold still';
-      if (first) guideCapture(poseHint);
-      if (hint) state.steadySince = 0;
-      else {
-        if (!state.steadySince) state.steadySince = t;
-        const hold = first ? 250 : 700;
-        if (t - state.steadySince >= hold && exposure.settled && performance.now() >= (state.retryAt || 0)) capture(result, nextCapture);
-      }
-    }
-  }
   return trackLive(lm, t);
+}
+
+// Is this frame good enough for the photo, or is there a better one? After the hand mask, which belongs to the same frame.
+function considerPhoto(result, t) {
+  const lm = !dropped(t) && result?.faceLandmarks?.[0];
+  if (!lm || (state.phase !== 'idle' && state.phase !== 'watching')) return;
+  if (!settings.auto) { state.phase = 'idle'; return; }
+  const first = !state.revealed, hand = occ.on ? occ.frac : 0, blink = eyesClosedScore(result) ?? 0;
+  state.phase = 'watching'; kept.now = result;
+  const { hint, take } = guard.look({ lm, w: W, h: H, viewW: canvas.clientWidth || W, viewH: canvas.clientHeight || H, pose: faceMetrics(lm), t,
+    sharp: () => sharpness(frameSource, lm, W, H), hold: first ? HOLD.first : HOLD.later, hand,
+    blocked: first ? '' : hand > 0.05 ? 'hands down' : blink >= 0.45 ? 'eyes open please' : '' });
+  if (!exposure.settled && !exposure.run) guard.best = null; // the light in this frame is still changing
+  state.message = hint || 'hold still';
+  if (first) guideCapture(hint);
+  if (take && guard.best && photoWorks && exposure.settled && performance.now() >= (state.retryAt || 0)) capture(kept.result, nextCapture, kept.canvas);
 }
 
 // Debug: what self-occlusion removes from the band in the current frame. Renders the band with and without it and
@@ -1636,6 +1648,7 @@ async function see(t) {
 
   updateOcclusion(pts, wanted && pts ? await segment(pts, early) : null);
   if (occ.on) { occ.last = performance.now() - t1; occ.ms += (occ.last - occ.ms) * 0.1; }
+  if (imageLM) considerPhoto(lastResult, t);
   if (pts && lm && !dropped(t) && (!occ.on || occ.frac < 0.01) && (!tracker.wantRigid || FORCE_RIGID)) tracker.remember(ref3d);
   if (occ.on && occ.frac > 0.1) state.occludedAt = t;
   if (bench?.L0) {

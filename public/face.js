@@ -114,9 +114,9 @@ export function capturePose(lm, w, h, viewW = w, viewH = h) {
   const nx = (lm[1].x - (a.x + b.x) / 2) * w, ny = (lm[1].y - (a.y + b.y) / 2) * h;
   const yaw = (nx * dx + ny * dy) / (iod * iod);
   const faceHeight = Math.hypot((lm[152].x - lm[10].x) * w, (lm[152].y - lm[10].y) * h);
-  const facing = Math.abs(yaw) < 0.16 && Math.abs(b.z - a.z) * w < 0.28 * iod &&
-    Math.abs(lm[152].z - lm[10].z) * w < 0.4 * faceHeight;
-  return { iod, yaw, framed, facing };
+  // 1 = as far as the head may turn or nod for a photo
+  const turn = Math.max(Math.abs(yaw) / 0.16, Math.abs(b.z - a.z) * w / (0.28 * iod), Math.abs(lm[152].z - lm[10].z) * w / (0.4 * faceHeight));
+  return { iod, yaw, framed, turn, facing: turn < 1 };
 }
 
 export function captureHint(pose) {
