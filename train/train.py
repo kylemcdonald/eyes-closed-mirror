@@ -18,11 +18,12 @@ WIDTHS = {64: (32, 64, 128, 192), 128: (24, 48, 96, 160, 224)}
 def rnd(n, lo, hi, dev): return torch.rand(n, 1, 1, 1, device=dev) * (hi - lo) + lo
 
 
-def crop(a, b, size, jitter):
-    """Cut the same patch from both, slightly shifted, zoomed, turned and stretched (as if the landmarks were a bit off)."""
+def crop(a, b, size, jitter, wide=1.0):
+    """Cut the same patch from both, slightly shifted, zoomed, turned and stretched (as if the landmarks were a bit off).
+    `wide`: up to this much more of the face around the eye."""
     n, dev = len(a), a.device
     j = lambda s: (torch.randn(n, device=dev) * s).clamp(-2.5 * s, 2.5 * s) if jitter else torch.zeros(n, device=dev)
-    ang, z = j(0.05), torch.exp(j(0.07)) / ZOOM; ar = torch.exp(j(0.03))
+    ang, z = j(0.05), torch.exp(j(0.07)) / ZOOM * (1 + (wide - 1) * torch.rand(n, device=dev)); ar = torch.exp(j(0.03))
     m = torch.stack([torch.stack([z * ar * ang.cos(), -z * ang.sin(), j(0.03)], 1), torch.stack([z * ang.sin(), z / ar * ang.cos(), j(0.03)], 1)], 1)
     g = F.affine_grid(m, (n, 3, size * 2, size * 2), align_corners=False)
     if jitter:  # other faces: the brow lower over the eye or higher above it, and everything a little out of shape
@@ -143,6 +144,7 @@ def main():
     p.add_argument('--gan-start', type=float, default=0.25); p.add_argument('--minutes', type=float, default=1e9); p.add_argument('--check', type=int, default=1000)
     p.add_argument('--covers', type=float, default=0.5, help='share of patches with a hand or object in front')
     p.add_argument('--shut', type=float, default=0.1, help='share of patches where the eye is closed already')
+    p.add_argument('--wide', type=float, default=1.0, help='show up to this much more of the face around the eye')
     p.add_argument('--hue', type=float, default=1.5, help='weight of the loss against patches of wrong color')
     p.add_argument('--resume', help='start from the weights of this run')
     a = p.parse_args()
@@ -193,7 +195,7 @@ def main():
             validate(step)
             if step == a.steps or time.time() - t0 > a.minutes * 60: break
         i = torch.randint(len(A), (a.batch,), device=dev)
-        x, y = crop(A[i].float() / 255, B[i].float() / 255, a.size, True)
+        x, y = crop(A[i].float() / 255, B[i].float() / 255, a.size, True, a.wide)
         x = torch.where(torch.rand(len(x), 1, 1, 1, device=dev) < a.shut, y, disguise(x))  # an eye that is already closed stays as it is
         x, y, _ = covers.lay(x, y, a.covers) if covers else (x, y, None)
         x, y = camera(x, y)
