@@ -76,9 +76,8 @@ export class PhotoGuard {
     if (hand > HAND) this.handAt = t;
     const covered = t - this.handAt < CLEAR; // no patience with a hand: it would be in the picture for as long as the visitor stays
     if (covered) this.covered += passed; else this.spent += passed;
-    // Frames from before the hands were known may have one in front of the eyes. If there is one now, or if the best frame is
-    // older than it takes to lower a hand, look again.
-    if (this.blind && hand !== null && (hand > HAND || t - (this.best?.t ?? t) > 500)) this.best = null;
+    // Frames from before the hands were known may have one in front of the eyes, also if there is none any more: it may have just gone.
+    if (this.blind && hand !== null) this.best = null;
     this.blind = hand === null;
     const tight = room < ROOM || seen < SEEN, why = covered ? EYES : tight ? CENTER : !pose.facing ? FACE : speed > SPEED ? STILL : '';
     // A good frame is better than any other, and any other is better than one with a hand. Among those it counts how much is

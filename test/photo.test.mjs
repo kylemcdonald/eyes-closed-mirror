@@ -86,8 +86,13 @@ test('a hand that never leaves may be none: then there is a photo, until there i
 test('as long as nobody knows about hands there is no photo, and none of a hand once it is known', () => {
   const r = visit((k) => ({ sharp: k < 20 ? 90 : 10, hand: k < 20 ? null : k < 50 ? 0.4 : 0 }));
   assert.ok(r.kept >= 58 && r.at > 58, JSON.stringify(r)); assert.deepEqual(r.hints, ['Show both eyes']);
-  const calm = visit((k) => ({ sharp: k === 15 ? 20 : 10, hand: k < 20 ? null : 0 })); // no hand: no time lost, and the sharpest frame of just now
-  assert.deepEqual(calm, { kept: 15, at: 20, hints: [] });
+  const calm = visit((k) => ({ sharp: k === 15 ? 20 : 10, hand: k < 20 ? null : 0 })); // no hand: no time lost
+  assert.deepEqual(calm, { kept: 20, at: 20, hints: [] });
+});
+
+test('a hand that goes away just before the hands are known is not in the photo', () => { // about 1 in 40 visits that start with a hand over the eyes
+  const r = visit((k) => ({ sharp: k === 12 ? 90 : 10, hand: k < 20 ? null : 0 }));
+  assert.ok(r.kept >= 20 && r.at <= 28, JSON.stringify(r));
 });
 
 test('somebody else starts from the beginning', () => {
