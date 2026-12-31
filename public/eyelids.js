@@ -70,9 +70,9 @@ function changed(x, y, o, n, border) {
 }
 
 // The network's lids are smoother than grainy skin: it paints at 192 px, and noise can't be guessed. So they get the grain that is
-// missing: noise as strong as on the skin just below the eye, with the same blots and as colorful. Only as much as is missing, in
-// two sizes of blots, so clean photos stay as they are. It is made up, not copied from there: a copy of fine wrinkles looks like
-// cracks in the lid.
+// missing: noise as strong as in the rest of the face, with the same blots and as colorful. Only as much as is missing, in two sizes
+// of blots, so clean photos stay as they are. It is made up, not copied from the skin: a copy of fine wrinkles looks like cracks in
+// the lid.
 const GRAIN = [0.6, 1.5, 4]; // the edges of the two sizes, in photo pixels
 function blurred(v, w, h, s) {
   const r = Math.ceil(2.5 * s), k = Float32Array.from({ length: 2 * r + 1 }, (_, i) => Math.exp(-((i - r) ** 2) / (2 * s * s))), sum = k.reduce((a, b) => a + b);
@@ -88,14 +88,34 @@ function blurred(v, w, h, s) {
   }
   return a;
 }
-// How much a band varies, but not because of a lash or a wrinkle. The median says nothing about the few large values, and noise is
-// everywhere, while skin is wrinkled in some places: so it is measured in small squares, and the calm ones count.
+const light = (d, i) => 0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2], PARTS = [light, (d, i) => d[i] - light(d, i), (d, i) => d[i + 2] - light(d, i)]; // brightness, red, blue
+function bandsOf(data, w, h, part) {
+  const v = new Float32Array(w * h); for (let i = 0; i < v.length; i++) v[i] = part(data, 4 * i);
+  const b = GRAIN.map((s) => blurred(v, w, h, s)); return [0, 1].map((s) => b[s].map((x, i) => x - b[s + 1][i]));
+}
+// How much a band varies, but not because of a lash or a wrinkle: the median says nothing about the few large values. Measured in
+// small squares, of which the calm ones count.
 const TILE = 12;
 function spread(v, where, n) {
   const tiles = new Map();
   for (const i of where) { const k = Math.floor(i / n / TILE) * 1000 + Math.floor((i % n) / TILE); let t = tiles.get(k); if (!t) tiles.set(k, t = []); t.push(Math.abs(v[i])); }
   const d = [...tiles.values()].filter((t) => t.length > TILE * TILE / 2).map((t) => t.sort((a, b) => a - b)[t.length >> 1]).sort((a, b) => a - b);
-  return 1.4826 * (d[Math.floor(d.length * 0.3)] ?? 0);
+  return d.length ? 1.4826 * d[Math.floor(d.length * 0.3)] : null;
+}
+// The noise of the camera. It is the same everywhere in the face, while pores, wrinkles and stubble are not: so it is what is there
+// in the calmest of these places: forehead, cheeks, below the eyes. [part][band]
+function noiseOf(photo, lm, iod) {
+  const W = photo.width, H = photo.height, c = document.createElement('canvas'), x = c.getContext('2d', { willReadFrequently: true }), at = (i, dy = 0) => [lm[i].x * W, lm[i].y * H + dy * iod];
+  const w = c.width = Math.max(26, Math.round(0.36 * iod)), h = c.height = Math.max(26, Math.round(0.2 * iod)), all = Array.from({ length: w * h }, (_, i) => i).filter((i) => i % w > 3 && i % w < w - 4 && i >= 4 * w && i < (h - 4) * w); // not the edges
+  let least = null;
+  for (const [cx, cy] of [at(151), at(50), at(280), at(145, 0.27), at(374, 0.27)]) {
+    if (cx < w / 2 || cy < h / 2 || cx > W - w / 2 || cy > H - h / 2) continue;
+    x.drawImage(photo, Math.round(w / 2 - cx), Math.round(h / 2 - cy)); const { data } = x.getImageData(0, 0, w, h);
+    let mean = 0; for (const i of all) mean += light(data, 4 * i) / all.length; if (mean > 235 || mean < 10) continue; // no noise where it is too bright or too dark for any
+    const here = PARTS.map((part) => bandsOf(data, w, h, part).map((b) => spread(b, all, w) ?? 0));
+    least = least ? least.map((p, i) => p.map((v, s) => Math.min(v, here[i][s]))) : here;
+  }
+  return least;
 }
 // Noise with blots of these two sizes, as strong as 1: for the brightness and for two colors. It can be laid next to itself.
 const FIELD = 192;
@@ -116,28 +136,24 @@ export async function regrain(photo, out, lm, rest = null) {
   const W = photo.width, H = photo.height, ctx = out.getContext('2d', { willReadFrequently: true }), added = [];
   const iod = Math.hypot((lm[33].x - lm[263].x) * W, (lm[33].y - lm[263].y) * H), n = Math.round(SPAN * iod), h = Math.round(1.12 * n), up = 0.12;
   if (n < 24) return added;
+  const camera = noiseOf(photo, lm, iod); await rest?.();
+  if (!camera?.flat().some((v) => v > 0.05)) return added;
   const cut = (img) => { const c = document.createElement('canvas'); c.width = n; c.height = h; const x = c.getContext('2d', { willReadFrequently: true }); return (m) => { x.setTransform(m); x.imageSmoothingQuality = 'high'; x.drawImage(img, 0, 0); return x.getImageData(0, 0, n, h); }; };
   for (const eye of EYES) {
     // level patches, n px wide like the network's but at the photo's scale. `up` moves the eye up, so that they reach the cheek
-    const m = patchMatrix(lm, eye, W, H, n, 1, -up), a = cut(photo)(m), b = cut(out)(m), size = n * h;
-    const lid = [], skin = [], mask = new Float32Array(size);
+    const m = patchMatrix(lm, eye, W, H, n, 1, -up), b = cut(out)(m), size = n * h;
+    const lid = [], mask = new Float32Array(size);
     for (let j = 0, i = 0; j < h; j++) for (let k = 0; k < n; k++, i++) {
       const x = (k + 0.5) / n * 2 - 1, y = (j + 0.5) / n * 2 - 1 + 2 * up; // -1..1 in the network's patch
       const t = Math.max(0, Math.min(1, (1 - Math.hypot(x / 0.86, (y + 0.04) / 0.66)) / 0.3)); mask[i] = t * t * (3 - 2 * t);
       if ((x / 0.55) ** 2 + ((y + 0.05) / 0.5) ** 2 < 1 && y > -0.42 && y < 0.02) lid.push(i); // above the lashes
-      if (Math.abs(x) < 0.75 && y > 0.62 && j < h - 4) skin.push(i);
     }
-    if (skin.length < 50 || lid.length < 50) continue;
+    if (lid.length < 50) continue;
     const grain = new Float32Array(size * 3), note = [];
-    const light = (d, i) => 0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2], parts = [light, (d, i) => d[i] - light(d, i), (d, i) => d[i + 2] - light(d, i)]; // brightness, red, blue
     for (let c = 0; c < 3; c++) {
-      const bands = [];
-      for (const { data } of [a, b]) {
-        const v = new Float32Array(size); for (let i = 0; i < size; i++) v[i] = parts[c](data, 4 * i);
-        const w = GRAIN.map((s) => blurred(v, n, h, s)); bands.push([0, 1].map((s) => w[s].map((x, i) => x - w[s + 1][i]))); await rest?.();
-      }
+      const has = bandsOf(b.data, n, h, PARTS[c]); await rest?.();
       for (let s = 0; s < 2; s++) {
-        const want = spread(bands[0][s], skin, n), is = spread(bands[1][s], lid, n), k = want > 0.05 ? Math.sqrt(Math.max(0, want * want - is * is)) : 0, field = noise()[c][s]; note.push(+want.toFixed(2), +is.toFixed(2));
+        const want = camera[c][s], is = spread(has[s], lid, n) ?? 0, k = want > 0.05 ? Math.sqrt(Math.max(0, want * want - is * is)) : 0, field = noise()[c][s]; note.push(+want.toFixed(2), +is.toFixed(2));
         if (k) for (let i = 0; i < size; i++) if (mask[i]) grain[i * 3 + c] += k * mask[i] * field[(Math.floor(i / n) % FIELD) * FIELD + (i % n + (eye === EYES[0] ? 0 : 97)) % FIELD];
       }
     }
