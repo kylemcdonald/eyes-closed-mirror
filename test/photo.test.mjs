@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { PhotoGuard, placed, steps, SPEED } from '../public/photo.js';
+import { PhotoGuard, handShare, placed, steps, SPEED } from '../public/photo.js';
 import { capturePose, EYE_L, EYE_R } from '../public/face.js';
 
 // A face looking at the camera, eyes 100 px apart, in a picture of 720 x 1280
@@ -57,20 +57,29 @@ test('nobody gets stuck: whoever never holds still or looks up at a tablet gets 
   assert.ok(turned.kept === 50 && turned.at < 95, JSON.stringify(turned)); assert.deepEqual(turned.hints, ['Face the camera']);
 });
 
-test('a hand in front of an eye is never the better photo, however sharp its edges are', () => {
-  const r = visit((k) => ({ hand: k < 60 ? 0.3 : 0, sharp: k < 60 ? 40 : 10 }));
-  assert.ok(r.kept >= 60, JSON.stringify(r)); assert.deepEqual(r.hints, ['Show both eyes']);
+test('a hand in front of an eye is never in the photo because the time is up', () => {
+  for (const seconds of [2, 4, 7]) {
+    const gone = seconds * 30, r = visit((k) => ({ hand: k < gone ? 0.3 * (1 - k / gone) + 0.012 : 0, sharp: k < gone ? 40 : 10 }));
+    assert.ok(r.kept >= gone + 8 && r.at <= gone + 20, `${seconds} s: ${JSON.stringify(r)}`); assert.deepEqual(r.hints, ['Show both eyes']);
+  }
+  // whoever moved around before the hand came still has the frames from then
+  const before = visit((k) => ({ lm: face(200 + 8 * (k % 40)), hand: k > 80 && k < 130 ? 0.3 : 0 }));
+  assert.ok(before.kept < 81 || before.kept > 135, JSON.stringify(before));
+});
+
+test('a hand that never leaves may be none: then there is a photo, until there is a better one', () => {
   const always = visit((k) => ({ hand: k === 20 ? 0.1 : 0.4, sharp: k === 20 ? 10 : 20 }));
-  assert.equal(always.kept, 20);
+  assert.ok(always.kept === 20 && always.at > 230 && always.at < 250, JSON.stringify(always));
+  assert.equal(visit(() => ({ hand: 0.4, must: true })).at, null);
+  const later = visit((k) => ({ hand: k < 200 ? 0.4 : 0, must: true, hold: 700 }));
+  assert.ok(later.kept >= 208 && later.at > 225 && later.at < 235, JSON.stringify(later));
 });
 
 test('as long as nobody knows about hands there is no photo, and none of a hand once it is known', () => {
   const r = visit((k) => ({ sharp: k < 20 ? 90 : 10, hand: k < 20 ? null : k < 50 ? 0.4 : 0 }));
-  assert.ok(r.kept >= 50 && r.at > 50, JSON.stringify(r)); assert.deepEqual(r.hints, ['Show both eyes']);
+  assert.ok(r.kept >= 58 && r.at > 58, JSON.stringify(r)); assert.deepEqual(r.hints, ['Show both eyes']);
   const calm = visit((k) => ({ sharp: k === 15 ? 20 : 10, hand: k < 20 ? null : 0 })); // no hand: no time lost, and the sharpest frame of just now
   assert.deepEqual(calm, { kept: 15, at: 20, hints: [] });
-  const stays = visit((k) => ({ hand: k < 100 ? null : 0.4 })); // and nobody gets stuck
-  assert.ok(stays.at > 100 && stays.at <= 146, JSON.stringify(stays));
 });
 
 test('somebody else starts from the beginning', () => {
@@ -82,4 +91,11 @@ test('sharpness: an edge counts more than its blurred copy, and the seam between
   const w = 40, h = 20, make = (f) => { const d = new Uint8ClampedArray(w * h * 4); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) d.fill(f(x), 4 * (y * w + x), 4 * (y * w + x) + 3); return d; };
   assert.ok(steps(make((x) => (x % 20 < 10 ? 50 : 150)), w, h) > 1.5 * steps(make((x) => 50 + 100 * Math.max(0, Math.min(1, (x % 20 - 7) / 6))), w, h));
   assert.equal(steps(make((x) => (x < 20 ? 50 : 150)), w, h), 0);
+});
+
+test('the hand is looked for on the whole patch around each eye, and nowhere else', () => {
+  const n = 64, rect = [260 / W, 540 / H, 200 / W, 200 / H], lm = face(), at = (x, y, r) => { const m = new Uint8Array(n * n); for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) if (Math.hypot(260 + (i + 0.5) / n * 200 - x, 540 + (j + 0.5) / n * 200 - y) < r) m[j * n + i] = 255; return handShare(m, n, rect, lm, W, H); };
+  assert.equal(at(360, 600, 0), 0); assert.ok(at(310, 640, 20) > 0.2); // on the eye
+  assert.ok(at(300, 670, 7) > 0.01); // a fingertip below it
+  assert.equal(at(360, 720, 12), 0); // on the mouth
 });

@@ -426,6 +426,7 @@ export class FusedTracker {
     this.snapPx = 12;    // if detection and prediction disagree by more than this (median), re-sync
     this.mode = 'affine'; // 'affine': all points follow one robust affine fit of the flow; 'points': per-point flow
     this.head = new RigidHead(nRef);
+    this.bare = 0;         // frames in a row without anything in front of the face
     this.rigidOn = true;   // allow rigid mode at all (?rigid=0 turns it off for comparisons)
     this.wantRigid = false; // set by the caller each frame
     this.rigid = false; this.clearFrames = 0;
@@ -597,6 +598,9 @@ export class FusedTracker {
     const n = this.n, hd = this.head;
     let covered = 0; for (let i = 0; i < n; i++) covered += this.ignore[i];
     const trustDet = det && covered < 0.2 * n;
+    // Nothing is in front of the face, and hasn't been for a moment. A point or two on the jaw always count as covered: by the neck.
+    this.bare = this.eyeCover < 0.02 && covered < 0.06 * n ? this.bare + 1 : 0;
+    const clear = trustDet && this.bare > 3;
     const R0 = hd.R.slice(), s0 = hd.s, t0 = hd.t.slice(), tmp = [0, 0];
     const restore = () => { hd.R.set(R0); hd.s = s0; hd.t = t0.slice(); };
     const sane = (relocated = false) => Number.isFinite(hd.s + hd.t[0] + hd.t[1] + hd.R[0] + hd.R[4] + hd.R[8]) && hd.s > 0.5 && hd.s < 2 &&
@@ -698,16 +702,19 @@ export class FusedTracker {
       this.farDet = e > 0.28 * span ? (consistent ? 2 : 1) : 0;
       this.detX = cx; this.detY = cy;
       this.badDet = trustDet && e > this.reanchorPx ? this.badDet + 1 : 0;
-      const strong = this.farDet >= 2;
+      // The camera was swung around: the flow has lost the face, but the detector finds it in this very frame. The doubts above
+      // are about hands. Waiting for a second detection in the same place left the eyes behind for as long as the swing lasted.
+      const strong = this.farDet >= 2 || (clear && !ok);
       let gain = 0;
       if (!ok) gain = trustDet ? 0.66 : 0.46;
       else if (source === 'previous frame') gain = trustDet ? 0.21 : 0.09;
       if (this.badDet >= 3) gain = Math.max(gain, 0.3);
       if (this.chained > 6 && !trustDet && e > 0.06 * span) gain = Math.max(gain, 0.3);
-      if (this.farDet) gain = strong ? 1 : 0;
+      if (this.farDet || strong) gain = strong ? 1 : 0;
+      else if (clear && source === 'previous frame' && e > 0.06 * span) gain = 0.8;
       if (gain) {
         const inliers = hd.inliers, rms = hd.rms;
-        const limit = strong ? Infinity : span * (ok ? 0.1 : 0.18);
+        const limit = strong || clear ? Infinity : span * (ok ? 0.1 : 0.18);
         for (let i = 0; i < n; i++) {
           const j = 2 * i;
           const dx = det[j] - this.mXY[j], dy = det[j + 1] - this.mXY[j + 1];

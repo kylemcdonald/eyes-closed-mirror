@@ -61,14 +61,19 @@ The face tracker starts as the page loads. The photo then waits for the camera's
 | Eyes large enough | over 40 px between the outer corners, always | Move closer |
 | Room around the eyes, in distances between the outer corners (d) | 0.3 d to the edge of the picture, 0.15 d to the edge of the screen | Center your face |
 | Face towards the camera: nose along the eye line, depth across the eyes and from forehead to chin | about 20° | Face the camera |
-| No hand in front of the eyes or brows (a photo waits up to 1.5 s for the hand mask to start) | 5% | Show both eyes |
+| No hand on the patches around the eyes, for 0.3 s (a photo waits up to 1.5 s for the hand mask to start) | 1% | Show both eyes |
 | Head still, over 120 ms | 0.7 d per second | Hold still |
 
 Of the frames that pass, the one with the sharpest eyes becomes the photo. As long as the network is still downloading, a
 better one replaces it, at no cost. After 3 s with both eyes in the picture the best frame so far has to do, so that nobody gets stuck: somebody
-who can't hold still, or a tablet at a fixed angle. While a hint shows and everything is loaded, the bar all but stops.
+who can't hold still, or a tablet at a fixed angle. A hand is different: those 3 s don't count while one is in the way, because it
+would stay in the picture for the whole visit. Only after 8 s, when it may be no hand at all, there is a photo with it, and the next clear
+frame replaces it. The same goes for a photo from before the hand mask was running, if it turns out to have a hand in it.
+While a hint shows and everything is loaded, the bar all but stops.
 The camera frame and its landmarks stay local, unless `?api=true` is set. Then the editor receives one face crop.
 
+`bench/hand-photo.mjs` pulls a hand away from the face, in 15 ways, and looks for it in the photo that was used: none has more than
+a fingertip at the very margin (1%), before it was 8. If the hand stays there is a photo for now, or none if the face isn't found behind it. Of 361 synthetic people without a hand, 2 count as having one, and none of 38 with very dark skin.
 `bench/photo.mjs` has the reasons for the limits. With the eyes less than 0.2 d below the top edge the network needs three
 tries instead of 1.5 and leaves some eyes open; within 0.2 d of the bottom edge the face is often not found at all. Motion
 doesn't keep the eyes from closing, but 2% of d during the exposure costs a quarter of the fine detail on the lids. In four recordings with moving
@@ -264,6 +269,11 @@ Mirror controls are hidden by default: **double-tap the bottom right corner** (o
 same camera frame, so the two always show the same moment. With a mouse, double-click instead.
 Keys: space = capture now, r = reset, d = cycle debug view (`?view=occlusion` shows the hand mask), f = fullscreen.
 Demo params: `&lat=4800` simulated edit latency, `&motion=still|fast|turn`, `&occlusion=0`.
+`node bench/jumps.mjs` swings the camera around like a phone in the hand, with motion blur, rolling shutter and 17 or 30 frames a second. The
+optical flow loses the face then, and the face model finds it in the same frame. Since a rule against phantom faces in a hand no longer applies without a hand, the
+eyes are as exact on the way as the model itself: usually within 5% of the eye distance, 6% in the worst twentieth of the frames. Before, they
+could be left behind by more than the whole eye distance for as long as a very fast swing lasted.
+
 Tracking benchmark: `/?demo=synthetic-3&bench=300&motion=fast` (results in the console, and `window.__bench`).
 
 ## Replay a local recording

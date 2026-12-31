@@ -13,7 +13,7 @@ import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { createLive } from './live.js';
 import { Progress, TIMES, PAUSE, course, countDownloads } from './progress.js';
 import { NoseEdge } from './nose.js';
-import { PhotoGuard, sharpness, HOLD } from './photo.js';
+import { PhotoGuard, HAND, handShare, sharpness, HOLD } from './photo.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
 const phone = matchMedia('(pointer: coarse)').matches;
@@ -243,6 +243,44 @@ function grabFrame(t) {
 // Demo: the still test face drifts and turns slightly so the tracking + warp are actually exercised.
 // motion=fast is a quick head shake: up to ~35 px/frame at 30 fps, +-7 deg roll, +-8% scale.
 const fastMotion = params.get('motion') === 'fast';
+// motion=jump: the camera is swung from one place to the next and stops, the way a phone in the hand does. The whole picture
+// moves. &jump: how far, in distances between the eyes; &swing: ms it takes; &shutter: ms each row is exposed; &readout: ms from
+// the first row to the last; &fps: camera frames a second. All of it known exactly, so the error is too.
+const num = (name, or) => +(params.get(name) ?? or);
+const JUMP = params.get('motion') === 'jump' && { far: num('jump', 0.8), swing: num('swing', 180), shutter: num('shutter', 16), readout: num('readout', 15), rest: num('rest', 700), eyes: num('eyes', 200) };
+const BENCH_FPS = num('fps', 30);
+function jumpAt(t) {
+  const place = (k) => { // where the camera rests after the k-th swing: anywhere, but `far` from the last place and on the screen
+    if (k <= 0) return [0, 0, 0];
+    const at = (JUMP.places ??= [[0, 0, 0]]);
+    while (at.length <= k) {
+      const [x, y] = at.at(-1), r = Math.sin(at.length * 127.1) * 43758.5453, u = r - Math.floor(r); let a = u * 2 * Math.PI, to;
+      const d = JUMP.far * JUMP.eyes, ok = ([p, q]) => Math.abs(p) < W / 2 - JUMP.eyes && Math.abs(q) < H / 2 - JUMP.eyes * 0.9;
+      for (let i = 0; i < 24; i++, a += Math.PI / 12) if (ok(to = [x + d * Math.cos(a), y + d * Math.sin(a)])) break;
+      at.push([...to, (u - 0.5) * 0.3]);
+    }
+    return at[k];
+  };
+  const k = Math.floor(t / JUMP.rest), u = Math.max(0, Math.min(1, (t - k * JUMP.rest) / JUMP.swing)), e = u * u * (3 - 2 * u), a = place(k - 1), b = place(k);
+  const s = JUMP.eyes / (demoEyes?.iod ?? 300);
+  return { cx: W / 2 + a[0] + (b[0] - a[0]) * e, cy: H / 2 + a[1] + (b[1] - a[1]) * e, rot: a[2] + (b[2] - a[2]) * e, s, k, since: t - k * JUMP.rest };
+}
+// Each row of a frame is exposed a little later than the one above it, and for a while: the middle row around the time t.
+function drawJump(c, t) {
+  const strips = JUMP.readout ? 24 : 1, times = Math.max(1, Math.round(JUMP.shutter / 2)), layer = (JUMP.layer ??= document.createElement('canvas'));
+  if (layer.width !== W || layer.height !== H) { layer.width = W; layer.height = H; }
+  const x = layer.getContext('2d');
+  for (let n = 0; n < strips; n++) {
+    x.setTransform(1, 0, 0, 1, 0, 0); x.save(); x.beginPath(); x.rect(0, Math.floor(n * H / strips), W, Math.ceil(H / strips)); x.clip();
+    for (let i = 0; i < times; i++) {
+      const T = demoTransform(t + JUMP.readout * ((n + 0.5) / strips - 0.5) + JUMP.shutter * ((i + 0.5) / times - 0.5));
+      x.globalAlpha = 1 / (i + 1); x.setTransform(1, 0, 0, 1, 0, 0); x.fillStyle = '#ddd'; x.fillRect(0, 0, W, H);
+      x.translate(T.cx, T.cy); x.rotate(T.rot); x.scale(T.s, T.s); x.drawImage(demoImg, -demoImg.width / 2, -demoImg.height / 2);
+    }
+    x.restore();
+  }
+  c.drawImage(layer, 0, 0);
+}
 function demoTransform(t) {
   const τ = t / 1000, TAU = 2 * Math.PI;
   if (fastMotion) return {
@@ -257,6 +295,7 @@ function demoTransform(t) {
     rot: 0.04 * Math.sin(TAU * 0.11 * τ), s: (H / demoImg.height) * (1 + 0.04 * Math.sin(TAU * 0.06 * τ)),
     yaw: +(params.get('turnyaw') ?? 0.35) * Math.sin(TAU * 0.13 * τ), pitch: 0.18 * Math.sin(TAU * 0.21 * τ + 1),
   };
+  if (JUMP) return jumpAt(t);
   if (params.get('motion') === 'still') return { cx: W / 2, cy: H / 2, rot: 0.03, s: H / demoImg.height };
   return {
     cx: W / 2 + Math.sin(t * 0.0007) * 60, cy: H / 2 + Math.sin(t * 0.0011) * 20,
@@ -352,8 +391,17 @@ function handPose(t) {
   const u = (p - p0) / (p1 - p0), e = u * u * (3 - 2 * u);
   return a.map((v, i) => v + (b[i] - v) * e);
 }
+// &hand=most&leave=4&to=down: the hand is there from the start, and after 3 s it is pulled away within 4 s. `to`: down, up, side
+const LEAVE = params.has('leave') && { ms: 1000 * params.get('leave'), to: { down: [0.1, 1.1], up: [-0.1, -1.1], side: [-1, 0.15] }[params.get('to') ?? 'down'], from: null };
 function drawDemoHand(c, t) {
   if (!handImg?.complete || !demoEyes) return;
+  if (LEAVE) {
+    LEAVE.from ??= t; const gone = Math.max(0, (t - LEAVE.from - 3000) / LEAVE.ms), w = demoImg.width; if (gone > 1) return;
+    c.translate(w * (LEAVE.to[0] * gone + 0.004 * Math.sin(t / 110)), w * (LEAVE.to[1] * gone + 0.004 * Math.sin(t / 170)));
+    if (demoCover) c.drawImage(handImg, 0, 0, w, demoImg.height);
+    else { const h = 2.4 * demoEyes.iod, v = h * handImg.width / handImg.height; c.drawImage(handImg, demoEyes.r[0] + 0.35 * demoEyes.iod - v / 2, demoEyes.r[1] - 0.45 * h, v, h); }
+    return;
+  }
   if (demoCover) {
     const s = (t / 1000) % 12, ease = (u) => { u = Math.max(0, Math.min(1, u)); return u * u * (3 - 2 * u); };
     const away = 1 - ease((s - 1) / 0.7) + ease((s - 9.5) / 0.7), w = demoImg.width;
@@ -394,9 +442,10 @@ function drawDemo(t) {
     ctx.translate(T.cx, T.cy); ctx.rotate(T.rot); ctx.scale(T.s, T.s);
     ctx.translate(-demoImg.width / 2, -demoImg.height / 2);
   };
-  if (turn) { drawDemoMesh(T); c.save(); toFace(c); drawDemoHand(c, t); c.restore(); }
+  if (JUMP) drawJump(c, t);
+  else if (turn) { drawDemoMesh(T); c.save(); toFace(c); drawDemoHand(c, t); c.restore(); }
   else { c.save(); toFace(c); c.drawImage(demoImg, 0, 0); drawDemoHand(c, t); c.restore(); }
-  if (demoHand && bench) {
+  if (demoHand && (bench || LEAVE)) {
     handGT ??= Object.assign(document.createElement('canvas'), { width: W, height: H });
     const g = handGT.getContext('2d', { willReadFrequently: true });
     g.clearRect(0, 0, W, H); g.save(); toFace(g); drawDemoHand(g, t); g.restore();
@@ -781,21 +830,21 @@ function eyeBand(pts) {
 // They do unless the points ended up somewhere else.
 async function segment(pts, early) {
   const { crops } = eyeBand(pts);
-  if (!gpu?.trusted) return occ.seg ? crops.map(segmentCrop) : null;
+  if (!gpu?.trusted) return occ.seg ? crops.map((c, i) => segmentCrop(c, i)) : null;
   const [a] = early?.rects ?? [], [b] = crops;
   const fits = a && Math.hypot(a.x - b.x + (a.s - b.s) / 2, a.y - b.y + (a.s - b.s) / 2) < 0.1 * b.s && Math.abs(a.s / b.s - 1) < 0.2;
   return (fits ? early : await gpu.masks(frameSource, crops, debugOn)).read();
 }
 // One crop with MediaPipe, in the same form as gpu.js: 0-255 for not face skin (live) and for hand or sleeve (body).
 const cropLayers = [];
-function segmentCrop({ x, y, s }, i) {
+function segmentCrop({ x, y, s }, i, frame = frameSource) {
   const L = (cropLayers[i] ??= {
     canvas: Object.assign(document.createElement('canvas'), { width: OCC_N, height: OCC_N }),
     live: new Uint8Array(OCC_N * OCC_N), body: new Uint8Array(OCC_N * OCC_N),
   });
   L.ctx ??= L.canvas.getContext('2d', { alpha: false });
   L.ctx.fillStyle = '#808080'; L.ctx.fillRect(0, 0, OCC_N, OCC_N);
-  drawSquare(L.ctx, frameSource, x, y, s, OCC_N);
+  drawSquare(L.ctx, frame, x, y, s, OCC_N);
   const r = occ.seg.segment(L.canvas), get = (c) => r.confidenceMasks[c].getAsFloat32Array();
   const body = get(SEG_BODY_SKIN), clothes = get(SEG_CLOTHES), face = get(SEG_FACE_SKIN);
   for (let i = 0; i < L.live.length; i++) { L.body[i] = 255 * Math.min(1, body[i] + clothes[i]); L.live[i] = 255 * Math.max(0, Math.min(1, 1 - face[i])); }
@@ -1038,6 +1087,7 @@ const guard = new PhotoGuard(() => {
   const c = kept.canvas; if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
   kept.ctx ??= c.getContext('2d', { alpha: false, willReadFrequently: true }); kept.ctx.drawImage(frameSource, 0, 0);
   kept.result = kept.now;
+  if (LEAVE && handGT) { kept.gt ??= document.createElement('canvas'); kept.gt.width = W; kept.gt.height = H; kept.gt.getContext('2d').drawImage(handGT, 0, 0); }
 });
 
 const guide = $('#guide');
@@ -1304,7 +1354,7 @@ function reset(reason) {
   nextCapture = reason === 'face-return' ? reason : 'reset';
   trace?.note('reset', { cause: nextCapture });
   if (state.phase === 'generating' || state.phase === 'ready') bar.step('face');
-  state.genId++; state.target = 0; state.phase = 'idle'; guard.reset(); state.takes = 0; state.best = null; resetFilters();
+  state.genId++; state.target = 0; state.phase = 'idle'; guard.reset(); state.takes = 0; state.best = null; state.makeshift = state.unchecked = false; resetFilters();
 }
 
 // &detdrop=1 (demo): the detector loses the face 60% of the time while a hand is in front, in bursts, as it does on a
@@ -1356,23 +1406,42 @@ function update(result, t) {
 }
 
 // Is this frame good enough for the photo, or is there a better one? After the hand mask, which belongs to the same frame.
-let handsBy; // until when a photo waits for the hand mask
+// For bench/hand-photo.mjs: how much of the photo that was really used is hand, from the drawing itself
+function notePhoto() {
+  const d = kept.gt?.getContext('2d').getImageData(0, 0, W, H).data, mask = new Uint8Array(W * W); if (d) for (let i = 0; i < W * H; i++) mask[i] = d[4 * i + 3];
+  const lm = kept.result.faceLandmarks[0], s = document.createElement('canvas'), k = Math.hypot((lm[33].x - lm[263].x) * W, (lm[33].y - lm[263].y) * H) * 2; s.width = 480; s.height = 240;
+  s.getContext('2d').drawImage(kept.canvas, (lm[33].x + lm[263].x) / 2 * W - k / 2, (lm[33].y + lm[263].y) / 2 * H - k / 4, k, k / 2, 0, 0, 480, 240);
+  (window.__photos ??= []).push({ share: handShare(mask, W, [0, 0, 1, W / H], lm, W, H), ms: Math.round(performance.now() - begunAt), makeshift: state.makeshift, unchecked: state.unchecked, jpg: s.toDataURL('image/jpeg', 0.9) });
+}
+// A photo from before the hand mask was there: look for a hand in it now, and if there is one, for a better photo.
+async function checkPhoto() {
+  if (!state.unchecked || state.phase !== 'ready' || !occ.ready) return;
+  state.unchecked = false; const lm = kept.result.faceLandmarks[0], crops = eyeBand(bandOf(lm)).crops;
+  const [{ body, x, y, s }] = gpu?.trusted ? await (await gpu.masks(kept.canvas, crops)).read() : [segmentCrop(crops[0], 0, kept.canvas)];
+  state.makeshift = handShare(body, OCC_N, [x / W, y / H, s / W, s / H], lm, W, H) > HAND;
+}
+const hands = { left: 1500, seen: 0 }; // ms with a face that a photo still waits for the hand mask to start
 function considerPhoto(result, t) {
   const lm = !dropped(t) && result?.faceLandmarks?.[0];
-  if (!lm || (state.phase !== 'idle' && state.phase !== 'watching')) return;
+  const again = state.phase === 'ready' && state.makeshift && !API; // the photo has a hand in it: look for a better one
+  if (!lm || (state.phase !== 'idle' && state.phase !== 'watching' && !again)) return;
   if (!settings.auto) { state.phase = 'idle'; return; }
-  // The hand mask starts at about the time of the first photo. Give it a moment, but don't make anybody wait for it.
-  if (photoWorks && exposure.settled) handsBy ??= performance.now() + 1500;
-  const coming = settings.occlusion && !occ.on && !occ.none && !(performance.now() > handsBy);
-  const first = !state.revealed, hand = occ.on ? occ.frac : coming ? null : 0, blink = eyesClosedScore(result) ?? 0;
-  state.phase = 'watching'; kept.now = result;
+  // The hand mask starts at about the time of the first photo. Give it a moment, but don't make anybody wait for it. That is a
+  // moment with a face: behind a hand there is one now and then, and it takes a few frames with one to start. Once it runs, it
+  // is only missing in the first frame with a face.
+  if (photoWorks && exposure.settled && !occ.ready && t - hands.seen < 500) hands.left -= t - hands.seen;
+  hands.seen = t;
+  const coming = settings.occlusion && !occ.on && !occ.none && (occ.ready || hands.left > 0);
+  const first = !state.revealed, hand = occ.on ? handShare(occ.buf, OCC_N, occ.rect, lm, W, H) : coming ? null : 0, blink = eyesClosedScore(result) ?? 0;
+  if (!again) state.phase = 'watching';
+  kept.now = result; state.hand = hand;
   const { hint, take } = guard.look({ lm, w: W, h: H, viewW: canvas.clientWidth || W, viewH: canvas.clientHeight || H, pose: faceMetrics(lm), t,
-    sharp: () => sharpness(frameSource, lm, W, H), hold: first ? HOLD.first : HOLD.later, hand,
-    blocked: first ? '' : hand > 0.05 ? 'hands down' : blink >= 0.45 ? 'eyes open please' : '' });
+    sharp: () => sharpness(frameSource, lm, W, H), hold: first ? HOLD.first : HOLD.later, hand, must: again,
+    blocked: !first && !again && blink >= 0.45 ? 'eyes open please' : '' });
   if (!exposure.settled && !exposure.run) guard.best = null; // the light in this frame is still changing
   state.message = hint || 'hold still';
   if (first) guideCapture(hint);
-  if (take && guard.best && photoWorks && exposure.settled && performance.now() >= (state.retryAt || 0)) capture(kept.result, nextCapture, kept.canvas);
+  if (take && guard.best && photoWorks && exposure.settled && performance.now() >= (state.retryAt || 0)) { state.makeshift = guard.best.covered; state.unchecked = !occ.on && !occ.none && settings.occlusion; if (LEAVE) notePhoto(lm); capture(kept.result, again ? 'better' : nextCapture, kept.canvas); }
 }
 
 // Debug: what self-occlusion removes from the band in the current frame. Renders the band with and without it and
@@ -1563,7 +1632,11 @@ function benchStep(lm, t) {
   const T = demoTransform(t);
   const truth = new Float32Array(STABLE.length * 2);
   const R = demoRot(T);
-  STABLE.forEach((idx, i) => { const [x, y] = demoMap(T, bench.L0[i][0], bench.L0[i][1], bench.L0[i][2], R); truth[2 * i] = x; truth[2 * i + 1] = y; });
+  STABLE.forEach((idx, i) => {
+    let [x, y] = demoMap(T, bench.L0[i][0], bench.L0[i][1], bench.L0[i][2], R);
+    if (JUMP) for (let k = 0; k < 4; k++) [x, y] = demoMap(demoTransform(t + JUMP.readout * (y / H - 0.5)), ...bench.L0[i]); // when its row was exposed
+    truth[2 * i] = x; truth[2 * i + 1] = y;
+  });
   const est = {
     detector: lm ? STABLE.flatMap((idx) => [lm[idx].x * W, lm[idx].y * H]) : null,
     output: (lm || tracker.pts) && state.sure > 0 ? Array.from(livePts, (v, i) => v * (i % 2 ? H : W)) : null,
@@ -1579,7 +1652,8 @@ function benchStep(lm, t) {
         S.ev += err[i] * v; S.vv += v * v;
       }
       if (S.prevE) for (let i = 0; i < truth.length; i += 2) S.d.push(Math.hypot(err[i] - S.prevE[i], err[i + 1] - S.prevE[i + 1]));
-      if (name === 'output') { let m = 0; for (let i = 0; i < truth.length; i += 2) m += Math.hypot(err[i], err[i + 1]); (bench.timeline ??= []).push([bench.k, +(m / (truth.length / 2)).toFixed(1), lm ? 1 : 0, +(occ.frac || 0).toFixed(2),
+      if (name === 'output') { let m = 0; for (let i = 0; i < truth.length; i += 2) m += Math.hypot(err[i], err[i + 1]); if (JUMP) (bench.jumps ??= []).push({ k: T.k, since: Math.round(T.since), err: m / (truth.length / 2), moved: Math.hypot(truth[0] - bench.prevTruth[0], truth[1] - bench.prevTruth[1]), rigid: tracker.rigid, source: tracker.source, alpha: tracker.stats.alpha, med: tracker.stats.med, on: state.sure, hand: occ.on ? occ.frac : 0, found: lm ? STABLE.reduce((a, idx, i) => a + Math.hypot(lm[idx].x * W - truth[2 * i], lm[idx].y * H - truth[2 * i + 1]), 0) / STABLE.length : null });
+        (bench.timeline ??= []).push([bench.k, +(m / (truth.length / 2)).toFixed(1), lm ? 1 : 0, +(occ.frac || 0).toFixed(2),
         tracker.rigid ? 1 : 0, tracker.stats.inliers ?? 0, +(tracker.stats.rms ?? 0).toFixed(2), tracker.ignore.reduce((x, y) => x + y, 0),
         lm ? +(STABLE.reduce((acc, idx, i) => acc + Math.hypot(lm[idx].x * W - truth[2 * i], lm[idx].y * H - truth[2 * i + 1]), 0) / STABLE.length).toFixed(1) : -1]); }
       S.prevE = err; S.frames.push(err);
@@ -1618,7 +1692,7 @@ function benchStep(lm, t) {
         missed: bench.N - S.frames.length,
       };
     }
-    out.timeline = bench.timeline; out.lid = bench.lid;
+    out.jumps = bench.jumps; out.timeline = bench.timeline; out.lid = bench.lid;
     window.__bench = out; console.log('BENCH', JSON.stringify(out));
   }
 }
@@ -1653,7 +1727,7 @@ async function see(t) {
 
   updateOcclusion(pts, wanted && pts ? await segment(pts, early) : null);
   if (occ.on) { occ.last = performance.now() - t1; occ.ms += (occ.last - occ.ms) * 0.1; }
-  if (imageLM) considerPhoto(lastResult, t);
+  if (imageLM) { await checkPhoto(); considerPhoto(lastResult, t); }
   if (pts && lm && !dropped(t) && (!occ.on || occ.frac < 0.01) && (!tracker.wantRigid || FORCE_RIGID)) tracker.remember(ref3d);
   if (occ.on && occ.frac > 0.1) state.occludedAt = t;
   if (bench?.L0) {
@@ -1711,7 +1785,7 @@ async function loop(t) {
       const from = performance.now();
       if (bench) {
         if (window.__bench) return; // done
-        t = bench.k * 1000 / 30;     // deterministic simulated 30 fps, independent of how fast the page runs
+        t = bench.k * 1000 / BENCH_FPS; // deterministic simulated 30 fps, independent of how fast the page runs
       } else t = Math.max(t, lastT);
       fresh = !(dbg?.paused && !dbg.takeStep()) && grabFrame(t);
       if (fresh) await see(t);
@@ -1814,7 +1888,7 @@ function showError(msg) {
         requestAnimationFrame(loop);
       }
     }
-    window.__ecm = { state, settings, tracker, occ, depth, selfOccDiff, get live() { return live; }, get speed() { return { fps, trackMs, behind }; }, get gpu() { return gpu; } }; // for debugging / automated screenshots
+    window.__ecm = { state, settings, tracker, guard, occ, depth, selfOccDiff, get live() { return live; }, get speed() { return { fps, trackMs, behind }; }, get gpu() { return gpu; } }; // for debugging / automated screenshots
   } catch (e) {
     trace?.error(e);
     console.error(e);
