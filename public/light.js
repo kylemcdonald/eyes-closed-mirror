@@ -2,14 +2,15 @@
 // the lids to the brightness and color of the skin around them, so more or less of the same light is fine. What it can't do is
 // move the shading: light from one side instead of from everywhere, or a face that was in the dark and now faces a lamp.
 //
-// Twelve spots on the forehead, the cheeks and the nose are compared with the same spots in the photo, a few times a second.
+// Twelve spots on the forehead, the cheeks and the nose are compared with the same spots in the photo, several times a second.
 const N = 32, SPAN = 1.6; // the face around the eyes, cut out level, this many distances between the outer eye corners wide
 const SPOTS = [[-0.36, -0.5], [0, -0.55], [0.36, -0.5], [-0.5, 0.3], [0.5, 0.3], [-0.27, 0.32], [0.27, 0.32], [-0.36, 0.56], [0.36, 0.56], [0, 0.12], [-0.15, 0.42], [0.15, 0.42]];
 const FLOOR = 0.006;         // added to the brightness (0..1, linear): differences between black and nearly black don't count
 // In stops (a factor of 2 each). Measured on eight test people: from here on the lids of the old photo are visibly off, by 4 to 17 of 255
 // in the worst place. Half as much light, warm light or 1.3 times as much light: 1 to 4.
 export const LIMIT = { pattern: 0.35, brighter: 0.65, darker: 1.8 };
-const CHECK = 200;           // ms from one look to the next
+const CHECK = [66, 200];     // ms from one look to the next: the first, or longer where a look takes more than SHARE of the time
+const SHARE = 0.02;
 const STEADY = 500;          // ms without a change: not while the head turns, a shadow passes or the camera adjusts its exposure
 const WANDER = 2000;         // ms with other shading, after which it may still get brighter and darker: some rooms and cameras never settle
 const SWAP = 1000;           // ms from one change back to an earlier photo to the next
@@ -48,18 +49,21 @@ export function score(a, b) {
 }
 
 export class LightWatch {
-  constructor() { this.reset(); }
+  constructor() { this.cost = 0; this.reset(); }
+  get every() { return Math.max(CHECK[0], Math.min(CHECK[1], this.cost / SHARE)); }
+  // How long a look took. Some browsers only count whole ms, so it is an average.
+  spent(ms) { this.cost += (Math.min(ms, 20) - this.cost) * (this.cost ? 0.1 : 1); }
   reset() { this.photo = null; this.log = []; this.next = this.rest = 0; this.wanted = false; this.score = 0; this.taken = []; this.other = this.guess = null; this.swapped = -1e9; }
   // There is a new photo, taken in this light.
   took(light, t) {
-    this.photo = light; this.log = []; this.wanted = false; this.other = null; this.next = t + CHECK;
+    this.photo = light; this.log = []; this.wanted = false; this.other = null; this.next = t + this.every;
     this.taken = this.taken.filter((v) => t - v < 60000); this.pause(PAUSE * 1.6 ** this.taken.length, t); this.taken.push(t);
   }
   pause(ms, t) { this.rest = t + Math.min(ms, 20000); this.wanted = false; }
   due(t) { return !!this.photo && t >= this.next; }
   // Returns whether there should be another photo.
   look(light, t) {
-    this.next = t + CHECK; this.score = score(this.photo, light);
+    this.next = t + this.every; this.score = score(this.photo, light);
     this.log.push([t, light]); while (this.log.length > 1 && t - this.log[1][0] >= STEADY) this.log.shift();
     this.other = change(this.photo, light).pattern < LIMIT.pattern ? null : this.other ?? t;
     const loose = this.other !== null && t - this.other >= WANDER ? 2.5 : 1;

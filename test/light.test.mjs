@@ -4,10 +4,11 @@ import { LightWatch, change, score, spots, LIMIT } from '../public/light.js';
 
 const even = new Float32Array(12).fill(-3), side = Float32Array.from([0.9, 0, -0.9, 1, -1, 0.7, -0.7, 1, -1, 0, 0.6, -0.6], (v) => -3 + v);
 const plus = (v, by) => v.map((x) => x + by);
-// Looks at `light(t)` every 200 ms. Returns the times at which it wants another photo, which it then gets.
+// A camera with 30 frames a second. Returns the times at which it wants another photo, which it then gets. `cost`: ms for each look
+let cost = 0.4;
 function watch(light, seconds, gets = true) {
-  const w = new LightWatch(), at = []; w.took(light(0), 0);
-  for (let t = 200; t < seconds * 1000; t += 200) if (w.due(t) && w.look(light(t), t)) { at.push(t); if (gets) w.took(light(t), t); }
+  const w = new LightWatch(), at = []; w.spent(cost); w.took(light(0), 0);
+  for (let f = 1, t; (t = f * 100 / 3) < seconds * 1000; f++) if (w.due(t) && w.look(light(t), t)) { at.push(t); if (gets) w.took(light(t), t); }
   return at;
 }
 
@@ -21,18 +22,21 @@ test('a strand of hair or a reflection on glasses is no other light', () => {
   const v = even.slice(); v[1] = -7; v[5] = 0; assert.ok(score(even, v) < 0.2);
 });
 
-test('one new photo once the new light has settled, and it is the one to compare with from then on', () => {
+for (const ms of [0.4, 2.4, 9]) test('one new photo once the new light has settled, and it is the one to compare with from then on' + ` (${ms} ms for a look)`, () => {
+  cost = ms;
   const at = watch((t) => (t < 5000 ? even : side), 30); assert.equal(at.length, 1); assert.ok(at[0] >= 5400 && at[0] <= 6000, String(at));
   assert.deepEqual(watch((t) => plus(even, -t / 60000), 30), []); // the evening comes
 });
 
-test('nothing while the light moves: a shadow that passes, a flickering room, the exposure of the camera', () => {
+for (const ms of [0.4, 2.4, 9]) test('nothing while the light moves: a shadow that passes, a flickering room, the exposure of the camera' + ` (${ms} ms for a look)`, () => {
+  cost = ms;
   assert.deepEqual(watch((t) => (t > 5000 && t < 5400 ? side : even), 20), []);
   assert.deepEqual(watch((t) => (Math.floor(t / 300) % 2 ? side : even), 60), []);
   assert.deepEqual(watch((t) => plus(even, t > 5000 ? 1.2 * Math.exp((5000 - t) / 700) : 0), 20), []);
 });
 
-test('a room that never settles: a new photo for light from the side all the same, but none for the wandering', () => {
+for (const ms of [0.4, 2.4, 9]) test('a room that never settles: a new photo for light from the side all the same, but none for the wandering' + ` (${ms} ms for a look)`, () => {
+  cost = ms;
   const wander = (t) => 0.4 * Math.sin(t / 122) + 0.1 * Math.sin(t / 39);
   assert.deepEqual(watch((t) => plus(even, wander(t)), 60), []);
   const at = watch((t) => plus(t < 5000 ? even : side, wander(t)), 30); assert.ok(at.length >= 1 && at[0] >= 6900 && at[0] < 10000, String(at));
@@ -58,8 +62,14 @@ test('light that keeps changing between two photos: no more than one change a se
   assert.ok(n <= 20, String(n));
 });
 
-test('back and forth all the time: fewer and fewer photos', () => {
+for (const ms of [0.4, 2.4, 9]) test('back and forth all the time: fewer and fewer photos' + ` (${ms} ms for a look)`, () => {
+  cost = ms;
   const at = watch((t) => (Math.floor(t / 4000) % 2 ? side : even), 60); assert.ok(at.length >= 3 && at.length <= 8, String(at));
+});
+
+test('looks as often as it costs no more than 2% of the time, 5 to 15 times a second', () => {
+  const rate = (ms) => { const w = new LightWatch(); for (let i = 0; i < 60; i++) w.spent(ms); w.took(even, 0); let n = 0; for (let t = 0; t < 10000; t += 1000 / 60) if (w.due(t)) { w.look(even, t); n++; } return n / 10; };
+  assert.ok(rate(0.4) > 12 && rate(0.4) <= 15.2, String(rate(0.4))); assert.ok(rate(2) > 8 && rate(2) <= 10, String(rate(2))); assert.ok(rate(15) >= 4.5 && rate(15) <= 5, String(rate(15)));
 });
 
 test('the spots are where the face is, and black is as good as nearly black', () => {

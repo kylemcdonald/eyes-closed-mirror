@@ -101,8 +101,8 @@ The log has the reason (`eyelids-failed`: memory, download, wrong answer, runtim
 ### When the light changes
 
 The composite matches the lids to the brightness and color of the skin around them. What it can't do is move the shading: somebody
-who turns from a dim room towards a window has light from one side, and lids from a photo without it. So five times a second
-`public/light.js` compares twelve spots on the forehead, the cheeks and the nose with the same spots in the photo, in stops.
+who turns from a dim room towards a window has light from one side, and lids from a photo without it. So up to 15 times a second
+(at least 5, so that it takes no more than 2% of the device's time) `public/light.js` compares twelve spots on the forehead, the cheeks and the nose with the same spots in the photo, in stops.
 If they are spread differently (0.35), or all much brighter (0.65) or much darker (1.8), for half a second without changing further, there is
 a new photo, under the same conditions as the first one but without a hint or a time limit. The old lids stay until the new ones are
 ready, and turn into them within 0.35 s: the finished picture with the new photo is laid over the finished picture with the old one,
@@ -182,7 +182,9 @@ decide how much of the lid should be visible through gaps between fingers.
   The tracker refreshes both mask crops when it makes that correction.
 - The renderer retains the fused pose on display refreshes between camera
   frames. The overlay fades after 1.5 seconds without a detection or a
-  reliable lock (adjust with `&hold=` in milliseconds). While hands are
+  reliable lock (adjust with `&hold=` in milliseconds). When a hand
+  is over the eyes it fades after 0.12 seconds (`&lost=`): the eyes are hidden then, and in
+  dim light the lids were as often beside them as on them. While hands are
   still visible the tracker keeps matching the clean reference through
   the grace period, even if the overlay has faded out.
 - Each eye learns a small grayscale template in coordinates aligned to its
