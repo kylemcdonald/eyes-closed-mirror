@@ -1,6 +1,7 @@
 // Time every stage of the mirror on the device that runs it. See "Profile a phone" in the README.
 //   node bench/profile.mjs                      serve it over https; open the address on the phone and tap BEGIN
 //   node bench/profile.mjs --browser webkit     run the camera-free demo here instead (or chromium)
+// ?people=2 on the address (or --query people=2): one person, then two, in a minute, with the real network closing the eyes.
 // The page is the real app with bench/profile-browser.js appended to mirror.js. The "edit" is the visitor's own
 // photo, unedited, so nothing is sent to an image model and no picture leaves the phone: only timings come back.
 import http from 'node:http';
@@ -13,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 
 const { values: opt } = parseArgs({ options: {
   port: { type: 'string', default: '8443' }, browser: { type: 'string' }, query: { type: 'string', default: '' },
-  http: { type: 'boolean' }, label: { type: 'string', default: '' }, touch: { type: 'boolean' },
+  http: { type: 'boolean' }, label: { type: 'string', default: '' }, touch: { type: 'boolean' }, isolate: { type: 'boolean' }, executable: { type: 'string' },
 } });
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const out = path.join(root, 'data', 'profile');
@@ -26,14 +27,14 @@ if (!fs.existsSync(clip)) {
     '-filter_complex', "[1]scale=900:900[f];[0][f]overlay=x='-90+30*sin(t*1.57)':y='190+20*cos(t*1.57)'", '-t', '4', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-y', clip]);
 }
 
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.jpg': 'image/jpeg', '.png': 'image/png', '.mp4': 'video/mp4' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.jpg': 'image/jpeg', '.png': 'image/png', '.mp4': 'video/mp4', '.wasm': 'application/wasm' };
 let finished, heard = Date.now(), lastWords = 'nothing';
 const done = new Promise((resolve) => { finished = resolve; });
 
 async function handler(req, res) {
   const url = new URL(req.url, 'http://x');
-  // Cross-origin isolation sharpens Safari's timer from 1 ms to 20 us
-  const headers = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp', 'Cache-Control': 'no-store' };
+  // --isolate: cross-origin isolation sharpens Safari's timer from 1 ms to 20 us, but the live site isn't isolated
+  const headers = { ...(opt.isolate ? { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' } : {}), 'Cache-Control': 'no-store' };
   if (req.method === 'POST') {
     const chunks = []; for await (const c of req) chunks.push(c);
     const body = Buffer.concat(chunks).toString();
@@ -54,7 +55,7 @@ async function handler(req, res) {
   if (url.pathname === '/api/models') return res.writeHead(200, { ...headers, 'Content-Type': 'application/json' }).end('{"models":[]}');
   // Anyone on the network can ask, so serve only the app and the pictures the demo uses
   const p = url.pathname === '/' ? '/index.html' : url.pathname;
-  const file = p === '/profile/face.mp4' ? clip : /^\/bench\/(faces|hands|out\/\w[\w.-]*)\/[\w-]+\.(jpg|png)$/.test(p) ? path.join(root, p) : /^(\/\w[\w.-]*)+$/.test(p) && !p.startsWith('/bench/') ? path.join(root, 'public', p) : null;
+  const file = p === '/profile/face.mp4' ? clip : p === '/bench/pair.js' ? path.join(root, p) : /^\/bench\/(faces|hands|out\/\w[\w.-]*)\/[\w-]+\.(jpg|png)$/.test(p) ? path.join(root, p) : /^(\/\w[\w.-]*)+$/.test(p) && !p.startsWith('/bench/') ? path.join(root, 'public', p) : null;
   if (!file || !fs.existsSync(file) || fs.statSync(file).isDirectory()) return res.writeHead(404, headers).end();
   let body = fs.readFileSync(file);
   if (url.pathname === '/mirror.js') body = Buffer.concat([body, Buffer.from('\n'), fs.readFileSync(path.join(root, 'bench/profile-browser.js'))]);
@@ -73,10 +74,11 @@ function print(r) {
   const pad = (s, n) => String(s).padEnd(n), num = (v, n = 8) => (v == null ? '-' : v.toFixed(1)).padStart(n);
   console.log(`\n${r.device} · ${r.agent}\n${r.width}x${r.height} camera frames${r.camera ? '' : ' (synthetic)'} · screen ${r.refresh?.toFixed(0)} Hz · timer ${r.timerUs?.toFixed(0)} us · models on ${r.models}`);
   for (const [name, p] of Object.entries(r.phases)) {
-    console.log(`\n${name}: ${p.fps.toFixed(1)} fps${p.camera ? ` of the camera's ${p.camera.toFixed(1)}` : ''} (${p.frames} frames, ${p.detected} with a face) · drawn ${p.behind.toFixed(1)} ms after it was copied, ${(p.waiting ?? 0).toFixed(1)} of that waiting for the GPU${p.looks ? ` · looked for the landmarks ${p.looks.toFixed(2)} times a frame` : ''} · ${p.late} frames drawn with results from another frame`);
+    console.log(`\n${name}: ${p.fps.toFixed(1)} fps${p.camera ? ` of the camera's ${p.camera.toFixed(1)}` : ''} (${p.frames} frames, ${p.detected} with a face) · longest standstill ${p.gap?.toFixed(0) ?? '-'} ms${p.both == null ? '' : ` · both with closed eyes in ${Math.round(100 * p.both)}%`} · drawn ${p.behind.toFixed(1)} ms after it was copied, ${(p.waiting ?? 0).toFixed(1)} of that waiting for the GPU${p.looks ? ` · looked for the landmarks ${p.looks.toFixed(2)} times a frame` : ''} · ${p.late} frames drawn with results from another frame`);
     console.log(pad('  stage', 46) + '    mean  median     p90');
     for (const [k, s] of Object.entries(p.stages)) if (s.mean >= 0.05) console.log(pad('  ' + '  '.repeat(k.split('>').length - 1) + k.split('>').at(-1), 46) + num(s.mean) + num(s.median) + num(s.p90));
   }
+  if (r.closed?.length) console.log(`\neyes closed (${r.where?.backend}${r.where?.beside ? ', in a worker' : ''}): ${r.closed.map((c) => `${c.ms} ms with ${c.tries} ${c.tries === 1 ? 'try' : 'tries'}`).join(', ')}${r.arrived ? ` · the second person had closed eyes ${(r.arrived / 1000).toFixed(1)} s after arriving` : ''}`);
   const c = r.compared;
   if (c) console.log('\nWebGPU against MediaPipe on this device:', c.error ?? `landmarks ${c.landmarks == null ? 'NOT FOUND' : `${(100 * c.landmarks).toFixed(2)}% of the eye distance apart`} · masks agree on ${c.masks.map((v) => (100 * v).toFixed(2) + '%').join(' and ')} of pixels`);
 }
@@ -101,8 +103,8 @@ if (!opt.browser) console.log(`Profiler on ${base}  (camera)   ${base}?demo=synt
 else {
   const playwright = await import('playwright');
   // the real GPU: headless Chromium would otherwise fall back to software rendering
-  const args = opt.browser === 'chromium' ? ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-unsafe-webgpu'] : [];
-  const browser = await playwright[opt.browser].launch({ args, ...(opt.browser === 'chromium' ? { channel: 'chromium' } : {}) });
+  const args = opt.browser === 'chromium' ? [...(process.platform === 'darwin' ? ['--use-angle=metal'] : ['--use-angle=vulkan', '--enable-features=Vulkan']), '--enable-gpu', '--ignore-gpu-blocklist', '--enable-unsafe-webgpu'] : [];
+  const browser = await playwright[opt.browser].launch({ args, ...(opt.browser === 'chromium' ? { channel: 'chromium' } : {}), ...(opt.executable ? { executablePath: opt.executable } : {}) });
   try {
     const page = await browser.newPage({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 3, hasTouch: !!opt.touch });
     page.on('pageerror', (e) => console.error('  [error]', e.message));

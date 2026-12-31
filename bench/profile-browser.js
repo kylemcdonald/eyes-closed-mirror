@@ -2,6 +2,8 @@
 // as it always does. Once the eyes are on screen this times every stage of its loop, then the same loop with the models
 // on MediaPipe. It also checks two things on this very device: that no frame is drawn with results from another frame, and
 // that both ways of running the models give the same answers.
+// With &people=2 it is another measurement: the mirror for one person, for two, and how long the network takes to close the
+// eyes. The second person is a made-up face next to the real one, so nobody else has to be there.
 {
   const now = () => performance.now();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -16,17 +18,20 @@
   const say = (s) => { box.textContent = s; post('log', s); };
   addEventListener('error', (e) => post('log', `error: ${e.message} ${e.filename}:${e.lineno}`));
   addEventListener('unhandledrejection', (e) => post('log', `rejected: ${e.reason?.stack || e.reason}`));
+  const closed = []; // each time the network has closed the eyes: how long it took
   for (const k of ['warn', 'info']) { // what the mirror says about its models
     const own = console[k];
-    console[k] = (...a) => { own.apply(console, a); if (/WebGPU|models on|segmenter/.test(a[0])) post('log', a.map((v) => v?.message ?? v).join(' ')); };
+    console[k] = (...a) => { own.apply(console, a); const c = /^eyes closed on this device in (\d+) ms \((\w+)\), (\d+) tries/.exec(a[0]); if (c) closed.push({ at: now(), ms: +c[1], on: c[2], tries: +c[3] }); if (/WebGPU|models on|segmenter/.test(a[0])) post('log', a.map((v) => v?.message ?? v).join(' ')); };
   }
 
   // ---------------------------------------------------------------- spans: wall-clock time per stage
   // The loop does one thing after another, also while it waits for the GPU, so stages can simply be nested.
+  const PAIR = TWO; let alone = false; // two people, and whether the loop is the one for one person all the same
   const rec = { on: false, halt: false, cur: null, stack: [], rows: [], start: 0, looks: 0 };
   const span = (name, f) => function (...args) {
     const row = rec.cur;
     if (!row) return f.apply(this, args);
+    if (PAIR && !alone) return together(row, name, () => f.apply(this, args));
     const key = [...rec.stack, name].join('>'), t = now();
     rec.stack.push(name);
     const end = () => { row[key] = (row[key] || 0) + now() - t; rec.stack.pop(); };
@@ -36,6 +41,15 @@
     end();
     return r;
   };
+  // For two, the same stage runs twice at the same time: from the start of the first to the end of the last.
+  const open = {};
+  function together(row, name, f) {
+    const o = open[name] ??= { n: 0, t: 0 }; if (!o.n++) o.t = now();
+    const end = () => { if (!--o.n) row[name] = (row[name] || 0) + now() - o.t; };
+    let r; try { r = f(); } catch (e) { end(); throw e; }
+    if (r?.then) return r.then((v) => { end(); return v; }, (e) => { end(); throw e; });
+    end(); return r;
+  }
   const wrap = (o, k, name) => { o[k] = span(name, o[k]); };
 
   // Note which camera frame a result was made from.
@@ -50,9 +64,21 @@
     if (rec.halt) return false; // the comparison has the page to itself
     rec.cur = rec.on ? {} : null; rec.stack = []; rec.start = now(); rec.looks = 0;
     const fresh = copy(t);
+    if (fresh && guest) guest(t);
     if (fresh) frame++; else rec.cur = null;
     return fresh;
   };
+  let guest = null; // draws the made-up second person into the camera picture
+  if (PAIR) {
+    const see2 = seeBoth, paint2 = paintBoth;
+    seeBoth = (t) => (alone ? see(t) : see2(t));
+    paintBoth = (t, fresh) => {
+      if (alone) return paint(t, fresh);
+      paint2(t, fresh); const shown = people.length ? [0, 1].filter((k) => { use(k); const v = crowded[k].lm && !crowded[k].hide && lids && state.amount * state.sure > 0.5; return v; }).length : 0; use(0);
+      if (fresh && rec.cur) rec.rows.push({ start: rec.start, end: now(), face: crowded.some((c) => c.lm), active: shown > 0, shown, looks: 0, late: false, stages: rec.cur });
+      rec.cur = null;
+    };
+  }
   const draw = paint;
   paint = (t, fresh) => {
     draw(t, fresh);
@@ -106,6 +132,7 @@
       behind: stats(used.map((r) => r.end - r.start)).mean, waiting: stats(used.map(waits)).mean,
       looks: stats(used.map((r) => r.looks)).mean, late: used.filter((r) => r.late).length,
       stages: Object.fromEntries(keys.sort((a, b) => (order(a) < order(b) ? -1 : 1)).map((k) => [k, stats(used.map((r) => r.stages[k] || 0))])),
+      gap: Math.max(...rows.slice(1).map((r, i) => r.start - rows[i].start)), // the longest time the picture stood still
       timeline: rows.map((r) => [Math.round(r.start - rows[0].start), +(r.end - r.start).toFixed(1)]),
     };
   }
@@ -147,10 +174,29 @@
   }
 
   // ---------------------------------------------------------------- the "edit" is the photo itself
-  if (!demo) requestEdit = async (photo) => {
+  if (!demo && !PAIR) requestEdit = async (photo) => {
     await sleep(300);
     return { blob: await new Promise((r) => photo.toBlob(r, 'image/jpeg', 0.9)), apiMs: null, model: 'unedited' };
   };
+
+  // ---------------------------------------------------------------- one person, then two
+  async function onePersonThenTwo(r, S, run, hold) {
+    const pause = () => idle(), both = (n) => rec.rows.filter((q) => q.shown === n).length;
+    const { cutHead } = await import('/bench/pair.js'), im = new Image(); im.src = '/bench/faces/synthetic-2.jpg'; await im.decode();
+    alone = true; hold(1, 'one person'); await sleep(1500); await run('one person', 1.5 * S);
+    await pause(); alone = false; hold(2, 'ready for a second person, nobody there'); await sleep(1500); await run('for two, one person there', 0.75 * S);
+    await pause(); const head = cutHead(im, imageLM), p = crowd.slots[0].place ?? { x: W / 2, y: H / 2, d: W / 4 }, d = Math.min(0.75 * p.d, 0.15 * Math.max(W, 0.6 * H));
+    // where there is most room: beside the face, or in the corner furthest away
+    const at = [[0.18, 0.2], [0.82, 0.2], [0.18, 0.5], [0.82, 0.5], [0.18, 0.8], [0.82, 0.8]].map(([x, y]) => [Math.max(1.2 * d, Math.min(W - 1.2 * d, x * W)), Math.max(1.6 * d, Math.min(H - 1.8 * d, y * H))]).sort((a, b) => Math.hypot(b[0] - p.x, b[1] - p.y) - Math.hypot(a[0] - p.x, a[1] - p.y))[0];
+    const from = now(); guest = (t) => { const f = d / head.d, a = 0.04 * Math.sin(t / 1100); frameCtx.setTransform(f * Math.cos(a), f * Math.sin(a), -f * Math.sin(a), f * Math.cos(a), at[0] + 5 * Math.sin(t / 700), at[1] + 4 * Math.sin(t / 900)); frameCtx.drawImage(head.c, -head.x, -head.y); frameCtx.setTransform(1, 0, 0, 1, 0, 0); };
+    hold(3, 'a second person comes in, made up'); r.guest = { x: Math.round(at[0]), y: Math.round(at[1]), eyes: Math.round(d), own: Math.round(p.d) };
+    const before = collect(5); r.phases['the second person arrives'] = await before; // with the photo of the second one
+    while (now() - from < 15000 && !(people[1]?.lids && people[1].state.phase === 'ready')) await sleep(100);
+    r.arrived = people[1]?.lids ? Math.round(r.closed.at(-1)?.at - from) : null; post('partial', JSON.stringify(r));
+    hold(4, 'two people'); await run('two people', 1.75 * S);
+    r.phases['two people'].both = both(2) / Math.max(1, rec.rows.length);
+    await pause(); guest = null; alone = true; use(0); hold(5, 'one person again'); await sleep(700); await run('one person, again', S);
+  }
 
   (async () => {
     while (!(state.phase === 'ready' && state.revealed && occ.ready && state.amount === 1)) await sleep(100);
@@ -160,12 +206,12 @@
       models: gpu?.trusted ? 'WebGPU' : 'MediaPipe', renderer: gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER), phases: {} };
     { let a = now(), b, step = Infinity; for (let i = 0; i < 200; i++) { while ((b = now()) === a); step = Math.min(step, b - a); a = b; if (step < 0.01) break; } r.timerUs = step * 1000; }
     if (phone) awake();
+    r.closed = closed; r.people = PAIR ? 2 : 1; r.where = eyelids ? { ...(await eyelids.then(({ backend, beside, size }) => ({ backend, beside, size }), () => null)) } : null;
     const S = +(params.get('seconds') ?? 8), run = async (name, seconds) => { r.phases[name] = await collect(seconds); post('partial', JSON.stringify(r)); };
-    const parts = gpu ? 4 : 1, hold = (i, what) => say(`${i} of ${parts}: ${what}\nHold the phone as you normally would.`);
-    hold(1, `the new mirror, models on ${r.models}`);
-    await sleep(1000);
-    await run(`the new mirror (${r.models})`, S);
-    if (gpu) {
+    const parts = PAIR ? 5 : gpu ? 4 : 1, hold = (i, what) => say(`${i} of ${parts}: ${what}\nHold the phone as you normally would.`);
+    if (PAIR) await onePersonThenTwo(r, S, run, hold);
+    else { hold(1, `the new mirror, models on ${r.models}`); await sleep(1000); await run(`the new mirror (${r.models})`, S); }
+    if (gpu && !PAIR) {
       hold(2, 'the mirror as it was before');
       occ.seg ??= await createSegmenter();
       await onMediaPipe(true, () => run('as it was (MediaPipe, hand crops taking turns)', S * 0.75));
@@ -178,7 +224,7 @@
     say('You can put the phone down.');
     rec.halt = true; await idle();
     { const t = []; for (let i = 0; i < 40; i++) t.push(await raf()); r.refresh = 1000 / stats(t.slice(1).map((v, i) => v - t[i])).median; } // 30 means Low Power Mode
-    if (gpu) r.compared = await compare().catch((e) => ({ error: String(e?.message || e) }));
+    if (gpu && !PAIR) r.compared = await compare().catch((e) => ({ error: String(e?.message || e) }));
     rec.halt = false;
     await post('result', JSON.stringify(r));
     box.textContent = 'Done, results sent. Thank you.\n\n' + Object.entries(r.phases).map(([k, p]) => `${k}\n  ${p.fps.toFixed(1)} fps, ${p.behind.toFixed(0)} ms behind the camera, ${p.late} of ${p.detected} frames out of step`).join('\n');

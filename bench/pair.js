@@ -29,20 +29,22 @@ const SCENES = {
   third: (t, at, ms) => [[2, 0.5, 1.4 - 1.0 * ramp(t, at, ms) + ramp(t, at + 5000, ms), 0.6], [1, 0.76, 0.47, 1], [0, 0.24, 0.47, 1]],
 };
 
+// The head on its own, faded out around it, and where the eyes are in it
+export function cutHead(im, landmarker) {
+  const lm = landmarker?.detect(im).faceLandmarks?.[0]; if (!lm) return null;
+  const p = (i) => [lm[i].x * im.width, lm[i].y * im.height], [ax, ay] = p(33), [bx, by] = p(263), [lx] = p(234), [rx] = p(454), [, ty] = p(10), [, cy] = p(152);
+  const c = Object.assign(document.createElement('canvas'), { width: im.width, height: im.height }), x = c.getContext('2d'), w = 0.72 * (rx - lx), h = 0.72 * (cy - ty);
+  x.translate((lx + rx) / 2, (ty + cy) / 2 - 0.06 * (cy - ty)); x.scale(w, h); const g = x.createRadialGradient(0, 0, 0.9, 0, 0, 1); g.addColorStop(0, '#000'); g.addColorStop(1, '#0000'); x.fillStyle = g; x.fillRect(-2, -2, 4, 4);
+  x.setTransform(1, 0, 0, 1, 0, 0); x.globalCompositeOperation = 'source-in'; x.drawImage(im, 0, 0);
+  return { c, x: (ax + bx) / 2, y: (ay + by) / 2, d: Math.hypot(bx - ax, by - ay) };
+}
+
 export async function createPair(first, params, detector) {
   const names = [params.get('demo'), params.get('demo2'), params.get('demo3')].filter(Boolean), num = (k, or) => +(params.get(k) ?? or);
   const images = [first, ...(await Promise.all(names.slice(1).map(async (n) => { const i = new Image(); i.src = `/bench/faces/${n}.jpg`; await i.decode(); return i; })))];
   const scene = SCENES[params.get('scene') ?? 'still'], at = 1000 * num('at', 8), ms = 1000 * num('within', 1.2), size = num('size', 130), heads = [];
   let start = null, now = [];
-  // The head on its own, faded out around it
-  const head = (k) => heads[k] ??= (() => {
-    const im = images[k], lm = detector()?.detect(im).faceLandmarks?.[0]; if (!lm) return null;
-    const p = (i) => [lm[i].x * im.width, lm[i].y * im.height], [ax, ay] = p(33), [bx, by] = p(263), [lx] = p(234), [rx] = p(454), [, ty] = p(10), [, cy] = p(152);
-    const c = Object.assign(document.createElement('canvas'), { width: im.width, height: im.height }), x = c.getContext('2d'), w = 0.72 * (rx - lx), h = 0.72 * (cy - ty);
-    x.translate((lx + rx) / 2, (ty + cy) / 2 - 0.06 * (cy - ty)); x.scale(w, h); const g = x.createRadialGradient(0, 0, 0.9, 0, 0, 1); g.addColorStop(0, '#000'); g.addColorStop(1, '#0000'); x.fillStyle = g; x.fillRect(-2, -2, 4, 4);
-    x.setTransform(1, 0, 0, 1, 0, 0); x.globalCompositeOperation = 'source-in'; x.drawImage(im, 0, 0);
-    return { c, x: (ax + bx) / 2, y: (ay + by) / 2, d: Math.hypot(bx - ax, by - ay) };
-  })();
+  const head = (k) => heads[k] ??= cutHead(images[k], detector());
   const pair = {
     log: [], names,
     draw(ctx, t, W, H) {
