@@ -3,6 +3,7 @@
 Each person is invented from a random description. No visitor photo is used: only the general look of the archive
 (warm, soft, often dim, lit from one side; webcam and phone framing) was measured and written into the prompts.
 Resumable: a pair that already exists is skipped.  python generate.py --start 0 --count 2000
+Pale lashes, very dark skin, lids with and without a crease:  python generate.py --start 3000 --count 1200 --closed-first
 """
 import argparse, json, os, random, time
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
@@ -79,6 +80,37 @@ COLORED = ['deep red light from one side, the other side of the face dark', 'sat
            'green and red colored light from two sides', 'strong orange light from one side in a dark room'] + LIGHT + SIDE
 
 
+# The other way round (--closed-first): first the person with closed eyes, then the same person with open ones. Asked to close
+# the eyes of somebody with pale lashes, Qwen makes the lashes dark, whatever the instruction says. Asked for a picture of closed
+# eyes with pale lashes, it draws them, and the opened eyes mostly keep their color. The lids have more natural creases too.
+FAIR = ['light blond hair, pale blond eyebrows and pale blond eyelashes', 'strawberry blond hair and almost invisible pale eyelashes', 'ginger red hair, light orange eyebrows and light orange eyelashes',
+        'copper red hair and light reddish-brown eyelashes', 'platinum blond hair and very light eyelashes', 'dark blond hair and light brown eyelashes', 'grey hair, grey eyebrows and grey eyelashes', 'white hair and light grey eyelashes']
+FAIR_ORIGIN = ['Irish', 'Scottish', 'Scandinavian', 'Dutch', 'Northern European', 'Eastern European', 'Polish', 'German', 'Ashkenazi Jewish', 'mixed-race']
+DARK_ORIGIN = ['South Sudanese', 'Senegalese', 'Nigerian', 'Ghanaian', 'Congolese', 'Kenyan', 'Haitian', 'Black American', 'Tamil', 'Papua New Guinean', 'Aboriginal Australian', 'Melanesian']
+SHADE = ['with very dark, deep brown-black skin'] * 3 + ['with dark brown skin']
+LASHES = ['short, sparse eyelashes', 'natural eyelashes', 'natural eyelashes', 'long, thick natural eyelashes', 'very long, curled natural eyelashes']
+PAINTED = ['very long eyelashes with black mascara', 'long false eyelashes', 'thick black mascara and dark eyeliner', 'colorful eyeshadow and long eyelashes']
+LID = ['a clear, deep crease running across each closed upper eyelid', 'a soft, thin crease line across the middle of each closed upper eyelid', 'two or three fine creases across each closed upper eyelid', '', '', '']
+SMOOTH = ['smooth closed monolid eyelids without any crease', 'full, smooth closed eyelids without a crease']
+EAST = ('Chinese', 'Japanese', 'Korean', 'Mongolian', 'Vietnamese')
+REST = ['Both eyes gently and fully closed, as if resting, the lashes lying against the skin below the eye'] * 3 + ['Both eyes calmly closed, face relaxed', 'Both eyes fully closed, a very slight smile']
+OPEN = 'Edit this photo so the person has both eyes open and looks into the camera, relaxed, with natural eyes. The eyelashes keep exactly the color and length they have in the photo.'
+
+
+def sleeper(i):
+    """Somebody with closed eyes: a third with light lashes, a third with very dark skin, a third like everybody else."""
+    r = random.Random(f'sleeper-{i}'); kind = ('fair', 'dark', 'any')[i % 3]; who = r.choice(['man', 'woman'])
+    origin = r.choice({'fair': FAIR_ORIGIN, 'dark': DARK_ORIGIN, 'any': ORIGIN}[kind])
+    painted = who == 'woman' and r.random() < (0.12 if kind == 'fair' else 0.4)
+    lid = r.choice(SMOOTH) if origin in EAST and r.random() < 0.6 else r.choice(LID)
+    hair = r.choice(FAIR) if kind == 'fair' else r.choice([h for h in HAIR if h not in ('grey hair', 'dyed hair')])
+    lashes = r.choice(PAINTED) if painted else 'no makeup, no mascara' if kind == 'fair' else r.choice(LASHES) + ', no makeup'
+    bits = [b for b in (r.choice(SHADE) if kind == 'dark' else '', r.choice(['', '', 'with freckles', 'with visible pores', 'with stubble' if who == 'man' else '', 'with deep-set eyes', 'with hooded eyelids']) if not lid else '') if b]
+    return kind, (f'Candid unedited {r.choice(CAMERA + ["sharp modern phone selfie held close", "crisp front camera phone portrait"] * 6)}. {r.choice(["Tight close-up of the face, cropped at the hairline and the chin,", "Close-up of the face"])} of one {origin} adult {who} '
+        f'{r.choice(AGE)}{" " + ", ".join(bits) if bits else ""}, with {hair}, {lashes}. {r.choice(REST)}{", " + lid if lid else ""}, {r.choice(POSE + ["facing the camera straight on"] * 8)}. The face is centered and fills most of the square frame. '
+        f'{r.choice(LIGHT + ["soft window light", "bright even light", "overcast daylight"] * 3).capitalize()}, in {r.choice(PLACE)}. Ordinary real person, natural skin texture, not a model, no retouching.')
+
+
 def person(i):
     r = random.Random(f'eyelid-{i}')
     EYES, SKIN, MAKEUP, CAMERA, LIGHT, POSE = (globals()[k] for k in ('EYES', 'SKIN', 'MAKEUP', 'CAMERA', 'LIGHT', 'POSE'))
@@ -102,6 +134,7 @@ def main():
     a.add_argument('--vram', type=float, default=0.8, help='largest share of the GPU memory to take')
     a.add_argument('--small', action='store_true', help='the image model in 4 bits too: slower to load, about half the memory')
     a.add_argument('--out', type=Path, default=OUT)
+    a.add_argument('--closed-first', action='store_true', help='draw the closed eyes first and then open them (sleeper)')
     a.add_argument('--half', action='store_true', help='add a third picture to pairs that exist: the eyes on their way down (HALF)')
     a = a.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -138,6 +171,18 @@ def main():
             if k % 10 == 9: print(f'{k + 1}/{len(todo)} half closed  left {(time.time() - t0) / (k + 1) * (len(todo) - k - 1) / 60:.0f} min', flush=True)
         return
     todo = [i for i in range(a.start, a.start + a.count) if not (a.out / f'{i:05d}.json').exists()]
+    if a.closed_first:
+        t0 = time.time()
+        for k, i in enumerate(todo):
+            kind, prompt = sleeper(i); draw = lambda salt, **more: pipe(width=a.size, height=a.size, generator=torch.Generator('cpu').manual_seed(i * 2 + salt), **more).images[0].convert('RGB')
+            try:
+                torch.cuda.empty_cache(); closed = draw(0, prompt=prompt); torch.cuda.empty_cache(); opened = draw(1, prompt=OPEN + KEEP, image=closed)
+            except torch.OutOfMemoryError:
+                print('out of GPU memory, trying again', i, flush=True); torch.cuda.empty_cache(); time.sleep(20); todo.append(i); continue
+            opened.save(a.out / f'{i:05d}-open.jpg', quality=95); closed.save(a.out / f'{i:05d}-closed.jpg', quality=95)
+            (a.out / f'{i:05d}.json').write_text(json.dumps({'id': i, 'prompt': prompt, 'first': 'closed', 'kind': kind, 'model': 'Qwen-Image-2.1-Turbo'}))
+            if k % 10 == 9: print(f'{k + 1}/{len(todo)} closed first  left {(time.time() - t0) / (k + 1) * (len(todo) - k - 1) / 60:.0f} min', flush=True)
+        return
     t0 = time.time()
     for k in range(0, len(todo), a.batch):
         ids = todo[k:k + a.batch]

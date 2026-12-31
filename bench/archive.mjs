@@ -1,6 +1,6 @@
 // The page's own code on every archived photo, against what the image API made of the same one. Prints totals only.
 //
-//   node bench/archive.mjs DIR [--model FILE.onnx] [--public DIR] [--out FILE.json] [--save DIR2]
+//   node bench/archive.mjs DIR [--model FILE.onnx] [--public DIR] [--out FILE.json] [--save DIR2] [--no-grain]
 //
 // DIR holds <day>/<id>/{in,out}.jpg (lib/archive.js). These are photos of visitors, kept for testing: they stay on this
 // computer, are never trained on, and don't belong in the repo. --save writes the closed eyes next to nothing else, for a
@@ -40,9 +40,9 @@ console.log('network on', await page.evaluate(async () => {
     return out.map((v) => +(v / n).toFixed(3));
   });
   const load = async (url) => { const r = await fetch(url); if (!r.ok) return null; const b = await createImageBitmap(await r.blob()), c = document.createElement('canvas'); c.width = c.height = N; c.getContext('2d').drawImage(b, 0, 0, N, N); return c; };
-  window.test = async (id, keep) => {
+  window.test = async (id, keep, grain) => {
     const photo = await load(`/photo/${id}/in.jpg`), api = await load(`/photo/${id}/out.jpg`), f = eyes.detect(photo), lm = f.faceLandmarks?.[0]; if (!lm) return { face: false };
-    const r = await net.close(photo, lm, judge), g = api && eyes.detect(api), glm = g?.faceLandmarks?.[0];
+    const r = await net.close(photo, lm, judge, grain), g = api && eyes.detect(api), glm = g?.faceLandmarks?.[0];
     const iod = Math.hypot(lm[33].x - lm[263].x, lm[33].y - lm[263].y) * N;
     return { face: true, open: face.eyesShut(f), shut: r.shut, tries: r.tries, ms: Math.round(r.ms), iod: Math.round(iod), before: bands(photo, lm), detail: bands(r.canvas, lm), api: glm ? { shut: face.eyesShut(g), detail: bands(api, glm) } : null, jpg: keep ? r.canvas.toDataURL('image/jpeg', 0.93) : null };
   };
@@ -50,7 +50,7 @@ console.log('network on', await page.evaluate(async () => {
 }));
 const rows = [];
 for (const id of ids) {
-  const r = await page.evaluate(([i, k]) => test(i, k), [id, !!save]).catch((e) => ({ error: e.message.slice(0, 120) }));
+  const r = await page.evaluate(([i, k, g]) => test(i, k, g), [id, !!save, !args.includes('--no-grain')]).catch((e) => ({ error: e.message.slice(0, 120) }));
   if (save && r.jpg) { fs.mkdirSync(path.join(save, path.dirname(id)), { recursive: true }); fs.writeFileSync(path.join(save, `${id}.jpg`), Buffer.from(r.jpg.split(',')[1], 'base64')); }
   delete r.jpg; rows.push({ id, ...r });
 }

@@ -69,6 +69,75 @@ function changed(x, y, o, n, border) {
   });
 }
 
+// The network's lids are smoother than grainy skin: it paints at 192 px, and noise can't be guessed. So they get the grain that is
+// missing from the skin just below the eye, in the photo's own pixels: noise of the same camera, in the same light, size and
+// color. Only as much as is missing, in two sizes of blots, so clean photos stay as they are. `box`: a patch in the photo's
+// scale, from the middle of the eye down to the cheek.
+const GRAIN = [0.6, 1.5, 4]; // the edges of the two sizes, in photo pixels
+function blurred(v, w, h, s) {
+  const r = Math.ceil(2.5 * s), k = Float32Array.from({ length: 2 * r + 1 }, (_, i) => Math.exp(-((i - r) ** 2) / (2 * s * s))), sum = k.reduce((a, b) => a + b);
+  let a = v;
+  for (const [n, m, step, stride] of [[w, h, 1, w], [h, w, w, 1]]) {
+    const b = new Float32Array(v.length);
+    for (let l = 0; l < m; l++) for (let i = 0; i < n; i++) {
+      let t = 0;
+      for (let j = -r; j <= r; j++) t += k[j + r] * a[l * stride + Math.max(0, Math.min(n - 1, i + j)) * step];
+      b[l * stride + i * step] = t / sum;
+    }
+    a = b;
+  }
+  return a;
+}
+// How much a band varies, but not because of a lash or a wrinkle: the median says nothing about the few large values.
+function spread(v, where) {
+  const d = Float32Array.from(where, (i) => Math.abs(v[i])).sort();
+  return 1.4826 * (d[d.length >> 1] ?? 0);
+}
+export function regrain(photo, out, lm) {
+  const W = photo.width, H = photo.height, ctx = out.getContext('2d', { willReadFrequently: true }), added = [];
+  const iod = Math.hypot((lm[33].x - lm[263].x) * W, (lm[33].y - lm[263].y) * H), n = Math.round(SPAN * iod), h = Math.round(1.12 * n), up = 0.12;
+  if (n < 24) return added;
+  const cut = (img) => { const c = document.createElement('canvas'); c.width = n; c.height = h; const x = c.getContext('2d', { willReadFrequently: true }); return (m) => { x.setTransform(m); x.imageSmoothingQuality = 'high'; x.drawImage(img, 0, 0); return x.getImageData(0, 0, n, h); }; };
+  for (const eye of EYES) {
+    // level patches, n px wide like the network's but at the photo's scale. `up` moves the eye up, so that they reach the cheek
+    const m = patchMatrix(lm, eye, W, H, n, 1, -up), a = cut(photo)(m), b = cut(out)(m), size = n * h;
+    const lid = [], skin = [], mask = new Float32Array(size);
+    for (let j = 0, i = 0; j < h; j++) for (let k = 0; k < n; k++, i++) {
+      const x = (k + 0.5) / n * 2 - 1, y = (j + 0.5) / n * 2 - 1 + 2 * up; // -1..1 in the network's patch
+      const t = Math.max(0, Math.min(1, (1 - Math.hypot(x / 0.86, (y + 0.04) / 0.66)) / 0.3)); mask[i] = t * t * (3 - 2 * t);
+      if ((x / 0.55) ** 2 + ((y + 0.05) / 0.5) ** 2 < 1 && y > -0.42 && y < 0.02) lid.push(i); // above the lashes
+      if (Math.abs(x) < 0.75 && y > 0.62 && j < h - 4) skin.push(i);
+    }
+    if (skin.length < 50 || lid.length < 50) continue;
+    const top = Math.floor(skin[0] / n), rows = Math.floor(skin.at(-1) / n) - top + 1, x0 = Math.ceil(n * 0.125), cols = n - 2 * x0;
+    const from = new Int32Array(size); // each pixel of the lid gets its grain from one of the skin, there and back again
+    const fold = (v, len) => { v = ((v % (2 * len)) + 2 * len) % (2 * len); return v < len ? v : 2 * len - 1 - v; };
+    for (let j = 0, i = 0; j < h; j++) for (let k = 0; k < n; k++, i++) from[i] = (top + fold(top - 1 - j, rows)) * n + x0 + fold(k - x0, cols);
+    const grain = new Float32Array(size * 3), note = [];
+    for (let c = 0; c < 3; c++) {
+      const [p, q] = [a, b].map(({ data }) => { const v = new Float32Array(size); for (let i = 0; i < size; i++) v[i] = data[4 * i + c]; return GRAIN.map((s) => blurred(v, n, h, s)); });
+      for (let s = 0; s < 2; s++) {
+        const own = p[s].map((v, i) => v - p[s + 1][i]), has = q[s].map((v, i) => v - q[s + 1][i]), want = spread(own, skin), is = spread(has, lid);
+        const k = want > 0.05 ? Math.sqrt(Math.max(0, want * want - is * is)) / want : 0; if (c === 1) note.push(+want.toFixed(2), +is.toFixed(2));
+        if (k) for (let i = 0; i < size; i++) if (mask[i]) grain[i * 3 + c] += k * mask[i] * Math.max(-3 * want, Math.min(3 * want, own[from[i]])); // a wrinkle or a hair is not grain
+      }
+    }
+    added.push(note);
+    // add it in the picture itself: a box around the patch, each pixel looked up in it
+    const back = m.inverse(), xs = [], ys = []; for (const [x, y] of [[0, 0], [n, 0], [0, h], [n, h]]) { const p = back.transformPoint(new DOMPoint(x, y)); xs.push(p.x); ys.push(p.y); }
+    const bx = Math.max(0, Math.floor(Math.min(...xs))), by = Math.max(0, Math.floor(Math.min(...ys))), bw = Math.min(W, Math.ceil(Math.max(...xs))) - bx, bh = Math.min(H, Math.ceil(Math.max(...ys))) - by;
+    if (bw < 1 || bh < 1) continue;
+    const img = ctx.getImageData(bx, by, bw, bh), d = img.data;
+    for (let j = 0; j < bh; j++) for (let k = 0; k < bw; k++) {
+      const X = bx + k + 0.5, Y = by + j + 0.5, u = Math.floor(m.a * X + m.c * Y + m.e), v = Math.floor(m.b * X + m.d * Y + m.f);
+      if (u < 0 || v < 0 || u >= n || v >= h) continue;
+      const g = (v * n + u) * 3, o = (j * bw + k) * 4; for (let c = 0; c < 3; c++) d[o + c] += grain[g + c];
+    }
+    ctx.putImageData(img, bx, by);
+  }
+  return added;
+}
+
 // Two drawings of an eye, and what the network makes of them (train/export.py). A browser can get a shader wrong and not
 // say so, so a backend has to give the right answer before it gets a photo.
 export function drawing(n) {
@@ -198,7 +267,7 @@ async function load(url, backend, kept) {
       return off;
     },
     // Returns the finished picture, how closed each eye looks in it ([right, left], or null without a judge) and the tries it took.
-    async close(photo, lm, judge = null) {
+    async close(photo, lm, judge = null, grain = false) {
       const start = performance.now(), best = [null, null]; let tries = 0, out;
       for (const how of TRIES) {
         const eyes = await draw(photo, lm, how); out = lay(photo, eyes); tries++;
@@ -208,6 +277,7 @@ async function load(url, backend, kept) {
         if (best.every((b) => b.shut >= SHUT) || performance.now() - start > PATIENCE) break;
       }
       if (!best.every((b) => b.at === tries)) out = lay(photo, best);
+      if (grain) regrain(photo, out, lm);
       return { canvas: out, shut: best.map((b) => b.shut), tries, ms: performance.now() - start };
     },
   };
