@@ -100,8 +100,23 @@ AGAIN = 1800
 OPEN = 'Edit this photo so the person has both eyes open and looks into the camera, relaxed, with natural eyes. The eyelashes keep exactly the color and length they have in the photo.'
 
 
+PALE_FROM = 4200  # up to PALE_FROM + 599: nobody but people with really light lashes. Named among other things, Qwen mostly ignored them
+PALEST = ['snow-white eyelashes, snow-white eyebrows and white hair', 'pure white eyelashes and pale blond eyebrows', 'white-blond eyelashes, almost the color of the skin, white-blond eyebrows and hair',
+          'pale golden-blond eyelashes, much lighter than the shadow under them, blond eyebrows and hair', 'light copper-orange eyelashes, light orange eyebrows and ginger hair', 'silver-white eyelashes, silver eyebrows and silver hair',
+          'colorless, translucent blond eyelashes that are hard to see, very light eyebrows and light blond hair']
+
+
+def palest(i):
+    r = random.Random(f'palest-{i}'); who = r.choice(['man', 'woman']); lid = r.choice(LID)
+    origin = r.choice(FAIR_ORIGIN * 4 + ['West African', 'Black American', 'Indian', 'Japanese', 'Brazilian']); albino = 'a person with albinism, ' if origin not in FAIR_ORIGIN or r.random() < 0.25 else ''
+    return 'fair', (f'Macro-sharp candid photo of a face with closed eyes. The most important detail: {r.choice(PALEST)}. No mascara, no makeup, no dark lashes at all: every single eyelash is light. {albino}{origin} adult {who} {r.choice(AGE)}'
+        f'{", with freckles" if r.random() < 0.3 else ""}. {r.choice(REST)}{", " + lid if lid else ""}, {r.choice(POSE + ["facing the camera straight on"] * 8)}. Close-up, the face fills most of the square frame. '
+        f'{r.choice(LIGHT + ["soft window light", "bright even light", "overcast daylight"] * 4).capitalize()}, in {r.choice(PLACE)}. Front camera phone photo, ordinary real person, natural skin texture, no retouching.')
+
+
 def sleeper(i):
     """Somebody with closed eyes: a third with light lashes, a third with very dark skin, a third like everybody else."""
+    if i >= PALE_FROM: return palest(i)
     r = random.Random(f'sleeper-{i}'); kind = ('fair', 'dark', 'any')[i % 3]; who = r.choice(['man', 'woman'])
     origin = r.choice({'fair': FAIR_ORIGIN, 'dark': DARK_ORIGIN, 'any': ORIGIN}[kind])
     painted = who == 'woman' and r.random() < (0.12 if kind == 'fair' else 0.4)

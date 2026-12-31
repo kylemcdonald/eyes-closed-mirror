@@ -216,7 +216,7 @@ def main():
     odds, old_odds = torch.ones(len(NEW), device=dev), torch.ones(len(OLD), device=dev)
     if a.even:
         from traits import grey, SKIN
-        first = lambda q: (q >= 3000) & (q < 4800) & (q % 3 == 1)  # as in generate.sleeper and AGAIN
+        first = lambda q: (q >= 3000) & (q < 4200) & (q % 3 == 1)  # as in generate.sleeper, before PALE_FROM and AGAIN
         odds = torch.from_numpy(~first(person[~held][NEW.cpu().numpy()])).float().to(dev)
         dark = np.array([grey(v)[SKIN].mean() for v in d['open'][~held][OLD.cpu().numpy()]]) < 110; old_odds = torch.from_numpy(1. + dark).float().to(dev)
         print(f'{int((odds == 0).sum())} closed-first patches with very dark skin left out, {dark.sum()} others with dark skin twice as often')
