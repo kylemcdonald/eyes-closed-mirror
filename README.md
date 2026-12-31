@@ -118,15 +118,27 @@ for 0.1 s at most, 0.18 s before the work was cut up. One look at the light take
 
 ### Two people
 
-**`?people=2`** closes the eyes of two people. Without it, one person has the mirror, and nothing is different. Each of the two has their own
-photo, tracking and mesh, and `public/people.js` decides who is who: by where they were, how large they are, and how light and dark is
+When a second person comes, the mirror closes the eyes of both, if the device has the time for it. `Company` in `public/people.js`
+decides that. With one person the page runs the same code as before and only looks around after a picture is on the screen, up to four
+times a second and for no more than 1% of the time: MediaPipe's small face detector, on the CPU, takes 2 to 4 ms. Two people take 1.1 to
+1.6 times as long as one, so a device that needs more than about 29 ms for one never tries. If two turn out to take more than 62 ms for 2 s,
+the eyes of the second one fade out, the first one keeps theirs, and the next attempt is 30 s later, then 2 min. After 3 s alone the
+mirror is for one again. `?people=1` turns all of this off, `?people=2` is always for two, however slow.
+
+Each of the two has their own photo, tracking and mesh, and `Crowd` decides who is who: by where they were, how large they are, and how light and dark is
 spread over the face. Somebody else's eyes would be the worst mistake, so when it is not clear, for example while two faces cross, a
 person has their own open eyes for a moment. Whoever is in front is drawn last, and nothing of the other one is painted on their face.
 Whoever leaves gets a new photo when they come back. A third person keeps their eyes open until there is room.
 
-`bench/people.mjs` lets two or three synthetic people cross, stand behind each other, leave and come back, and counts the pictures in
-which somebody has the wrong eyes: none in ten scenes. In the eleventh two people swap places from one frame to the next, and it takes up to 0.2 s.
-A second person has closed eyes 2 to 3 s after they arrive, and about 0.4 s after crossing behind somebody.
+The same comparison of faces helps with one person: if somebody else steps into the place of the first one without a gap, they no longer keep
+the eyes of the one before. It only counts for a face that looks straight at the camera, without a hand in front of it, and it is stricter after the
+face has jumped or was gone for a moment: then 93% of 4,095 pairs of synthetic people count as two different people, otherwise 63%.
+
+`bench/people.mjs` lets two or three synthetic people cross, stand behind each other, leave and come back, take each other's place, and counts the pictures in
+which somebody has the wrong eyes: none in most scenes. When two people swap places from one frame to the next, when somebody walks in right in front of
+the first one, or when one takes the place of the other, it can take up to 0.6 s.
+A second person has closed eyes about 2 s after they arrive, and about 0.4 s after crossing behind somebody. Somebody who looks out from behind
+the other with one eye keeps it open.
 
 ### Every frame
 
@@ -381,7 +393,8 @@ device. Hold the phone up for about a minute, until the page says to put it down
 unedited, so the eyes stay open, nothing goes to an image model and no picture leaves the phone. Timings are printed and
 saved in `data/profile/`, which is ignored.
 
-With `?people=2` on the address (or `--query people=2`) it measures one person, then two, then one again, with the real network. The second
+The page `/measure` of the site does the same for two people without any setup: only timings are sent (`lib/measure.js`), to `measure/` in the R2 bucket
+and not to the visitors' log. With `?people=2` on the address (or `--query people=2`) it measures one person, then two, then one again, with the real network. The second
 person is made up and painted into the camera picture, so one person is enough to try it.
 
 Heat, Low Power Mode and other apps change the speed from run to run, so compare versions within one run. A screen at

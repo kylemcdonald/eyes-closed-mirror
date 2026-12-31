@@ -12,12 +12,17 @@ fs.cpSync(path.join(root, 'public'), dist, { recursive: true });
 for (const p of ['faces', 'hands', 'out/mai-image-2.7-flash']) {
   fs.cpSync(path.join(root, 'bench', p), path.join(dist, 'bench', p), { recursive: true });
 }
+// /measure: the same page with a measurement at the end of its script (bench/profile-browser.js). See "Profile a phone" in the README.
+const own = fs.readFileSync(path.join(dist, 'mirror.js'), 'utf8'), timed = `${own}\nconst MEASURE_TO = '/api/measure';\n${fs.readFileSync(path.join(root, 'bench/profile-browser.js'), 'utf8')}`;
+const timedName = `measure-${createHash('sha256').update(timed).digest('hex').slice(0, 10)}.js`;
+fs.writeFileSync(path.join(dist, timedName), timed); fs.copyFileSync(path.join(root, 'bench/pair.js'), path.join(dist, 'bench/pair.js'));
 // A new name for the script with every change to it, so that a page never runs with the script of an earlier deploy.
 const page = path.join(dist, 'index.html'), html = fs.readFileSync(page, 'utf8'), tag = 'src="mirror.js"';
 if (html.split(tag).length !== 2) throw new Error(`index.html: expected one ${tag}`);
 const name = `mirror-${createHash('sha256').update(fs.readFileSync(path.join(dist, 'mirror.js'))).digest('hex').slice(0, 10)}.js`;
 fs.renameSync(path.join(dist, 'mirror.js'), path.join(dist, name));
 fs.writeFileSync(page, html.replace(tag, `src="${name}"`));
+fs.writeFileSync(path.join(dist, 'measure.html'), html.replace(tag, `src="${timedName}"`).replace('<head>', '<head>\n<meta name="robots" content="noindex">'));
 console.log('built', dist, name);
 // Right after a deploy some of Cloudflare's servers still hand out the page before it. Its script has to be there too, or
 // that visitor gets a page that never starts.

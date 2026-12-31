@@ -14,6 +14,7 @@
 import { editWithFallback, availableModels, DEFAULT_PROMPT, DEFAULT_MODEL, FALLBACK_MODEL } from '../lib/providers.js';
 import { newPair, finishMeta, visitorTag, promptId, requestKind } from '../lib/archive.js';
 import { captureTag, parseDiagnostics } from '../lib/diagnostics.js';
+import { parseMeasurement } from '../lib/measure.js';
 
 const ALLOWED_MODELS = [DEFAULT_MODEL, FALLBACK_MODEL];
 const MAX_BYTES = 3 * 1024 * 1024;
@@ -50,6 +51,19 @@ export default {
       const report = parseDiagnostics(await req.json().catch(() => null));
       if (!report) return new Response(null, { status: 400 });
       for (const event of report.events) console.log({ message: 'mirror.browser', page: report.page, ...event });
+      return new Response(null, { status: 204 });
+    }
+
+    // How fast the mirror is on a device whose owner has opened /measure. Only timings (lib/measure.js), and not in the visitors' log.
+    if (url.pathname === '/api/measure') {
+      if (req.method !== 'POST') return new Response(null, { status: 405 });
+      if (req.headers.get('origin') !== url.origin || req.headers.get('content-type')?.split(';')[0] !== 'application/json') return new Response(null, { status: 403 });
+      const size = Number(req.headers.get('content-length'));
+      if (!(size > 0 && size <= 65536)) return new Response(null, { status: 413 });
+      if (env.DIAGNOSTIC_LIMITER && !(await env.DIAGNOSTIC_LIMITER.limit({ key: `measure ${req.headers.get('cf-connecting-ip') || 'unknown'}` })).success) return new Response(null, { status: 429 });
+      const report = parseMeasurement(await req.json().catch(() => null));
+      if (!report) return new Response(null, { status: 400 });
+      await env.PAIRS?.put(`measure/${report.id}-${report.device}.json`, JSON.stringify(report), { httpMetadata: { contentType: 'application/json' } });
       return new Response(null, { status: 204 });
     }
 

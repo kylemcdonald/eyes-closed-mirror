@@ -1,4 +1,4 @@
-// Two people in front of the mirror (?people=2): who is who. The worst that can happen is that somebody gets the eyes of the other
+// Two people in front of the mirror: who is who, and whether this device has the time for two (Company). The worst that can happen is that somebody gets the eyes of the other
 // one: when they change places, or one of them walks past behind the other. So everybody is followed from frame to frame, and their
 // faces are compared with what they looked like. As long as it isn't clear who is who, nobody gets closed eyes. What a face looks
 // like is only kept while the page is open, and never leaves it.
@@ -61,7 +61,7 @@ export function place(lm, w, h) {
   const p = (i) => [lm[i].x * w, lm[i].y * h], [ax, ay] = p(33), [bx, by] = p(263), [tx, ty] = p(10), [nx, ny] = p(2);
   return { x: (ax + bx) / 2, y: (ay + by) / 2, d: Math.max(Math.hypot(bx - ax, by - ay), 0.6 * Math.hypot(tx - nx, ty - ny)) };
 }
-const apart = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) / Math.max(a.d, b.d); // two heads side by side: 1.6 and more
+export const apart = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) / Math.max(a.d, b.d); // two heads side by side: 1.6 and more
 
 const SAME = 0.5;        // closer together than this they are one and the same face
 const CLOSE = 0.95;      // one is so far in front of the other that only their eyes can be seen
@@ -70,6 +70,7 @@ const NEAR = 1.6;        // side by side: they are compared more often
 const CHECK = 250, HURRY = 70; // ms from one comparison to the next: when all is well, and when it isn't
 const SURE = 0.5;        // so much evidence, added up over the comparisons, settles it. A single one counts for 0.35 at most
 const KNOWN = 0.5, OTHER = 0.3; // more alike than KNOWN: the same person is back. Less than OTHER: it is somebody else
+const AGAIN = 0.7;       // if nobody else is known, a face has to be this much alike to be the same person again
 const BRIEF = 700;       // ms that a face can be lost while its person is still there
 const LOST = 10000;      // ms until somebody who can't be seen is forgotten here
 const PUZZLE = 2500;     // ms without an answer: then it is taken for somebody new
@@ -80,6 +81,14 @@ export class Crowd {
   // Somebody's photo has been taken: this is what they look like.
   met(k, l) { Object.assign(this.slots[k], { looks: l, sum: 1, like: 1, unclear: 0 }); }
   forget(k) { Object.assign(this.slots[k], nobody()); }
+  // Up to now there was one person here, `k`. `known`: what they looked like in their photo, if there is one, `now`: how they look now.
+  // Somebody else may have come between them and the camera just now, and then it has to be shown again who this is.
+  // `suspect`: there was a reason to think so.
+  begin(k, { lm, known, now, suspect = false }, w, h, t) {
+    this.forget(0); this.forget(1); Object.assign(this, { touching: false, front: k, next: t, nextSearch: 0 });
+    const like = known && now ? alike(known, now) : 0;
+    Object.assign(this.slots[k], { lm, at: t, place: place(lm, w, h), looks: known ?? null, sum: like >= CAREFUL ? 1 : like >= KNOWN && !suspect ? 0.55 : 0.2, like });
+  }
   // The face that is in front of this one, or right next to it.
   before(k) {
     const [s, o] = [this.slots[k], this.slots[1 - k]]; return this.front !== k && o.lm && s.place && apart(s.place, o.place) < 2 ? o.lm : null;
@@ -119,7 +128,7 @@ export class Crowd {
       if (!s.looks) { take(s.place && t - s.at > 300); continue; }
       const gone = t - s.at, there = !s.place || apart(s.place, f) < CLOSE, other = like(S[1 - k]);
       if (there && gone < BRIEF && v >= OTHER && !s.behind && (!S[1 - k].looks || (!both && S[1 - k].sum > SURE))) { take(false); continue; }
-      if ((there || s.behind || gone < BRIEF) && v >= KNOWN && v > other + 0.1) { take(false); ask(k, !S[1 - k].looks ? 1 : both ? -0.3 : 0); continue; } // one look can be chance
+      if ((there || s.behind || gone < BRIEF) && v >= KNOWN && v > other + 0.1) { take(false); ask(k, !S[1 - k].looks ? (v >= CAREFUL ? 1 : 0.2) : both ? -0.3 : 0); continue; } // one look can be chance
       s.stranger ||= t;
       if (t - s.stranger >= (v < OTHER ? 250 : there || s.behind ? 1000 : 0)) take(true); // whoever has left the picture gets a new photo, the same person too
     }
@@ -174,8 +183,85 @@ export class Crowd {
     }
     const j = S[0].looks ? 0 : 1, o = 1 - j, v = [null, null]; // the only one whose photo has been taken
     if (seen[j] && seen[o]) { v[j] = like(j, j) - like(o, j); v[o] = v[j]; } // which of the two faces fits better?
-    else if (S[j].sum <= SURE && seen[j]) v[j] = like(j, j) - (OTHER + KNOWN) / 2;
-    else if (seen[o]) v[o] = (OTHER + KNOWN) / 2 - like(o, j);
+    // Only one face, and only one is known. Two people can look alike, so in between it stays unclear, and that ends with a new photo.
+    else if (S[j].sum <= SURE && seen[j]) v[j] = 2 * (like(j, j) - AGAIN);
+    else if (seen[o]) v[o] = 2 * (CAREFUL - like(o, j));
     return v;
+  }
+}
+
+// What the face detector says, for each of its 896 anchors: 16 numbers in px of its picture of s x s (the box, then right eye, left eye,
+// nose, mouth and ears) and a score. Returns the faces, the surest first: { x, y, d } like place().
+let anchors = null;
+export function eyesOf(boxes, scores, s) {
+  anchors ??= [[16, 2], [8, 6]].flatMap(([n, each]) => Array.from({ length: n * n * each }, (_, i) => { const c = Math.floor(i / each); return [(c % n + 0.5) / n, (Math.floor(c / n) + 0.5) / n]; }));
+  const all = [];
+  anchors.forEach(([ax, ay], i) => {
+    if (!(scores[i] > 0)) return; // before the sigmoid: under 50% sure
+    const v = (j) => boxes[16 * i + j], [rx, ry, lx, ly] = [v(4) + ax * s, v(5) + ay * s, v(6) + ax * s, v(7) + ay * s];
+    // The two points are in the middle of the eyes. That distance shrinks when the head turns, the height of the face doesn't.
+    all.push({ x: (rx + lx) / 2, y: (ry + ly) / 2, d: Math.max(1.45 * Math.hypot(lx - rx, ly - ry), 0.55 * v(3)), score: scores[i] });
+  });
+  return all.sort((a, b) => b.score - a.score).reduce((faces, f) => (faces.some((o) => apart(o, f) < SAME) ? faces : [...faces, f]), []);
+}
+
+// Is the mirror for one or for two? With one person it does what it always did, and only looks around now and then, for no more than 1%
+// of the time. For somebody else there has to be time: this device shows how long it takes for one, and later for both.
+export const TWICE = 1.7;    // two people take up to this many times as long as one: 1.1 to 1.6 where it was measured
+const ENOUGH = 50, TOO_SLOW = 62; // ms from a camera picture to the screen: up to the first there is room for two, over the second there isn't
+const LEARN = 30;            // pictures before anything is known about this device
+const LOOK = [250, 2000], SHARE = 0.01, SOON = 120; // ms from one look around to the next, and to the one that has to confirm it
+const STRANGE = 0.55;        // less alike than this, five times in a row: somebody else. The same person is nearly always above it
+const CAREFUL = 0.75;        // the same after the face has jumped or was gone. 93% of other people are below, but now and then somebody who turns their head too
+const CERTAIN = 0.85;        // more alike than this: still the same person, whatever happened
+const JUMP = 0.012;          // distances between the eyes per ms: nobody moves that fast
+const GONE = 3000;           // ms alone, then the mirror is for one again
+const PATIENCE = 2000;       // ms that it may take too long
+export class Company {
+  constructor(always = false) { Object.assign(this, { always, two: always, one: 0, both: 0, n: 0, m: 0, look: 4, next: 0, hits: 0, until: 0, pause: 30000, doubt: 2000, seen: 0, met: false, slow: 0, over: false, odd: 0, like: 1, likes: 0, compared: 0, suspect: false, last: null, alarms: 0 }); }
+  // One picture took `ms`. `busy`: somebody's eyes are being closed right now, which slows everything down for a moment.
+  frame(ms, t, busy) {
+    if (busy) { this.slow = 0; return; }
+    if (!this.two) { this.n++; this.one += (ms - this.one) * Math.max(1 / this.n, 0.05); return; }
+    this.m++; this.both += (ms - this.both) * Math.max(1 / this.m, 0.05);
+    if (this.m < 15 || this.both <= TOO_SLOW) this.slow = 0; else this.slow ||= t;
+    if (!this.always && this.slow && t - this.slow > PATIENCE) this.over = true;
+  }
+  get known() { return this.n >= LEARN; }
+  get room() { return this.known && this.one * TWICE <= ENOUGH; }
+  // Alone: is it time to look at the face again, and does it make sense to look for another one too?
+  due(t) { return !this.two && this.known && t >= this.next; }
+  wanted(t) { return this.room && t >= this.until; }
+  // How much the face looks like the one in the photo (alike). True: this is somebody else, who has taken the place of the first one.
+  stranger(like, t) {
+    if (t - this.compared > 5 * SOON) this.odd = 0;
+    Object.assign(this, { like, compared: t, likes: this.likes + 1, odd: like < (this.suspect ? CAREFUL : STRANGE) ? this.odd + 1 : 0 });
+    if (like >= CERTAIN) this.suspect = false;
+    return this.odd >= (this.suspect && like < STRANGE ? 3 : 5);
+  }
+  // Whether the memory of how this person looks may follow what is seen now
+  learns(like) { return !this.suspect && like > CAREFUL; }
+  // Every picture with one person: `p` is the place() of the face, or null. If it was gone or has jumped, it may belong to somebody else now.
+  // True: it has jumped.
+  follow(p, t) {
+    const l = this.last, jumped = !!(p && l) && apart(p, l) > Math.max(0.5, JUMP * (t - l.t));
+    if (!p || jumped) this.suspect = true;
+    if (jumped) this.next = Math.min(this.next, t);
+    this.last = p && { ...p, t }; return jumped;
+  }
+  // Somebody has looked, for `ms`. True: from now on the mirror is for two. One look can be wrong, unless it was very sure (`other` is 2).
+  looked(other, t, ms) {
+    this.look += (ms - this.look) * 0.2; this.hits = other ? this.hits + other : 0;
+    this.next = t + (other || this.odd ? SOON : Math.max(LOOK[0], Math.min(LOOK[1], this.look / SHARE)));
+    if (this.hits < 2) return false;
+    Object.assign(this, { two: true, hits: 0, odd: 0, seen: t, met: false, slow: 0, over: false, m: 0, both: 0 });
+    return true;
+  }
+  // With two: `n` of them are there. True: one has been alone for long enough.
+  there(n, t) { if (n === 2) { this.seen = t; this.met = true; this.doubt = 2000; } return !this.always && t - this.seen > GONE; }
+  // For one again. If it was too slow, or if there never was a second face, the next attempt has to wait, longer every time.
+  alone(t) {
+    if (this.over) { this.until = t + this.pause; this.pause *= 4; } else if (!this.met) { this.until = t + this.doubt; this.doubt = Math.min(60000, 2 * this.doubt); }
+    Object.assign(this, { two: false, over: false, slow: 0, hits: 0, odd: 0, last: null, next: t + LOOK[0] });
   }
 }

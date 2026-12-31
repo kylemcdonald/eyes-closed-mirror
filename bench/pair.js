@@ -25,6 +25,14 @@ const SCENES = {
   jump: (t, at) => (t < at ? [[1, 0.7, 0.45, 1], [0, 0.3, 0.45, 1]] : [[1, 0.3, 0.45, 1], [0, 0.7, 0.45, 1]]),
   // the second one comes when the mirror is open already
   come: (t, at, ms) => [[1, 1.25 - 0.55 * ramp(t, at, ms), 0.45, 1], [0, 0.35, 0.45, 1]],
+  // the second one leaves for 7 s: meanwhile the mirror is for one again
+  again: (t, at, ms) => { const k = ramp(t, at, ms) - ramp(t, at + ms + 7000, ms); return [[1, 0.7 + 0.55 * k, 0.45, 1], [0, 0.3, 0.45, 1]]; },
+  // the first one leaves for 7 s, the second one stays
+  first: (t, at, ms) => { const k = ramp(t, at, ms) - ramp(t, at + ms + 7000, ms); return [[1, 0.7, 0.45, 1], [0, 0.3 - 0.55 * k, 0.45, 1]]; },
+  // somebody comes in, right in front of the one who was alone, and stops on the other side
+  pass: (t, at, ms) => [[0, 0.62, 0.45, 0.9], [1, 1.25 - 1.0 * ramp(t, at, ms), 0.46, 1.1]],
+  // the first one leaves, and at the same time somebody else comes to the same place
+  relay: (t, at, ms) => [[1, 0.5 + 0.75 * (1 - ramp(t, at, ms)), 0.45, 1], [0, 0.5 - 0.75 * ramp(t, at, ms), 0.45, 1]],
   // a third one looks in from behind
   third: (t, at, ms) => [[2, 0.5, 1.4 - 1.0 * ramp(t, at, ms) + ramp(t, at + 5000, ms), 0.6], [1, 0.76, 0.47, 1], [0, 0.24, 0.47, 1]],
 };

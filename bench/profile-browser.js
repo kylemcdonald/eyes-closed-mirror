@@ -2,13 +2,15 @@
 // as it always does. Once the eyes are on screen this times every stage of its loop, then the same loop with the models
 // on MediaPipe. It also checks two things on this very device: that no frame is drawn with results from another frame, and
 // that both ways of running the models give the same answers.
-// With &people=2 it is another measurement: the mirror for one person, for two, and how long the network takes to close the
+// With &people=2, and on the page /measure of the site, it is another measurement: the mirror for one person, for two, and how long the network takes to close the
 // eyes. The second person is a made-up face next to the real one, so nobody else has to be there.
 {
   const now = () => performance.now();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const raf = () => new Promise((r) => requestAnimationFrame(r));
-  const post = (kind, body) => fetch('/profile/' + kind, { method: 'POST', body }).catch(() => {});
+  const site = typeof MEASURE_TO === 'string'; // the live page: only timings are sent, and nothing else is kept (lib/measure.js)
+  const post = (kind, body) => (site ? kind !== 'log' && fetch(MEASURE_TO, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...JSON.parse(body), done: kind === 'result' }, (k, v) => (k === 'timeline' ? undefined : v)) })
+    : fetch('/profile/' + kind, { method: 'POST', body }))?.catch?.(() => {});
   // The phone may lie untouched long enough to lock itself. Safari grants this after a tap.
   const awake = () => navigator.wakeLock?.request('screen').catch((e) => post('log', `the screen may lock: ${e.message}`));
   addEventListener('click', awake, { capture: true, once: true });
@@ -26,12 +28,14 @@
 
   // ---------------------------------------------------------------- spans: wall-clock time per stage
   // The loop does one thing after another, also while it waits for the GPU, so stages can simply be nested.
-  const PAIR = TWO; let alone = false; // two people, and whether the loop is the one for one person all the same
+  const PAIR = site || params.get('people') === '2';
+  // The mirror is for one until this measurement says otherwise, and doesn't decide anything by itself
+  if (PAIR) { Object.assign(company, { always: false, two: false, until: Infinity }); two = false; }
   const rec = { on: false, halt: false, cur: null, stack: [], rows: [], start: 0, looks: 0 };
   const span = (name, f) => function (...args) {
     const row = rec.cur;
     if (!row) return f.apply(this, args);
-    if (PAIR && !alone) return together(row, name, () => f.apply(this, args));
+    if (PAIR && two) return together(row, name, () => f.apply(this, args));
     const key = [...rec.stack, name].join('>'), t = now();
     rec.stack.push(name);
     const end = () => { row[key] = (row[key] || 0) + now() - t; rec.stack.pop(); };
@@ -70,10 +74,8 @@
   };
   let guest = null; // draws the made-up second person into the camera picture
   if (PAIR) {
-    const see2 = seeBoth, paint2 = paintBoth;
-    seeBoth = (t) => (alone ? see(t) : see2(t));
+    const paint2 = paintBoth;
     paintBoth = (t, fresh) => {
-      if (alone) return paint(t, fresh);
       paint2(t, fresh); const shown = people.length ? [0, 1].filter((k) => { use(k); const v = crowded[k].lm && !crowded[k].hide && lids && state.amount * state.sure > 0.5; return v; }).length : 0; use(0);
       if (fresh && rec.cur) rec.rows.push({ start: rec.start, end: now(), face: crowded.some((c) => c.lm), active: shown > 0, shown, looks: 0, late: false, stages: rec.cur });
       rec.cur = null;
@@ -183,32 +185,33 @@
   async function onePersonThenTwo(r, S, run, hold) {
     const pause = () => idle(), both = (n) => rec.rows.filter((q) => q.shown === n).length;
     const { cutHead } = await import('/bench/pair.js'), im = new Image(); im.src = '/bench/faces/synthetic-2.jpg'; await im.decode();
-    alone = true; hold(1, 'one person'); await sleep(1500); await run('one person', 1.5 * S);
-    await pause(); alone = false; hold(2, 'ready for a second person, nobody there'); await sleep(1500); await run('for two, one person there', 0.75 * S);
-    await pause(); const head = cutHead(im, imageLM), p = crowd.slots[0].place ?? { x: W / 2, y: H / 2, d: W / 4 }, d = Math.min(0.75 * p.d, 0.15 * Math.max(W, 0.6 * H));
+    hold(1, 'one person'); await sleep(1500); await run('one person', 1.5 * S);
+    await pause(); const first = lastResult?.faceLandmarks?.[0], head = cutHead(im, imageLM), p = first ? place(first, W, H) : { x: W / 2, y: H / 2, d: W / 4 }, d = Math.min(0.75 * p.d, 0.15 * Math.max(W, 0.6 * H));
     // in the part of the picture that is on the screen: where there is most room
     const cut = W * (1 - Math.min(1, innerWidth / innerHeight / (W / H))) / 2, at = [[0, 0.2], [1, 0.2], [0, 0.5], [1, 0.5], [0, 0.78], [1, 0.78]].map(([x, y]) => [cut + 1.15 * d + x * (W - 2 * cut - 2.3 * d), Math.max(1.6 * d, Math.min(H - 1.8 * d, y * H))]).sort((a, b) => Math.hypot(b[0] - p.x, b[1] - p.y) - Math.hypot(a[0] - p.x, a[1] - p.y))[0];
     const from = now(); guest = (t) => { const f = d / head.d, a = 0.04 * Math.sin(t / 1100); frameCtx.setTransform(f * Math.cos(a), f * Math.sin(a), -f * Math.sin(a), f * Math.cos(a), at[0] + 5 * Math.sin(t / 700), at[1] + 4 * Math.sin(t / 900)); frameCtx.drawImage(head.c, -head.x, -head.y); frameCtx.setTransform(1, 0, 0, 1, 0, 0); };
-    hold(3, 'a second person comes in, made up'); r.guest = { x: Math.round(at[0]), y: Math.round(at[1]), eyes: Math.round(d), own: Math.round(p.d) };
+    company.always = true; company.two = true; beginTwo(first ?? imageLM.detect(frameSource).faceLandmarks[0], lastT);
+    hold(2, 'a second person comes in, made up'); r.guest = { x: Math.round(at[0]), y: Math.round(at[1]), eyes: Math.round(d), own: Math.round(p.d) };
     const before = collect(5); r.phases['the second person arrives'] = await before; // with the photo of the second one
     while (now() - from < 15000 && !(people[1]?.lids && people[1].state.phase === 'ready')) await sleep(100);
     r.arrived = people[1]?.lids ? Math.round(r.closed.at(-1)?.at - from) : null; post('partial', JSON.stringify(r));
-    hold(4, 'two people'); await run('two people', 1.75 * S);
+    hold(3, 'two people'); await run('two people', 1.75 * S);
     r.phases['two people'].both = both(2) / Math.max(1, rec.rows.length);
-    await pause(); guest = null; alone = true; use(0); hold(5, 'one person again'); await sleep(700); await run('one person, again', S);
+    await pause(); r.company = { one: company.one, both: company.both, look: company.look, room: company.room };
+    guest = null; await sleep(300); await pause(); while (flying[1]) await sleep(50); await pause(); crowd.forget(1); company.always = false; host = 0; endTwo(lastT); company.until = Infinity; hold(4, 'one person again'); await sleep(700); await run('one person, again', S);
   }
 
   (async () => {
     while (!(state.phase === 'ready' && state.revealed && occ.ready && state.amount === 1)) await sleep(100);
     const ua = navigator.userAgent, device = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Chrome/.test(ua) ? 'Chrome' : 'Safari';
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const r = { id: new Date().toISOString().replace(/[:.]/g, '-'), device, agent: ua, camera: !demo, width: W, height: H, touch: phone, screen: [screen.width, screen.height, devicePixelRatio], isolated: crossOriginIsolated,
+    const r = { id: new Date().toISOString().replace(/[:.]/g, '-'), device, agent: ua, os: (/(?:OS|Version|Chrome)[ /](\d+)[._](\d+)/.exec(ua) ?? []).slice(1).map(Number), camera: !demo, width: W, height: H, touch: phone, screen: [screen.width, screen.height, devicePixelRatio], isolated: crossOriginIsolated,
       models: gpu?.trusted ? 'WebGPU' : 'MediaPipe', renderer: gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER), phases: {} };
     { let a = now(), b, step = Infinity; for (let i = 0; i < 200; i++) { while ((b = now()) === a); step = Math.min(step, b - a); a = b; if (step < 0.01) break; } r.timerUs = step * 1000; }
     if (phone) awake();
     r.closed = closed; r.people = PAIR ? 2 : 1; r.where = eyelids ? { ...(await eyelids.then(({ backend, beside, size }) => ({ backend, beside, size }), () => null)) } : null;
     const S = +(params.get('seconds') ?? 8), run = async (name, seconds) => { r.phases[name] = await collect(seconds); post('partial', JSON.stringify(r)); };
-    const parts = PAIR ? 5 : gpu ? 4 : 1, hold = (i, what) => say(`${i} of ${parts}: ${what}\nHold the phone as you normally would.`);
+    const parts = PAIR ? 4 : gpu ? 4 : 1, hold = (i, what) => say(`${i} of ${parts}: ${what}\nHold the phone as you normally would.`);
     if (PAIR) await onePersonThenTwo(r, S, run, hold);
     else { hold(1, `the new mirror, models on ${r.models}`); await sleep(1000); await run(`the new mirror (${r.models})`, S); }
     if (gpu && !PAIR) {
@@ -227,6 +230,6 @@
     if (gpu && !PAIR) r.compared = await compare().catch((e) => ({ error: String(e?.message || e) }));
     rec.halt = false;
     await post('result', JSON.stringify(r));
-    box.textContent = 'Done, results sent. Thank you.\n\n' + Object.entries(r.phases).map(([k, p]) => `${k}\n  ${p.fps.toFixed(1)} fps, ${p.behind.toFixed(0)} ms behind the camera, ${p.late} of ${p.detected} frames out of step`).join('\n');
+    box.textContent = `Done, ${site ? 'timings' : 'results'} sent, no picture. Thank you.\n\n` + Object.entries(r.phases).map(([k, p]) => `${k}\n  ${p.fps.toFixed(1)} fps, ${p.behind.toFixed(0)} ms behind the camera, ${p.late} of ${p.detected} frames out of step`).join('\n');
   })();
 }

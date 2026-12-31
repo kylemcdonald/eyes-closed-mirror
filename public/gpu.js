@@ -2,7 +2,7 @@
 // LiteRT.js. The page stays free while the GPU works, and mirror.js holds the camera frame back until its answers are in.
 // Where this can't load, or stops working, mirror.js goes back to MediaPipe (face.js).
 import { drawing } from './eyelids.js';
-import { OUTLINE } from './people.js';
+import { OUTLINE, eyesOf } from './people.js';
 import { MODEL, SEG_MODEL, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, drawSquare } from './face.js';
 
 const LITERT = 'https://cdn.jsdelivr.net/npm/@litertjs/core@2.6.0';
@@ -42,9 +42,11 @@ const EXPRESSIVE = [0, 1, 4, 5, 6, 7, 8, 10, 13, 14, 17, 21, 33, 37, 39, 40, 46,
   390, 397, 398, 400, 402, 405, 409, 415, 454, 466, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477];
 
 // `lids`: the address of the eyelid network, to close the eyes in every frame (?live=1, see live.js).
-// `people`: how many are followed at the same time.
+// `people`: how many can be followed at the same time. What the second one needs is made when they come.
 export async function createGpuModels({ lids, people = 1 } = {}) {
-  if (!await navigator.gpu?.requestAdapter()) throw new Error('no WebGPU');
+  // A browser that has just started may have none yet, and one a moment later
+  const adapter = async () => { for (const ms of [0, 250, 750]) { if (ms) await new Promise((r) => setTimeout(r, ms)); const a = await navigator.gpu.requestAdapter(); if (a) return a; } };
+  if (!navigator.gpu || !await adapter()) throw new Error('no WebGPU');
   const [L, task, segmenter, eyelids, answers] = await Promise.all([
     import(`${LITERT}/+esm`).then(async (m) => { await m.loadLiteRt(`${LITERT}/wasm/`); return m; }),
     download(MODEL), lids ? null : download(SEG_MODEL), lids && download(lids), lids && fetch(`${lids}.json`).then((r) => r.json())]);
@@ -68,7 +70,7 @@ export async function createGpuModels({ lids, people = 1 } = {}) {
 }
 
 async function prepare(L, device, task, segmenter, guard, eyelids, answers, people) {
-  const each = (make) => Array.from({ length: people }, make);
+  const each = (make) => { const list = []; return (k) => (list[k] ??= make()); };
   const { MAP_READ, COPY_DST, COPY_SRC, STORAGE } = GPUBufferUsage;
   const buffer = (size, usage) => device.createBuffer({ size, usage });
   const compile = async (model, precision) => {
@@ -121,7 +123,7 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
   }
   // `cover`: a face in front of this one, painted over. Otherwise the model takes that one, or a mix of both.
   async function look(frame, { cx, cy, k, roll }, person = 0, cover = null) {
-    const W = frame.width, H = frame.height, c = Math.cos(roll), s = Math.sin(roll), portrait = portraits[person], { ctx, answer } = portrait;
+    const W = frame.width, H = frame.height, c = Math.cos(roll), s = Math.sin(roll), portrait = portraits(person), { ctx, answer } = portrait;
     ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, N, N);
     ctx.setTransform(k * c, -k * s, k * s, k * c, N / 2 - k * (c * cx + s * cy), N / 2 - k * (c * cy - s * cx));
     ctx.drawImage(frame, 0, 0);
@@ -154,6 +156,19 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
     const [o] = await expressions.run(x), scores = Array.from(o.toTypedArray());
     o.delete(); x.delete();
     return scores;
+  }
+
+  // Is somebody else in the picture? MediaPipe's face detector sees that in a small copy of it. On the CPU, where it takes 2 to 4 ms:
+  // so nothing gets in the way of the models that run on every frame.
+  const S = 128, finder = people > 1 ? await L.loadAndCompile(unzip(task, 'face_detector.tflite'), { accelerator: 'wasm' }).catch((e) => { console.warn('face detector', e); return null; }) : null;
+  const small = finder && Object.assign(document.createElement('canvas'), { width: S, height: S }).getContext('2d', { alpha: false, willReadFrequently: true });
+  async function find(frame) {
+    const W = frame.width, H = frame.height, k = S / Math.max(W, H), dx = (S - k * W) / 2, dy = (S - k * H) / 2, x = new Float32Array(S * S * 3);
+    small.fillStyle = '#000'; small.fillRect(0, 0, S, S); small.imageSmoothingQuality = 'medium'; small.drawImage(frame, dx, dy, k * W, k * H);
+    const { data } = small.getImageData(0, 0, S, S); for (let i = 0, j = 0; i < x.length; j += 4) for (let c = 0; c < 3; c++) x[i++] = data[j + c] / 127.5 - 1;
+    const input = new L.Tensor(x, [1, S, S, 3]), out = await finder.run(input), [boxes, scores] = [16, 1].map((n) => out[finder.getOutputDetails().findIndex((d) => d.shape.at(-1) === n)].toTypedArray().slice());
+    input.delete(); for (const o of out) o.delete();
+    return eyesOf(boxes, scores, S).map(({ x, y, d, score }) => ({ x: (x - dx) / k, y: (y - dy) / k, d: d / k, score }));
   }
 
   // Close both eyes in one frame. `mats`: frame px -> patch px for each eye (eyelids.js). Resolves to the patches as they
@@ -204,7 +219,7 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
   const pack = await device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code: PACK }), entryPoint: 'main' } });
   const half = N * N, pairs = labels && each(() => ({ crops: [0, 1].map(() => ({ ...input(labels, -1, 1), packed: buffer(2 * half, STORAGE | COPY_SRC) })), both: buffer(4 * half, MAP_READ | COPY_DST) }));
   async function masks(frame, rects, classes, person = 0) {
-    const { crops, both } = pairs[person];
+    const { crops, both } = pairs(person);
     const outs = await Promise.all(rects.map(({ x, y, s }, i) => {
       const { ctx } = crops[i];
       ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, N, N);
@@ -241,13 +256,14 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
     return out;
   }
 
-  const turns = each(() => Promise.resolve()); // the photo is measured with the same model as the live frames: one at a time
+  const turns = Array.from({ length: people }, () => Promise.resolve()); // the photo is measured with the same model as the live frames: one at a time
   // the first runs compile the shaders
   const blank = document.createElement('canvas'), square = { x: 0, y: 0, s: N };
   for (let i = 0; i < 2; i++) { await look(blank, { cx: 0, cy: 0, k: 1, roll: 0 }); if (labels) await (await masks(blank, [square, square])).read(); if (closer) await lids(blank, [new DOMMatrix(), new DOMMatrix()]); }
   return {
     face: (frame, last, person = 0, cover = null) => guard(turns[person] = turns[person].catch(() => {}).then(() => face(frame, last, person, cover))),
     shapes: (lm, W, H) => guard(shapes(lm, W, H)),
+    find: finder && find, // all the faces in the picture: { x, y, d } like place() in people.js, in px
     lids: closer && ((frame, mats) => guard(lids(frame, mats))),
     masks: labels && ((frame, rects, classes, person) => guard(masks(frame, rects, classes, person)).then((m) => ({ rects, read: () => guard(m.read()) }))),
   };

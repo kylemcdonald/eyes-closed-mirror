@@ -12,10 +12,10 @@ const rows = [];
 async function visit(j) {
   for (let again = 0; again < 3; again++) {
     const b = await chromium.launch({ channel: 'chromium', args: ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan', '--ignore-gpu-blocklist'] }), p = await b.newPage();
-    await p.goto(`${base}/?demo=synthetic-${j.face}&motion=slow&hand=${j.hand}&leave=${j.leave}&to=${j.to}&test=1`);
+    await p.goto(`${base}/?demo=synthetic-${j.face}&motion=slow&hand=${j.hand}&leave=${j.leave}&to=${j.to}&test=1${process.env.QUERY ? `&${process.env.QUERY}` : ""}`);
     await p.waitForFunction(() => window.__photos?.length, null, { timeout: 40000 }).catch(() => {});
     const until = (j.leave > 20 ? 6 : 5) * 1000; await p.waitForTimeout(until); // a photo with a hand has to be replaced
-    const r = await p.evaluate(() => ({ photos: window.__photos ?? [], masks: !!window.__ecm?.occ.ready, now: { phase: window.__ecm?.state.phase, makeshift: window.__ecm?.state.makeshift, unchecked: window.__ecm?.state.unchecked } })).catch(() => ({ photos: [] })); await b.close();
+    const r = await p.evaluate(() => ({ photos: window.__photos ?? [], masks: !!window.__ecm?.occ.ready, now: { phase: window.__ecm?.state.phase, makeshift: window.__ecm?.state.makeshift, unchecked: window.__ecm?.state.unchecked, gpu: !!window.__ecm?.gpu?.trusted } })).catch(() => ({ photos: [] })); await b.close();
     // One from before the hand mask was running is looked at once it is: then it is marked, and replaced as soon as possible
     if (r.photos.length && r.now?.makeshift) r.photos.at(-1).makeshift = true;
     if (r.photos.length) { rows.push({ ...j, ...r }); return; }
