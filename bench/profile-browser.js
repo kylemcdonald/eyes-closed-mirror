@@ -186,8 +186,8 @@
     alone = true; hold(1, 'one person'); await sleep(1500); await run('one person', 1.5 * S);
     await pause(); alone = false; hold(2, 'ready for a second person, nobody there'); await sleep(1500); await run('for two, one person there', 0.75 * S);
     await pause(); const head = cutHead(im, imageLM), p = crowd.slots[0].place ?? { x: W / 2, y: H / 2, d: W / 4 }, d = Math.min(0.75 * p.d, 0.15 * Math.max(W, 0.6 * H));
-    // where there is most room: beside the face, or in the corner furthest away
-    const at = [[0.18, 0.2], [0.82, 0.2], [0.18, 0.5], [0.82, 0.5], [0.18, 0.8], [0.82, 0.8]].map(([x, y]) => [Math.max(1.2 * d, Math.min(W - 1.2 * d, x * W)), Math.max(1.6 * d, Math.min(H - 1.8 * d, y * H))]).sort((a, b) => Math.hypot(b[0] - p.x, b[1] - p.y) - Math.hypot(a[0] - p.x, a[1] - p.y))[0];
+    // in the part of the picture that is on the screen: where there is most room
+    const cut = W * (1 - Math.min(1, innerWidth / innerHeight / (W / H))) / 2, at = [[0, 0.2], [1, 0.2], [0, 0.5], [1, 0.5], [0, 0.78], [1, 0.78]].map(([x, y]) => [cut + 1.15 * d + x * (W - 2 * cut - 2.3 * d), Math.max(1.6 * d, Math.min(H - 1.8 * d, y * H))]).sort((a, b) => Math.hypot(b[0] - p.x, b[1] - p.y) - Math.hypot(a[0] - p.x, a[1] - p.y))[0];
     const from = now(); guest = (t) => { const f = d / head.d, a = 0.04 * Math.sin(t / 1100); frameCtx.setTransform(f * Math.cos(a), f * Math.sin(a), -f * Math.sin(a), f * Math.cos(a), at[0] + 5 * Math.sin(t / 700), at[1] + 4 * Math.sin(t / 900)); frameCtx.drawImage(head.c, -head.x, -head.y); frameCtx.setTransform(1, 0, 0, 1, 0, 0); };
     hold(3, 'a second person comes in, made up'); r.guest = { x: Math.round(at[0]), y: Math.round(at[1]), eyes: Math.round(d), own: Math.round(p.d) };
     const before = collect(5); r.phases['the second person arrives'] = await before; // with the photo of the second one
