@@ -20,7 +20,8 @@ ones under low brows, stay half open at the first try, so MediaPipe checks each 
 network tries again with the patch cut a little differently, each eye keeps its best try, and if that isn't enough
 the mirror takes another photo, up to three. On the CPU the network runs in a worker (`public/eyelids-worker.js`), so that the mirror
 doesn't stand still when it closes the eyes in another photo later on. It paints at 192 px, so its lids are smoother than skin with
-camera noise: they get the grain they lack from the cheek below (`regrain`, `&grain=0` turns it off). The network and its runtime add about 19 MB to the
+camera noise: `regrain` gives them what they lack (`&grain=0` turns it off): made-up noise, as strong, as coarse and as colorful as
+in the calmest part of the forehead and cheeks, because pores and wrinkles are not noise. The network and its runtime add about 19 MB to the
 first visit. `bench/eyelids.html` times it on a phone, `bench/compare-eyelids.mjs` puts it next to the large model it learned
 from, and `bench/modes.mjs` checks that nothing is uploaded. `bench/archive.mjs` runs the page's code on a folder of photos and
 prints how many eyes it closed and how much fine detail the lids have, next to the image API's result for the same photo.
@@ -97,8 +98,8 @@ The log has the reason (`eyelids-failed`: memory, download, wrong answer, runtim
 ### When the light changes
 
 The composite matches the lids to the brightness and color of the skin around them. What it can't do is move the shading: somebody
-who turns from a dim room towards a window has light from one side, and lids from a photo without it. So five times a second
-`public/light.js` compares twelve spots on the forehead, the cheeks and the nose with the same spots in the photo, in stops.
+who turns from a dim room towards a window has light from one side, and lids from a photo without it. So up to 15 times a second
+(at least 5, so that it takes no more than 2% of the device's time) `public/light.js` compares twelve spots on the forehead, the cheeks and the nose with the same spots in the photo, in stops.
 If they are spread differently (0.35), or all much brighter (0.65) or much darker (1.8), for half a second without changing further, there is
 a new photo, under the same conditions as the first one but without a hint or a time limit. The old lids stay until the new ones are
 ready, and turn into them within 0.35 s: the finished picture with the new photo is laid over the finished picture with the old one,

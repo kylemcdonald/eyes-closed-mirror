@@ -1492,7 +1492,8 @@ function considerPhoto(result, t) {
     if (hand > HAND || hand === null) state.handAt = t;
     const was = light.wanted;
     if (!(t - state.handAt < 300) && faceMetrics(lm).facing) {
-      if (light.look(lightOf(frameSource, lm, W, H), t) && !was) guard.reset(); // nothing from before the change
+      const start = performance.now(), wanted = light.look(lightOf(frameSource, lm, W, H), t); light.spent(performance.now() - start);
+      if (wanted && !was) guard.reset(); // nothing from before the change
       const old = !state.makeshift && light.better(earlier, t);
       if (old) { setLids(old); light.back(old.light, t); }
     }
