@@ -49,7 +49,9 @@ eyes closed (`generate.py`), `prepare.py` lines the two up, and `train.py` learn
 photo taken in the middle of a blink ends with both eyes closed too. Asked to close eyes, Qwen paints dark lashes on everybody and
 leaves out most creases. So part of the pairs is drawn the other way round, first asleep and then awake (`generate.py --closed-first`): pale
 lashes, very dark skin, lids with and without a crease. `train.py --first` and `--pale` set how often they are shown, `--lines` rewards
-creases and lashes as strong as the real ones, and `traits.py` measures lash color, creases and noise. White lashes still come out too dark: a network that also learned from 106 more pairs with white, blond or ginger lashes got them right on generated faces, but made dark lashes ginger in real daylight, where open lashes are only a blur. `real.py` measures that on real camera pictures: how dark the lashes and how light and red the lids are. In training the pictures are made as soft, flat, dark, noisy
+creases and lashes as strong as the real ones, and `traits.py` measures lash color, creases and noise. In real daylight open lashes are often only a blur, and a network that saw many pale ones made dark lashes ginger there. So in doubt they
+are dark: pale ones are only shown with brows less than 35% darker than the skin and in sharp pictures (`--proof`), and the other pale ones are left out. White lashes with
+darker brows therefore come out too dark. `real.py` measures lashes and lids on real camera pictures, and `real.py --check` fails if dark lashes get lighter or more colored. In training the pictures are made as soft, flat, dark, overexposed, noisy
 and colorful as real camera photos. `sharp.py` shows how much of the fine detail survives. No visitor's photo was used for training;
 only overall numbers, such as how sharp and how bright real photos are, set the range. **Built with Qwen**; the Qwen Research License covers non-commercial use only.
 
