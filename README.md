@@ -20,7 +20,8 @@ ones under low brows, stay half open at the first try, so MediaPipe checks each 
 network tries again with the patch cut a little differently, each eye keeps its best try, and if that isn't enough
 the mirror takes another photo, up to three. On the CPU the network runs in a worker (`public/eyelids-worker.js`), so that the mirror
 doesn't stand still when it closes the eyes in another photo later on. It paints at 192 px, so its lids are smoother than skin with
-camera noise: they get the grain they lack from the cheek below (`regrain`, `&grain=0` turns it off). The network and its runtime add about 19 MB to the
+camera noise. `regrain` gives them what they lack (`&grain=0` turns it off): made-up noise, as strong, as coarse and as colorful as in the
+calmest part of the forehead and cheeks, because pores and wrinkles are not noise. The network and its runtime add about 19 MB to the
 first visit. `bench/eyelids.html` times it on a phone, `bench/compare-eyelids.mjs` puts it next to the large model it learned
 from, and `bench/modes.mjs` checks that nothing is uploaded. `bench/archive.mjs` runs the page's code on a folder of photos and
 prints how many eyes it closed and how much fine detail the lids have, next to the image API's result for the same photo.
@@ -45,7 +46,10 @@ is sent and kept. Nothing else turns the API on, and the page never falls back t
 The network is trained in `train/` on synthetic people only: Qwen-Image-2.1-Turbo draws a face, then the same face with its
 eyes closed (`generate.py`), `prepare.py` lines the two up, and `train.py` learns the difference. A third picture of each person
 (`generate.py --half`) has the eyes half closed, squinting, looking down, nearly shut or winking, with the same closed answer, so a
-photo taken in the middle of a blink ends with both eyes closed too. In training the pictures are made as soft, flat, dark, noisy
+photo taken in the middle of a blink ends with both eyes closed too. Asked to close eyes, Qwen paints dark lashes on everybody and
+leaves out most creases. So part of the pairs is drawn the other way round, first asleep and then awake (`generate.py --closed-first`): pale
+lashes, very dark skin, lids with and without a crease. `train.py --first` and `--pale` set how often they are shown, `--lines` rewards
+creases and lashes as strong as the real ones, and `traits.py` measures lash color, creases and noise. White lashes still come out too dark. In training the pictures are made as soft, flat, dark, noisy
 and colorful as real camera photos. `sharp.py` shows how much of the fine detail survives. No visitor's photo was used for training;
 only overall numbers, such as how sharp and how bright real photos are, set the range. **Built with Qwen**; the Qwen Research License covers non-commercial use only.
 
@@ -111,6 +115,18 @@ there was a new photo, and for how long the picture stood still. With eight synt
 skin: light from the left, the right and the front gave a new photo every time, 2 to 3 s after the change, light from above in 6 of 8. Softer, half as
 much, slightly more or warmer light never did, nor did a flickering room or a passing shadow (`test/light.test.mjs`). The old photo was back each time the light was, after 0.5 s. The picture stood still
 for 0.1 s at most, 0.18 s before the work was cut up. One look at the light takes 0.4 ms, 1.8 ms on a CPU four times as slow.
+
+### Two people
+
+**`?people=2`** closes the eyes of two people. Without it, one person has the mirror, and nothing is different. Each of the two has their own
+photo, tracking and mesh, and `public/people.js` decides who is who: by where they were, how large they are, and how light and dark is
+spread over the face. Somebody else's eyes would be the worst mistake, so when it is not clear, for example while two faces cross, a
+person has their own open eyes for a moment. Whoever is in front is drawn last, and nothing of the other one is painted on their face.
+Whoever leaves gets a new photo when they come back. A third person keeps their eyes open until there is room.
+
+`bench/people.mjs` lets two or three synthetic people cross, stand behind each other, leave and come back, and counts the pictures in
+which somebody has the wrong eyes: none in ten scenes. In the eleventh two people swap places from one frame to the next, and it takes up to 0.2 s.
+A second person has closed eyes 2 to 3 s after they arrive, and about 0.4 s after crossing behind somebody.
 
 ### Every frame
 
@@ -362,6 +378,9 @@ device. Hold the phone up for about a minute, until the page says to put it down
 unedited, so the eyes stay open, nothing goes to an image model and no picture leaves the phone. Timings are printed and
 saved in `data/profile/`, which is ignored.
 
+With `?people=2` on the address (or `--query people=2`) it measures one person, then two, then one again, with the real network. The second
+person is made up and painted into the camera picture, so one person is enough to try it.
+
 Heat, Low Power Mode and other apps change the speed from run to run, so compare versions within one run. A screen at
 30 Hz in the results means Low Power Mode. `?seconds=20` on the address (or `--query seconds=20`) measures for longer.
 The synthetic face on this computer arrives with the screen's refresh, so compare its milliseconds, not its fps.
@@ -437,5 +456,6 @@ images, face coordinates, free-form exception messages or persistent browser ide
 - `public/face.js`: MediaPipe loaders (face landmarker, occlusion segmenter) and the "stable" landmark sets (eyelids excluded)
 - `public/gpu.js`: the same two models on WebGPU
 - `public/photo.js`: which frame becomes the photo; `public/light.js`: when the light has changed so much that it takes another one
+- `public/people.js`: who is who, with two people
 - `public/eyelids.js`, `public/eyelids-worker.js`: the network that closes the eyes, on WebGPU or beside the page on the CPU
 - `bench/`: latency benchmark + results, synthetic test faces, hand cutouts, occlusion comparison page, phone profiler
