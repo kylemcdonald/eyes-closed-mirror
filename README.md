@@ -136,8 +136,9 @@ face has jumped or was gone for half a second. If there is a doubt then, a new p
 of synthetic people (89% of the 66 pairs of light-haired people), and nobody notices when it was the same person after all.
 
 `bench/people.mjs` lets two or three synthetic people cross, stand behind each other, leave and come back, take each other's place, and counts the pictures in
-which somebody has the wrong eyes: none in most scenes. When two people swap places from one frame to the next, when somebody walks in right in front of
-the first one, or when one takes the place of the other, it can take up to about 1 s (1.1 s with the two who look most alike).
+which somebody has the wrong eyes: none in most scenes. When two people swap places from one frame to the next, or somebody walks in right in front of
+the first one, it can take up to 0.5 s. When one takes the place of the other without a gap, nothing was wrong in 13 of 18 runs, and in the others
+it took up to 1.9 s.
 A second person has closed eyes about 2 s after they arrive, and about 0.4 s after crossing behind somebody. Somebody who looks out from behind
 the other with one eye keeps it open.
 
