@@ -182,11 +182,12 @@ decide how much of the lid should be visible through gaps between fingers.
   The tracker refreshes both mask crops when it makes that correction.
 - The renderer retains the fused pose on display refreshes between camera
   frames. The overlay fades after 1.5 seconds without a detection or a
-  reliable lock (adjust with `&hold=` in milliseconds). When a hand
-  is over the eyes it fades after 0.12 seconds (`&lost=`): the eyes are hidden then, and in
-  dim light the lids could end up beside them, in plain sight. While hands are
+  reliable lock (adjust with `&hold=` in milliseconds). While hands are
   still visible the tracker keeps matching the clean reference through
   the grace period, even if the overlay has faded out.
+- A hand that hides the whole face can take the pose along, and in dim light the detector and the
+  landmark model often miss a dark face that is still half covered. While no landmarks are found, the tracker therefore also compares
+  the clean reference where the head was last seen, and around there, one place per frame (`&search=0` turns it off).
 - Each eye learns a small grayscale template in coordinates aligned to its
   corners. Learning pauses when a hand enters that eye's patch. Local
   normalized correlation and mask history soften false positives without
