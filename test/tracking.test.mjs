@@ -128,6 +128,29 @@ test('a relock needs consistent detections and cannot launch the face on the nex
   }
 });
 
+test('without a face, points that disagree among each other do not pull the eyes along', () => {
+  // A hand that the mask doesn't see goes over the face and takes half of the points with it, each by a different amount.
+  const smeared = t => ({ getImageData(x0, y0, w, h) {
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let v = 0; v < h; v++) for (let u = 0; u < w; u++) {
+      const y = v + y0, x = u + x0 - t * (2.5 + 2.5 * Math.sin(y / 11)), i = (v * w + u) * 4;
+      data.fill(108 + 40 * Math.sin(x / 4) + 30 * Math.cos(y / 3) + 26 * Math.sin((x + y) / 2), i, i + 3); data[i + 3] = 255;
+    }
+    return { data };
+  } });
+  const drift = limit => {
+    const tracker = new FusedTracker(64);
+    if (limit) tracker.maxChain = limit;
+    tracker.update(smeared(0), size, size, points); tracker.remember(ref); tracker.wantRigid = true;
+    tracker.matchKey = function () { this.q.fill(0); }; // the old picture of the face doesn't fit any more
+    let xy; for (let t = 1; t <= 8; t++) xy = tracker.update(smeared(t), size, size, null);
+    return { px: Math.abs(xy[0] - points[0]) + Math.abs(xy[126] - points[126]), ok: tracker.rigidOk };
+  };
+  const before = drift(Infinity), now = drift();
+  assert.ok(before.ok && before.px > 20, `with the old limit: ${before.px}`);
+  assert.ok(!now.ok && now.px < 10, `now: ${now.px}`);
+});
+
 test('one frame of coherent but implausible scale cannot be saved as the next reference', () => {
   const tracker = new FusedTracker(64);
   tracker.update(frame(), size, size, points);

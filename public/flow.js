@@ -433,7 +433,7 @@ export class FusedTracker {
     this.reference = null; // recent clean reference shape and its pixels
     this.refPts = new Float32Array(2 * nRef); // all reference points projected by the head pose (rigid mode)
     this.key = null; this.keyPts = new Float32Array(2 * n); this.keySkip = new Uint8Array(n); this.skipNow = new Uint8Array(n); this.guess = new Float32Array(2 * n);
-    this.badDet = 0; this.maxRms = 3.5; this.maxRes = 15; this.refreshRms = 2; this.refreshAngle = 0.1; this.reanchorPx = 8; this.warpKey = true;
+    this.badDet = 0; this.maxRms = 3.5; this.maxChain = 1.5; this.maxRes = 15; this.refreshRms = 2; this.refreshAngle = 0.1; this.reanchorPx = 8; this.warpKey = true;
     this.mIdx = new Int32Array(3 * n); this.mXY = new Float32Array(6 * n); this.mW = new Float32Array(3 * n); this.mT = new Uint8Array(3 * n);
     this.visible = new Int8Array(n); this.farDet = 0; this.chained = 0; this.home = null; this.source = '';
     this.poseVel = null; this.coast = 0; this.eyeCover = 0;
@@ -652,8 +652,10 @@ export class FusedTracker {
       const cut = Math.min(6, Math.max(4, 3 * es[es.length >> 1])), inl = es.filter((e) => e < cut);
       hd.inliers = inl.length; hd.rms = Math.sqrt(inl.reduce((a, e) => a + e * e, 0) / Math.max(1, inl.length));
       return inl.length >= (k < 8 ? 4 : 8) && inl.length >= 0.55 * k &&
-        hd.rms < Math.min(this.maxRms, 1 + 0.08 * inl.length);
+        hd.rms < Math.min(clean || det ? this.maxRms : this.maxChain, 1 + 0.08 * inl.length);
     };
+    // From one frame to the next a real head fits to 0.3 px. Where it is worse and no face is found, part of the points are on the
+    // hand, and following them pulled the eyes off dark faces with it, by up to an eye-span: better to stay where they are.
     let source = 'keyframe', ok = fitMatches(true);
     if (!ok && this.home && this.home.key !== this.key) { restore(); this.matchKey(this.home, cur); ok = fitMatches(true); source = 'first keyframe'; }
     if (ok) { this.verify(); this.chained = 0; }

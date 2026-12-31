@@ -998,6 +998,7 @@ if (params.get('rigid') === '0') tracker.rigidOn = false;
 if (params.get('rigid') === '2d') tracker.head.planar = true;
 if (params.has('keyeps')) setKeyEps(+params.get('keyeps'));
 if (params.has('maxrms')) tracker.maxRms = +params.get('maxrms');
+if (params.has('maxchain')) tracker.maxChain = +params.get('maxchain');
 if (params.has('maxres')) tracker.maxRes = +params.get('maxres');
 if (params.get('warpkey') === '0') tracker.warpKey = false;
 if (params.has('reanchor')) tracker.reanchorPx = +params.get('reanchor');
@@ -1768,7 +1769,7 @@ function benchStep(lm, t) {
     }
   }
   // how closed the uncovered eye looks: opacity of the drawn lid where that eye really is (flicker = it changing)
-  if (demoCover && bench.k >= bench.warm) {
+  if (demoHand && bench.k >= bench.warm) {
     const [ex, ey] = demoMap(T, ...[0, 1, 2].map((j) => (bench.Leye[0][j] + bench.Leye[1][j]) / 2), R);
     let m = 0, n = 0;
     for (let dy = -6; dy <= 6; dy += 3) for (let dx = -18; dx <= 18; dx += 6) {

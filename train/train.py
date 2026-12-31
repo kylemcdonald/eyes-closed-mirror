@@ -197,6 +197,7 @@ def main():
     p.add_argument('--lines', type=float, default=0, help='weight of having lines as strong as the real ones, about where they are: creases and lashes')
     p.add_argument('--first', type=float, default=0, help='share of patches from the pairs drawn with the eyes closed first (generate.py --closed-first): pale lashes, creases')
     p.add_argument('--pale', type=float, default=0, help='share of patches from the fifth with the palest closed lashes, whoever they are of')
+    p.add_argument('--even', action='store_true', help='pick the people with very dark skin so that the lines across their closed lids are as deep as other people\'s. Drawn closed first they are twice as deep at every age, and the network learned that')
     p.add_argument('--resume', help='start from these weights: RUN/last.pt')
     a = p.parse_args()
     dev = 'cuda'; torch.manual_seed(0); torch.backends.cudnn.benchmark = True
@@ -212,6 +213,14 @@ def main():
     if not a.shut:  # a closed eye becomes a closed eye like any other, so that there is never a reason to change nothing
         LID, LID_OF, WINK = torch.cat([LID, WINK]), torch.cat([LID_OF, torch.from_numpy(row[of[~hh & sh]]).to(dev)]), WINK[:0]
     NEW, OLD = (torch.from_numpy(np.flatnonzero(m[~held])).to(dev) for m in (person >= 3000, person < 3000)); print(f'{len(NEW)} patches drawn closed first, {len(OLD)} others')
+    odds = torch.ones(len(NEW), device=dev)
+    if a.even:
+        from traits import crease
+        n = NEW.cpu().numpy(); deep = np.array([crease(v) for v in d['closed'][~held][n]]) * 100; dark = person[~held][n] % 3 == 1  # as in generate.sleeper
+        deep = np.nan_to_num(deep, nan=np.nanmedian(deep)).clip(1.01, 59); edges = np.geomspace(1, 60, 11); h = lambda m: np.histogram(deep[m], edges)[0] / m.sum()
+        w = (h(~dark) / np.maximum(h(dark), 1e-6)).clip(0, 8)[np.digitize(deep, edges) - 1]; w = np.where(dark, w / w[dark].mean(), 1)
+        k = np.argsort(deep[dark]); c = np.cumsum(w[dark][k]); print(f'lines on very dark lids: {np.median(deep[dark]):.1f} deep, now {deep[dark][k][np.searchsorted(c, c[-1] / 2)]:.1f}, everybody else {np.median(deep[~dark]):.1f}; {w[dark].sum() ** 2 / (w[dark] ** 2).sum():.0f} of {dark.sum()} eyes count')
+        odds = torch.from_numpy(w).float().to(dev)
     if a.pale:
         from traits import lashes
         dark = np.array([lashes(v)[0] for v in d['closed'][~held]]); PALE = torch.from_numpy(np.flatnonzero(dark < np.percentile(dark, 20))).to(dev)
@@ -265,7 +274,7 @@ def main():
             validate(step)
             if step == a.steps or time.time() - t0 > a.minutes * 60: break
         i = torch.randint(len(A), (a.batch,), device=dev)
-        if a.first and len(NEW): m = torch.rand(a.batch, device=dev) < a.first; i = torch.where(m, NEW[torch.randint(len(NEW), (a.batch,), device=dev)], OLD[torch.randint(len(OLD), (a.batch,), device=dev)])
+        if a.first and len(NEW): m = torch.rand(a.batch, device=dev) < a.first; i = torch.where(m, NEW[torch.multinomial(odds, a.batch, replacement=True)], OLD[torch.randint(len(OLD), (a.batch,), device=dev)])
         if a.pale: m = torch.rand(a.batch, device=dev) < a.pale; i = torch.where(m, PALE[torch.randint(len(PALE), (a.batch,), device=dev)], i)
         x, y = A[i], B[i]; u = torch.rand(len(i), 1, 1, 1, device=dev); kind = torch.where(u < a.shut, 0, torch.where(u < a.shut + a.half, 1, 2))
         if len(LID):
