@@ -133,7 +133,7 @@ test('without a face, points that disagree among each other do not pull the eyes
   const smeared = t => ({ getImageData(x0, y0, w, h) {
     const data = new Uint8ClampedArray(w * h * 4);
     for (let v = 0; v < h; v++) for (let u = 0; u < w; u++) {
-      const y = v + y0, x = u + x0 - t * (2.5 + 2.5 * Math.sin(y / 11)), i = (v * w + u) * 4;
+      const y = v + y0, x = u + x0 - t * (2.5 + 3.5 * Math.sin(y / 11)), i = (v * w + u) * 4;
       data.fill(108 + 40 * Math.sin(x / 4) + 30 * Math.cos(y / 3) + 26 * Math.sin((x + y) / 2), i, i + 3); data[i + 3] = 255;
     }
     return { data };

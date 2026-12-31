@@ -999,6 +999,7 @@ if (params.get('rigid') === '2d') tracker.head.planar = true;
 if (params.has('keyeps')) setKeyEps(+params.get('keyeps'));
 if (params.has('maxrms')) tracker.maxRms = +params.get('maxrms');
 if (params.has('maxchain')) tracker.maxChain = +params.get('maxchain');
+if (params.has('chainspeed')) tracker.chainSpeed = +params.get('chainspeed');
 if (params.has('maxres')) tracker.maxRes = +params.get('maxres');
 if (params.get('warpkey') === '0') tracker.warpKey = false;
 if (params.has('reanchor')) tracker.reanchorPx = +params.get('reanchor');
@@ -1460,7 +1461,7 @@ function reset(reason) {
 // test: the detector drops out in bursts once something covers the face (1), or is there for 0.15 s of every second (fast)
 const detDrop = demo && params.get('detdrop');
 const dropped = (t) => detDrop === 'fast' ? t % 1000 > 150 : detDrop && tracker.rigid && Math.floor(t / 33) % 35 < 21;
-const HOLD_MS = +(params.get('hold') ?? 1500);
+const HOLD_MS = +(params.get('hold') ?? 1500), LOST_MS = +(params.get('lost') ?? 120), LOST_COVER = +(params.get('lostcover') ?? 0.3);
 function update(result, t) {
   let lm = result?.faceLandmarks?.[0];
   if (dropped(t)) lm = null;
@@ -1482,7 +1483,8 @@ function update(result, t) {
     // flickers can't make the eyes flicker. Only after HOLD_MS with no sign of the face do they fade out.
     const since = t - Math.max(state.lastSeen, state.lockedAt);
     if (!state.unsure && since > HOLD_MS && state.phase === 'ready') trace?.note('tracking-lost');
-    state.unsure = since > HOLD_MS;
+    // With a hand over the eyes and nothing to go by, the lids are as likely beside the eyes as on them, and the eyes are hidden anyway.
+    state.unsure = since > HOLD_MS || (since > LOST_MS && occ.on && occ.frac > LOST_COVER);
     // Fading the overlay and forgetting the reference have different
     // lifetimes. While hands remain in view keep matching the clean face,
     // so that the first frame back cannot become a reference full of fingers.
@@ -1771,14 +1773,18 @@ function benchStep(lm, t) {
   // how closed the uncovered eye looks: opacity of the drawn lid where that eye really is (flicker = it changing)
   if (demoHand && bench.k >= bench.warm) {
     const [ex, ey] = demoMap(T, ...[0, 1, 2].map((j) => (bench.Leye[0][j] + bench.Leye[1][j]) / 2), R);
-    let m = 0, n = 0;
-    for (let dy = -6; dy <= 6; dy += 3) for (let dx = -18; dx <= 18; dx += 6) {
-      const u = ((ex + dx) / W - occ.rect[0]) / occ.rect[2] * OCC_N | 0, v = ((ey + dy) / H - occ.rect[1]) / occ.rect[3] * OCC_N | 0;
-      const e = Math.max(0, Math.min(1, ((occ.mask[v * OCC_N + u] ?? 0) / 255 - occ.lo) / (occ.hi - occ.lo))); m += occ.on ? e : 0; n++;
-    }
+    const under = (ex, ey) => { // how much of an eye here is behind something
+      let m = 0, n = 0;
+      for (let dy = -6; dy <= 6; dy += 3) for (let dx = -18; dx <= 18; dx += 6) {
+        const u = ((ex + dx) / W - occ.rect[0]) / occ.rect[2] * OCC_N | 0, v = ((ey + dy) / H - occ.rect[1]) / occ.rect[3] * OCC_N | 0;
+        const e = Math.max(0, Math.min(1, ((occ.mask[v * OCC_N + u] ?? 0) / 255 - occ.lo) / (occ.hi - occ.lo))); m += occ.on ? e : 0; n++;
+      }
+      return m / n;
+    }, m = under(ex, ey), n = 1;
+    const drawn = est.output ? EYE_BANDS.map(([a, b]) => 1 - under((est.output[2 * a] + est.output[2 * b]) / 2, (est.output[2 * a + 1] + est.output[2 * b + 1]) / 2)) : [0]; // how much of the drawn lids shows
     const shown = est.output ? state.amount * state.sure : 0;
     (bench.lid ??= []).push([+(shown * (1 - m / n)).toFixed(2), +shown.toFixed(2), +(m / n).toFixed(2), lm ? 1 : 0, tracker.rigid ? 1 : 0, tracker.rigidOk ? 1 : 0, state.unsure ? 1 : 0, tracker.stats.inliers ?? 0, est.output ? bench.timeline.at(-1)?.[1] ?? -1 : -1,
-      ...EYE_BANDS.slice(1).flatMap((e) => [e.filter((i) => tracker.visible[i] > 0).length, e.filter((i) => tracker.visible[i] < 0).length])]);
+      ...EYE_BANDS.slice(1).flatMap((e) => [e.filter((i) => tracker.visible[i] > 0).length, e.filter((i) => tracker.visible[i] < 0).length]), +(shown * Math.max(...drawn)).toFixed(2)]);
   }
   bench.prevTruth = truth;
   if (++bench.k === bench.warm + bench.N) {
@@ -1851,7 +1857,7 @@ async function see(t) {
 const displayed = {};
 function advance(t, dt) {
   state.amount += Math.sign(state.target - state.amount) * Math.min(Math.abs(state.target - state.amount), dt / 0.8);
-  state.sure = Math.max(0, Math.min(1, state.sure + (state.unsure ? -dt / 0.2 : dt / 0.3)));
+  state.sure = Math.max(0, Math.min(1, state.sure + (state.unsure ? -dt / 0.2 : dt / (occ.on && occ.frac > 0.05 ? 0.12 : 0.3)))); // an eye that comes out from behind a hand must not be open for long
   if (state.amount === 0 && state.target === 0 && state.phase === 'idle') warpCount = 0;
   if (fading) {
     fading.since ??= t; const k = Math.min(1, (t - fading.since) / FADE); fading.k = k * k * (3 - 2 * k);
