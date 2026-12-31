@@ -70,9 +70,9 @@ function changed(x, y, o, n, border) {
 }
 
 // The network's lids are smoother than grainy skin: it paints at 192 px, and noise can't be guessed. So they get the grain that is
-// missing from the skin just below the eye, in the photo's own pixels: noise of the same camera, in the same light, size and
-// color. Only as much as is missing, in two sizes of blots, so clean photos stay as they are. `box`: a patch in the photo's
-// scale, from the middle of the eye down to the cheek.
+// missing: noise as strong as on the skin just below the eye, with the same blots and as colorful. Only as much as is missing, in
+// two sizes of blots, so clean photos stay as they are. It is made up, not copied from there: a copy of fine wrinkles looks like
+// cracks in the lid.
 const GRAIN = [0.6, 1.5, 4]; // the edges of the two sizes, in photo pixels
 function blurred(v, w, h, s) {
   const r = Math.ceil(2.5 * s), k = Float32Array.from({ length: 2 * r + 1 }, (_, i) => Math.exp(-((i - r) ** 2) / (2 * s * s))), sum = k.reduce((a, b) => a + b);
@@ -88,10 +88,29 @@ function blurred(v, w, h, s) {
   }
   return a;
 }
-// How much a band varies, but not because of a lash or a wrinkle: the median says nothing about the few large values.
-function spread(v, where) {
-  const d = Float32Array.from(where, (i) => Math.abs(v[i])).sort();
-  return 1.4826 * (d[d.length >> 1] ?? 0);
+// How much a band varies, but not because of a lash or a wrinkle. The median says nothing about the few large values, and noise is
+// everywhere, while skin is wrinkled in some places: so it is measured in small squares, and the calm ones count.
+const TILE = 12;
+function spread(v, where, n) {
+  const tiles = new Map();
+  for (const i of where) { const k = Math.floor(i / n / TILE) * 1000 + Math.floor((i % n) / TILE); let t = tiles.get(k); if (!t) tiles.set(k, t = []); t.push(Math.abs(v[i])); }
+  const d = [...tiles.values()].filter((t) => t.length > TILE * TILE / 2).map((t) => t.sort((a, b) => a - b)[t.length >> 1]).sort((a, b) => a - b);
+  return 1.4826 * (d[Math.floor(d.length * 0.3)] ?? 0);
+}
+// Noise with blots of these two sizes, as strong as 1: for the brightness and for two colors. It can be laid next to itself.
+const FIELD = 192;
+let fields = null;
+function noise() {
+  if (fields) return fields;
+  let seed = 7; const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return (seed + 0.5) / 4294967296; }, edge = 12, N = FIELD + 2 * edge;
+  return fields = [0, 1, 2].map(() => {
+    const white = Float32Array.from({ length: FIELD * FIELD }, () => Math.sqrt(-2 * Math.log(random())) * Math.cos(2 * Math.PI * random()));
+    const wide = Float32Array.from({ length: N * N }, (_, i) => white[((Math.floor(i / N) - edge + FIELD) % FIELD) * FIELD + (i % N - edge + FIELD) % FIELD]), b = GRAIN.map((s) => blurred(wide, N, N, s));
+    return [0, 1].map((s) => {
+      const v = Float32Array.from({ length: FIELD * FIELD }, (_, i) => { const k = (Math.floor(i / FIELD) + edge) * N + i % FIELD + edge; return b[s][k] - b[s + 1][k]; });
+      const e = Math.sqrt(v.reduce((a, x) => a + x * x, 0) / v.length); return v.map((x) => x / e);
+    });
+  });
 }
 export async function regrain(photo, out, lm, rest = null) {
   const W = photo.width, H = photo.height, ctx = out.getContext('2d', { willReadFrequently: true }), added = [];
@@ -109,24 +128,20 @@ export async function regrain(photo, out, lm, rest = null) {
       if (Math.abs(x) < 0.75 && y > 0.62 && j < h - 4) skin.push(i);
     }
     if (skin.length < 50 || lid.length < 50) continue;
-    const top = Math.floor(skin[0] / n), rows = Math.floor(skin.at(-1) / n) - top + 1, x0 = Math.ceil(n * 0.125), cols = n - 2 * x0;
-    const from = new Int32Array(size); // each pixel of the lid gets its grain from one of the skin, there and back again
-    const fold = (v, len) => { v = ((v % (2 * len)) + 2 * len) % (2 * len); return v < len ? v : 2 * len - 1 - v; };
-    for (let j = 0, i = 0; j < h; j++) for (let k = 0; k < n; k++, i++) from[i] = (top + fold(top - 1 - j, rows)) * n + x0 + fold(k - x0, cols);
     const grain = new Float32Array(size * 3), note = [];
+    const light = (d, i) => 0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2], parts = [light, (d, i) => d[i] - light(d, i), (d, i) => d[i + 2] - light(d, i)]; // brightness, red, blue
     for (let c = 0; c < 3; c++) {
       const bands = [];
       for (const { data } of [a, b]) {
-        const v = new Float32Array(size); for (let i = 0; i < size; i++) v[i] = data[4 * i + c];
-        bands.push(GRAIN.map((s) => blurred(v, n, h, s))); await rest?.();
+        const v = new Float32Array(size); for (let i = 0; i < size; i++) v[i] = parts[c](data, 4 * i);
+        const w = GRAIN.map((s) => blurred(v, n, h, s)); bands.push([0, 1].map((s) => w[s].map((x, i) => x - w[s + 1][i]))); await rest?.();
       }
-      const [p, q] = bands;
       for (let s = 0; s < 2; s++) {
-        const own = p[s].map((v, i) => v - p[s + 1][i]), has = q[s].map((v, i) => v - q[s + 1][i]), want = spread(own, skin), is = spread(has, lid);
-        const k = want > 0.05 ? Math.sqrt(Math.max(0, want * want - is * is)) / want : 0; if (c === 1) note.push(+want.toFixed(2), +is.toFixed(2));
-        if (k) for (let i = 0; i < size; i++) if (mask[i]) grain[i * 3 + c] += k * mask[i] * Math.max(-3 * want, Math.min(3 * want, own[from[i]])); // a wrinkle or a hair is not grain
+        const want = spread(bands[0][s], skin, n), is = spread(bands[1][s], lid, n), k = want > 0.05 ? Math.sqrt(Math.max(0, want * want - is * is)) : 0, field = noise()[c][s]; note.push(+want.toFixed(2), +is.toFixed(2));
+        if (k) for (let i = 0; i < size; i++) if (mask[i]) grain[i * 3 + c] += k * mask[i] * field[(Math.floor(i / n) % FIELD) * FIELD + (i % n + (eye === EYES[0] ? 0 : 97)) % FIELD];
       }
     }
+    for (let i = 0; i < size * 3; i += 3) { const y = grain[i], r = grain[i + 1], b = grain[i + 2]; grain[i] = y + r; grain[i + 1] = y - (0.3 * r + 0.11 * b) / 0.59; grain[i + 2] = y + b; }
     added.push(note);
     // add it in the picture itself: a box around the patch, each pixel looked up in it
     const back = m.inverse(), xs = [], ys = []; for (const [x, y] of [[0, 0], [n, 0], [0, h], [n, h]]) { const p = back.transformPoint(new DOMPoint(x, y)); xs.push(p.x); ys.push(p.y); }
