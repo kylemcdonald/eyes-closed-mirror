@@ -53,7 +53,7 @@ export class LightWatch {
   get every() { return Math.max(CHECK[0], Math.min(CHECK[1], this.cost / SHARE)); }
   // How long a look took. Some browsers only count whole ms, so it is an average.
   spent(ms) { this.cost += (Math.min(ms, 20) - this.cost) * (this.cost ? 0.1 : 1); }
-  reset() { this.photo = null; this.log = []; this.next = this.rest = 0; this.wanted = false; this.score = 0; this.taken = []; this.other = this.guess = null; this.swapped = -1e9; }
+  reset() { this.photo = null; this.log = []; this.next = this.rest = 0; this.wanted = false; this.score = 0; this.taken = []; this.other = this.guess = null; this.swapped = -1e9; this.until = 0; }
   // There is a new photo, taken in this light.
   took(light, t) {
     this.photo = light; this.log = []; this.wanted = false; this.other = null; this.next = t + this.every;
@@ -64,16 +64,20 @@ export class LightWatch {
   // Returns whether there should be another photo.
   look(light, t) {
     this.next = t + this.every; this.score = score(this.photo, light);
-    this.log.push([t, light]); while (this.log.length > 1 && t - this.log[1][0] >= STEADY) this.log.shift();
+    // To be steady it has to agree with looks 200 ms apart. With more of them, a room that flickers would never be steady.
+    this.now = light; if (!this.log.length || t - this.log.at(-1)[0] >= CHECK[1] - 5) this.log.push([t, light]);
+    while (this.log.length > 1 && t - this.log[1][0] >= STEADY) this.log.shift();
     this.other = change(this.photo, light).pattern < LIMIT.pattern ? null : this.other ?? t;
     const loose = this.other !== null && t - this.other >= WANDER ? 2.5 : 1;
     const steady = t - this.log[0][0] >= STEADY && this.log.every(([, v]) => { const { mean, pattern } = change(v, light); return pattern < 0.15 * loose && Math.abs(mean) < 0.2 * loose; });
-    return (this.wanted = steady && t >= this.rest && this.score >= (this.wanted ? 0.7 : 1));
+    // The answer holds until 200 ms later: a photo needs a moment in which it is wanted.
+    const yes = steady && t >= this.rest && this.score >= (this.wanted ? 0.7 : 1); if (yes) this.until = t + CHECK[1] - 5;
+    return (this.wanted = yes || (this.wanted && t < this.until && this.score >= 0.7));
   }
   // After look(): which of these photos fits the light much better than the one in use? It is there already, so going back to it
   // doesn't wait until the light is steady: two looks in a row are enough. Nor does it have to fit well if the one in use is wrong.
   better(photos, t) {
-    const now = this.log.at(-1)[1], fit = (v) => score(v.light, now), best = photos.filter((v) => v.light).sort((a, b) => fit(a) - fit(b))[0];
+    const now = this.now, fit = (v) => score(v.light, now), best = photos.filter((v) => v.light).sort((a, b) => fit(a) - fit(b))[0];
     const good = this.score >= 0.4 && t - this.swapped >= SWAP && best && fit(best) < 0.6 * this.score && (fit(best) < 0.5 || this.score >= 1), sure = good && this.guess === best;
     this.guess = good && !sure ? best : null; if (this.guess) this.next = t + 80;
     return sure ? best : null;
