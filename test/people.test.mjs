@@ -113,16 +113,17 @@ test('a face on a poster that only the detector believes in: fewer and fewer att
 
 test('somebody else in the same place is noticed, but not one look that went wrong', () => {
   const c = new Company(), look = (likes, from) => likes.map((v, i) => c.stranger(v, from + 130 * i));
-  assert.ok(!look([0.9, 0.3, 0.9, 0.2, 0.2, 0.2, 0.9], 0).includes(true)); assert.deepEqual(look([0.3, 0.3, 0.2, 0.4, 0.3], 5000), [false, false, false, false, true]);
+  assert.deepEqual([...new Set(look([0.9, 0.3, 0.9, 0.2, 0.2, 0.2, 0.9], 0))], [0]); assert.deepEqual(look([0.3, 0.3, 0.2, 0.4, 0.3], 5000), [0, 0, 0, 0, 2]);
   const d = new Company(); assert.ok(![0, 1, 2, 3, 4, 5].some((i) => d.stranger(0.3, 2000 * i)), 'far apart: a head that turned away in between');
 });
 
-test('after a jump or a gap a face has to look more like the one in the photo', () => {
-  const c = new Company(), p = (x) => ({ x, y: 300, d: 100 }), look = (v, from, of = c) => [0, 1, 2, 3, 4].map((i) => of.stranger(v, from + 130 * i)).at(-1);
+test('after a jump or a gap a face has to look more like the one in the photo, or there is a new one', () => {
+  const c = new Company(), p = (x) => ({ x, y: 300, d: 100 }), look = (v, from, of = c) => Math.max(...[0, 1, 2, 3, 4].map((i) => of.stranger(v, from + 130 * i)));
   for (let t = 0; t < 1000; t += 33) c.follow(p(300 + 20 * Math.sin(t / 100)), t);
-  assert.equal(look(0.65, 1000), false); // a turned head
-  c.follow(p(310), 2000); c.follow(p(700), 2033); assert.equal(look(0.65, 2100), true); // from one picture to the next at the other side
-  const d = new Company(); d.follow(p(300), 0); d.follow(null, 33); d.follow(p(300), 66); assert.equal(d.suspect, true);
+  assert.equal(look(0.65, 1000), 0); // a turned head
+  c.follow(p(310), 2000); assert.equal(c.follow(p(700), 2033), true); assert.equal(look(0.65, 2100), 1); // from one picture to the next at the other side
+  c.follow(p(300), 3000); assert.equal(look(0.3, 3000), 2);
+  const d = new Company(); d.follow(p(300), 0); d.follow(null, 33); d.follow(p(300), 66); assert.equal(d.suspect, false, 'lost for one picture'); d.follow(null, 99); d.follow(p(310), 700); assert.equal(d.suspect, true);
   d.stranger(0.9, 100); assert.equal(d.suspect, false, 'still the same person');
 });
 
@@ -137,4 +138,14 @@ test('the answer of the face detector becomes places of faces, each once', () =>
   const boxes = new Float32Array(896 * 16), scores = new Float32Array(896).fill(-5), put = (i, ax, ay, x, y, d, score) => { const v = [x, y, 2 * d, 1.8 * d, x - d / 2 / 1.45, y, x + d / 2 / 1.45, y]; v.forEach((n, j) => { boxes[16 * i + j] = j === 2 || j === 3 ? n : n - 128 * (j % 2 ? ay : ax); }); scores[i] = score; };
   put(2 * (16 * 5 + 4), 4.5 / 16, 5.5 / 16, 35, 45, 20, 3); put(2 * (16 * 5 + 5), 5.5 / 16, 5.5 / 16, 36, 45, 21, 2); put(512 + 6 * (8 * 4 + 5), 5.5 / 8, 4.5 / 8, 90, 70, 30, 1);
   const f = eyesOf(boxes, scores, 128); assert.equal(f.length, 2); [[35, 45, 20], [90, 70, 30]].forEach(([x, y, d], i) => { assert.ok(Math.abs(f[i].x - x) < 0.1 && Math.abs(f[i].y - y) < 0.1 && Math.abs(f[i].d - d) < 0.1, JSON.stringify(f[i])); });
+});
+
+test('somebody who looks like the first person takes their place while the mirror switches to two: there is a new photo', () => {
+  const near = (v) => { const n = Float32Array.from([v, Math.sqrt(1 - v * v), 0]); return n; }; let doubts = 0;
+  const c = new Crowd(), twin = near(0.78); c.begin(0, { lm: face(A, 100), known: A, now: twin, suspect: true }, W, H, 0);
+  for (let t = 0; t < 1500; t += 33) doubts += c.look([face(twin, 500), null], null, (lm) => lm.who, W, H, t).filter((r) => r.doubt).length;
+  assert.equal(doubts, 1);
+  const d = new Crowd(); d.begin(0, { lm: face(A, 500), known: A, now: A, suspect: true }, W, H, 0); let n = 0;
+  for (let t = 0; t < 1500; t += 33) n += d.look([face(A, 500), null], null, (lm) => lm.who, W, H, t).filter((r) => r.doubt).length;
+  assert.equal(n, 0);
 });

@@ -131,12 +131,13 @@ person has their own open eyes for a moment. Whoever is in front is drawn last, 
 Whoever leaves gets a new photo when they come back. A third person keeps their eyes open until there is room.
 
 The same comparison of faces helps with one person: if somebody else steps into the place of the first one without a gap, they no longer keep
-the eyes of the one before. It only counts for a face that looks straight at the camera, without a hand in front of it, and it is stricter after the
-face has jumped or was gone for a moment: then 93% of 4,095 pairs of synthetic people count as two different people, otherwise 63%.
+the eyes of the one before. It only counts for a face that looks the same way as in the photo, without a hand in front of it, and it is stricter after the
+face has jumped or was gone for half a second. If there is a doubt then, a new photo is faded in over the eyes that are there: that is so for 97% of 4,095 pairs
+of synthetic people (89% of the 66 pairs of light-haired people), and nobody notices when it was the same person after all.
 
 `bench/people.mjs` lets two or three synthetic people cross, stand behind each other, leave and come back, take each other's place, and counts the pictures in
 which somebody has the wrong eyes: none in most scenes. When two people swap places from one frame to the next, when somebody walks in right in front of
-the first one, or when one takes the place of the other, it can take up to 0.6 s.
+the first one, or when one takes the place of the other, it can take up to about 1 s (1.1 s with the two who look most alike).
 A second person has closed eyes about 2 s after they arrive, and about 0.4 s after crossing behind somebody. Somebody who looks out from behind
 the other with one eye keeps it open.
 

@@ -14,7 +14,7 @@ import { createLive } from './live.js';
 import { Progress, TIMES, PAUSE, course, countDownloads } from './progress.js';
 import { NoseEdge } from './nose.js';
 import { LightWatch, lightOf } from './light.js';
-import { Crowd, Company, alike, apart, looks, place, mark } from './people.js';
+import { Crowd, Company, alike, apart, facing, looks, place, mark, turned } from './people.js';
 import { PhotoGuard, HAND, handShare, sharpness, HOLD } from './photo.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
@@ -1351,9 +1351,10 @@ async function capture(result, cause = 'manual', frame = frameSource) {
   const keep = cause === 'better' || cause === 'light'; // the closed eyes on the screen stay there until there is something better
   const rest = keep || (two && people.some((p, k) => k !== who && p.state.phase === 'ready')) ? () => new Promise((r) => requestAnimationFrame(() => setTimeout(r))) : null; // and the mirror goes on meanwhile
   const photo = demo && API ? { image: demoImg, lm: imageLM.detect(demoImg).faceLandmarks[0] } : { image: c, lm: photoLandmarks(c, cropLandmarks(lm, crop)), light: API || bench ? null : lightOf(frame, lm, W, H) };
+  state.hurry = false;
   state.phase = 'generating'; state.message = API ? `sending to ${settings.model}…` : 'closing the eyes on this device…';
   const t0 = performance.now(), of = kept.of;
-  if (PAIRS) { state.looks = looks(frame, lm, W, H); if (two) crowd.met(who, state.looks); }
+  if (PAIRS) { state.looks = looks(frame, lm, W, H); state.looked = facing(lm, W, H); if (two) crowd.met(who, state.looks); }
   flying[who]++;
   try {
     await rest?.(); use(who);
@@ -1453,7 +1454,7 @@ function reset(reason) {
   nextCapture = reason === 'face-return' ? reason : 'reset';
   trace?.note('reset', { cause: nextCapture });
   if (state.phase === 'generating' || state.phase === 'ready') bar.step('face');
-  state.genId++; state.target = 0; state.phase = 'idle'; guard.reset(); state.takes = 0; state.best = null; state.makeshift = state.unchecked = false; resetFilters();
+  state.genId++; state.target = 0; state.phase = 'idle'; guard.reset(); state.takes = 0; state.best = null; state.makeshift = state.unchecked = state.hurry = false; resetFilters();
   light.reset(); while (earlier.length) forget(earlier.pop());
   for (const old of [lids, fading?.from]) if (old) old.light = null;
   state.looks = null; if (two) crowd.forget(me);
@@ -1550,7 +1551,7 @@ function considerPhoto(result, t) {
   if (!again) state.phase = 'watching';
   kept.now = result; state.hand = hand;
   const { hint, take } = guard.look({ lm, w: W, h: H, viewW: canvas.clientWidth || W, viewH: canvas.clientHeight || H, pose: faceMetrics(lm), t,
-    sharp: () => sharpness(frameSource, lm, W, H), hold: first || light.wanted ? HOLD.first : HOLD.later, hand, must: again,
+    sharp: () => sharpness(frameSource, lm, W, H), hold: first || light.wanted || state.hurry ? HOLD.first : HOLD.later, hand, must: again,
     blocked: !first && !again && blink >= 0.45 ? 'eyes open please' : '' });
   if (!exposure.settled && !exposure.run) guard.best = null; // the light in this frame is still changing
   state.message = hint || 'hold still';
@@ -1955,15 +1956,19 @@ async function lookAround(t, ms) {
     const best = faces.filter((f) => f.d > 44 && apart(f, mine) > 0.95 && f.x > 0.7 * f.d && f.x < W - 0.7 * f.d && f.y > 0.3 * f.d && f.y < H - 0.3 * f.d)[0];
     if (best) other = best.score > 2 ? 2 : 1;
   }
-  let odd = false;
-  // Only a face without a hand in front of it that looks straight at the camera can be compared with the one in the photo
+  let odd = 0;
+  // Only a face without a hand in front of it, that looks the same way as in the photo, can be compared with it
   if (occ.on && occ.frac > 0.01) state.handAt = t;
-  if (state.looks && lastResult.faceLandmarks[0] === lm && !(t - state.handAt < 500) && faceMetrics(lm).turn < 0.4) {
-    const now = looks(frameSource, lm, W, H), like = alike(now, state.looks); odd = company.stranger(like, t);
-    if (!other && company.learns(like)) state.looks = state.looks.map((v, i) => 0.9 * v + 0.1 * now[i]); // keep up with how this person looks
+  if (state.looks && lastResult.faceLandmarks[0] === lm && !(t - state.handAt < 500)) {
+    company.turn = turned(facing(lm, W, H), state.looked);
+    if (company.turn < 0.35) {
+      const now = looks(frameSource, lm, W, H), like = alike(now, state.looks); odd = company.stranger(like, t);
+      if (!other && company.learns(like)) state.looks = state.looks.map((v, i) => 0.9 * v + 0.1 * now[i]); // keep up with how this person looks
+    } else odd = company.unseen(t);
   }
   if (company.looked(other, t, performance.now() - start)) beginTwo(lm, t);
-  else if (odd && params.get('stranger') !== '0') { company.alarms++; company.suspect = false; reset('face-return'); state.sure = state.amount = 0; warpCount = 0; if (fading) { retire(fading.from); fading = null; } } // not the eyes of the one before
+  else if (odd === 1 && state.phase === 'ready') { company.alarms[1]++; state.makeshift = state.hurry = true; guard.reset(); } // perhaps the eyes of the one before: a new photo, faded in
+  else if (odd === 2) { company.alarms[2]++; reset('face-return'); state.sure = state.amount = 0; warpCount = 0; if (fading) { retire(fading.from); fading = null; } } // not the eyes of the one before
 }
 function beginTwo(lm, t) {
   if (!people.length) secondPerson();
@@ -1979,7 +1984,10 @@ function endTwo(t) {
   const cause = nextCapture;
   use(gone); reset('face-return'); state.sure = state.amount = 0; warpCount = 0; lastResult = lastPts = null; tracker.reset();
   if (fading) { retire(fading.from); fading = null; }
-  use(stays); nextCapture = cause; crowd.forget(0); crowd.forget(1);
+  use(stays); nextCapture = cause;
+  if (!crowd.certain(stays)) { reset('face-return'); state.sure = state.amount = 0; warpCount = 0; if (fading) { retire(fading.from); fading = null; } } // it wasn't clear yet whether these are their eyes
+  else if (state.looks && crowd.slots[stays].looks) state.looks = crowd.slots[stays].looks;
+  crowd.forget(0); crowd.forget(1);
   two = false; company.alone(t);
 }
 // The mirror opens once both have closed eyes, but the first one doesn't wait for long.
@@ -2024,6 +2032,7 @@ async function seeBoth(t) {
     if (!imageLM) continue;
     await checkPhoto(); use(k);
     if (company.over && k !== host) { state.target = 0; continue; } // too slow for two: these eyes open again, slowly
+    if (crowded[k].doubt && state.phase === 'ready') { state.makeshift = state.hurry = true; guard.reset(); }
     if (!hide) considerPhoto(lastResult, t); // it waits for the answer to who it is
     if (pts && lm && !hide && (!occ.on || occ.frac < 0.01) && (!tracker.wantRigid || FORCE_RIGID)) tracker.remember(ref3d);
     if (occ.on && occ.frac > 0.1) state.occludedAt = t;
