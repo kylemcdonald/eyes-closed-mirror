@@ -42,6 +42,15 @@ for (const ms of [0.4, 2.4, 9]) test('a room that never settles: a new photo for
   const at = watch((t) => plus(t < 5000 ? even : side, wander(t)), 30); assert.ok(at.length >= 1 && at[0] >= 6900 && at[0] < 10000, String(at));
 });
 
+test('looking more often makes nobody wait longer: a flickering room, where a photo needs 250 ms in which it is wanted', () => {
+  const shake = (t) => 0.1 * Math.sin(t / 1000 * 2 * Math.PI * 1.3) + 0.05 * Math.sin(t / 1000 * 2 * Math.PI * 4.1);
+  const got = (ms) => { let n = 0; for (let k = 0; k < 60; k++) {
+    const w = new LightWatch(), light = (t) => plus(t < 5000 ? even : side, 3 * shake(t + 137 * k)); w.spent(ms); w.took(light(0), 0);
+    for (let f = 1, t, since = null; (t = f * 100 / 3) < 10000; f++) { if (w.due(t)) w.look(light(t), t); since = w.wanted ? since ?? t : null; if (since !== null && t - since >= 250) { n++; break; } }
+  } return n; };
+  const often = got(0.4), seldom = got(9); assert.ok(seldom > 15 && often >= seldom, `${often} and ${seldom} of 60`);
+});
+
 test('back to an earlier photo as soon as that fits much better, even if the one in use is not wrong enough for a new one', () => {
   const bright = plus(even, 1), w = new LightWatch(), photos = [{ light: null }, { light: side }, { light: even }]; w.took(bright, 0);
   w.look(bright, 200); assert.equal(w.better(photos, 200), null);
