@@ -197,12 +197,12 @@ def main():
     p.add_argument('--lines', type=float, default=0, help='weight of having lines as strong as the real ones, about where they are: creases and lashes')
     p.add_argument('--first', type=float, default=0, help='share of patches from the pairs drawn with the eyes closed first (generate.py --closed-first): pale lashes, creases')
     p.add_argument('--pale', type=float, default=0, help='share of patches from the fifth with the palest closed lashes, whoever they are of')
-    p.add_argument('--even', action='store_true', help='pick the people with very dark skin so that the lines across their closed lids are as deep as other people\'s. Drawn closed first they are twice as deep at every age, and the network learned that')
+    p.add_argument('--even', action='store_true', help='leave out the closed-first pairs of people with very dark skin, and show the others with dark skin twice as often. Drawn closed first, Qwen gives them lines across the lid twice as deep as other people\'s, at every age, and the network did the same to everybody with dark skin. Picking only the calm ones did not help: it knew those by heart')
     p.add_argument('--resume', help='start from these weights: RUN/last.pt')
     a = p.parse_args()
     dev = 'cuda'; torch.manual_seed(0); torch.backends.cudnn.benchmark = True
     d = np.load(ROOT / a.data); person = d['who'] // 2
-    held = person % 12 == 0
+    held = np.where(person < 3000, person, (person - 3000) // 3) % 12 == 0  # from 3000 on every third person is fair, every third very dark: hold out some of each
     load = lambda k, m: torch.from_numpy(d[k][m]).permute(0, 3, 1, 2)
     A, B, VA, VB = load('open', ~held).to(dev), load('closed', ~held).to(dev), load('open', held).to(dev), load('closed', held).to(dev)
     # the pictures with the eyes on their way down: what they become is the closed photo, or themselves if closed already
@@ -213,17 +213,17 @@ def main():
     if not a.shut:  # a closed eye becomes a closed eye like any other, so that there is never a reason to change nothing
         LID, LID_OF, WINK = torch.cat([LID, WINK]), torch.cat([LID_OF, torch.from_numpy(row[of[~hh & sh]]).to(dev)]), WINK[:0]
     NEW, OLD = (torch.from_numpy(np.flatnonzero(m[~held])).to(dev) for m in (person >= 3000, person < 3000)); print(f'{len(NEW)} patches drawn closed first, {len(OLD)} others')
-    odds = torch.ones(len(NEW), device=dev)
+    odds, old_odds = torch.ones(len(NEW), device=dev), torch.ones(len(OLD), device=dev)
     if a.even:
-        from traits import crease
-        n = NEW.cpu().numpy(); deep = np.array([crease(v) for v in d['closed'][~held][n]]) * 100; dark = person[~held][n] % 3 == 1  # as in generate.sleeper
-        deep = np.nan_to_num(deep, nan=np.nanmedian(deep)).clip(1.01, 59); edges = np.geomspace(1, 60, 11); h = lambda m: np.histogram(deep[m], edges)[0] / m.sum()
-        w = (h(~dark) / np.maximum(h(dark), 1e-6)).clip(0, 8)[np.digitize(deep, edges) - 1]; w = np.where(dark, w / w[dark].mean(), 1)
-        k = np.argsort(deep[dark]); c = np.cumsum(w[dark][k]); print(f'lines on very dark lids: {np.median(deep[dark]):.1f} deep, now {deep[dark][k][np.searchsorted(c, c[-1] / 2)]:.1f}, everybody else {np.median(deep[~dark]):.1f}; {w[dark].sum() ** 2 / (w[dark] ** 2).sum():.0f} of {dark.sum()} eyes count')
-        odds = torch.from_numpy(w).float().to(dev)
+        from traits import grey, SKIN
+        odds = torch.from_numpy(person[~held][NEW.cpu().numpy()] % 3 != 1).float().to(dev)  # as in generate.sleeper
+        dark = np.array([grey(v)[SKIN].mean() for v in d['open'][~held][OLD.cpu().numpy()]]) < 110; old_odds = torch.from_numpy(1. + dark).float().to(dev)
+        print(f'{int((odds == 0).sum())} closed-first patches with very dark skin left out, {dark.sum()} others with dark skin twice as often')
     if a.pale:
         from traits import lashes
-        dark = np.array([lashes(v)[0] for v in d['closed'][~held]]); PALE = torch.from_numpy(np.flatnonzero(dark < np.percentile(dark, 20))).to(dev)
+        dark = np.array([lashes(v)[0] for v in d['closed'][~held]]); pale = dark < np.percentile(dark, 20); q = person[~held]
+        if a.even: pale &= (q < 3000) | (q % 3 != 1)
+        PALE = torch.from_numpy(np.flatnonzero(pale)).to(dev)
         print(f'lashes: darker than the skin by {np.percentile(dark, [5, 20, 50, 95]).round(2)}, {len(PALE)} pale patches')
     print(f'{len(LID)} on their way down, {len(WINK)} winks', flush=True); del H, d
     print(f'{len(A)} training patches, {len(VA)} from {len(set(person[held]))} held-out people', flush=True)
@@ -274,7 +274,7 @@ def main():
             validate(step)
             if step == a.steps or time.time() - t0 > a.minutes * 60: break
         i = torch.randint(len(A), (a.batch,), device=dev)
-        if a.first and len(NEW): m = torch.rand(a.batch, device=dev) < a.first; i = torch.where(m, NEW[torch.multinomial(odds, a.batch, replacement=True)], OLD[torch.randint(len(OLD), (a.batch,), device=dev)])
+        if a.first and len(NEW): m = torch.rand(a.batch, device=dev) < a.first; i = torch.where(m, NEW[torch.multinomial(odds, a.batch, replacement=True)], OLD[torch.multinomial(old_odds, a.batch, replacement=True)])
         if a.pale: m = torch.rand(a.batch, device=dev) < a.pale; i = torch.where(m, PALE[torch.randint(len(PALE), (a.batch,), device=dev)], i)
         x, y = A[i], B[i]; u = torch.rand(len(i), 1, 1, 1, device=dev); kind = torch.where(u < a.shut, 0, torch.where(u < a.shut + a.half, 1, 2))
         if len(LID):
