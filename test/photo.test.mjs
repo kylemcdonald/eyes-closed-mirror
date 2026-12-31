@@ -12,12 +12,12 @@ function face(x = 360, y = 640, turn = 0) {
   lm[33] = at(-50, 0); lm[263] = at(50, 0); lm[1] = at(turn * 100, 40); lm[10] = at(0, -60); lm[152] = at(0, 120);
   return lm;
 }
-// Frames 1/30 s apart. `scene(k)`: { lm, sharp, hand, blocked }. Returns the frame of the photo, when it was taken, and the hints.
-function visit(scene, n = 300, guard) {
+// `fps`: frames per second. `scene(k)`: { lm, sharp, hand, blocked }. Returns the frame of the photo, when it was taken, and the hints.
+function visit(scene, n = 300, guard, fps = 30) {
   let kept = null, k; const hints = []; guard ??= new PhotoGuard(() => { kept = k; });
   for (k = 0; k < n; k++) {
     const { lm = face(), sharp = 10, ...more } = scene(k) ?? {}; if (scene(k) === null) continue;
-    const r = guard.look({ lm, w: W, h: H, viewW: 390, viewH: 844, pose: capturePose(lm, W, H, 390, 844), sharp: () => sharp, t: 1000 + k * 1000 / 30, ...more });
+    const r = guard.look({ lm, w: W, h: H, viewW: 390, viewH: 844, pose: capturePose(lm, W, H, 390, 844), sharp: () => sharp, t: 1000 + k * 1000 / fps, ...more });
     if (r.hint && r.hint !== hints.at(-1)) hints.push(r.hint);
     if (r.take) return { kept, at: k, hints };
   }
@@ -34,6 +34,14 @@ test('waits while the head moves, says so, and takes the photo after that', () =
   const r = visit((k) => ({ lm: face(360 + v * Math.min(k, 40) - 100), sharp: k < 40 ? 30 : 10 }));
   assert.ok(r.kept >= 40 && r.at < 55, JSON.stringify(r));
   assert.deepEqual(r.hints, ['Hold still']);
+});
+
+test('a slow device gets its photo too, and still not of a head that moves', () => {
+  for (const fps of [2.5, 4, 7, 8, 9, 12, 20]) {
+    const r = visit(() => ({}), 60, undefined, fps); assert.ok(r.kept !== null && r.at <= Math.max(3, fps), `${fps}: ${JSON.stringify(r)}`);
+    const v = 1.5 * 100 / fps, still = Math.ceil(fps), m = visit((k) => ({ lm: face(260 + v * Math.min(k, still)), sharp: k <= still ? 30 : 10 }), 60, undefined, fps);
+    assert.ok(m.kept > still, `${fps}: ${JSON.stringify(m)}`);
+  }
 });
 
 test('the trembling of the landmarks is not movement', () => {

@@ -49,11 +49,8 @@ window.replay = {
     image.close();
     if (!edited) throw new Error('No face found in the edited texture');
     const coords = lm => lm.map(p => [p.x, p.y]);
-    const src = new Float32Array(STABLE.length * 2);
-    gl.bindBuffer(gl.ARRAY_BUFFER, warpTexBuf);
-    gl.getBufferSubData(gl.ARRAY_BUFFER, 0, src);
     return { crop: this.crop, input: coords(this.landmarks), edited: coords(edited),
-      stable: STABLE, src: Array.from(src), triangles: state.triangles };
+      stable: STABLE, src: Array.from(lids.pts), triangles: state.triangles };
   },
 
   async frame({ n, t, dt, profile, geometry }) {

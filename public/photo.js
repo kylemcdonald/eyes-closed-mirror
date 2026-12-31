@@ -85,7 +85,8 @@ export class PhotoGuard {
     // wrong, more than how sharp they are.
     const over = (v, limit) => Math.max(0, v / limit - 1), good = why ? covered ? 0 : 1 : 2;
     const score = sharp() / (1 + over(speed, SPEED) + 3 * over(pose.turn, 1) + 20 * (hand ?? 0) + (tight ? 2 : 0));
-    const known = this.path.length > 2; // whether the head moves, which one or two frames can't tell
+    // Whether the head moves. One frame can't tell, nor can two in quick succession, but a slow device has no more than two in this time.
+    const known = this.path.length > 2 || (this.path.length === 2 && t - this.path[0][4] >= WINDOW);
     if (known && (!this.best || good > this.best.good || (good === this.best.good && score > this.best.score))) { this.best = { good, score, why, t, covered }; this.keep(); }
     this.good = why ? 0 : this.good || t;
     return { ...this.say(why, t, why === FACE ? 0 : SLOW), take: !this.blind && ((!why && t - this.good >= hold) || (!must && ((this.spent >= PATIENCE && !covered && !this.best?.covered) || this.covered >= COVERED))) };

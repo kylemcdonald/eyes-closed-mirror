@@ -93,7 +93,7 @@ function spread(v, where) {
   const d = Float32Array.from(where, (i) => Math.abs(v[i])).sort();
   return 1.4826 * (d[d.length >> 1] ?? 0);
 }
-export function regrain(photo, out, lm) {
+export async function regrain(photo, out, lm, rest = null) {
   const W = photo.width, H = photo.height, ctx = out.getContext('2d', { willReadFrequently: true }), added = [];
   const iod = Math.hypot((lm[33].x - lm[263].x) * W, (lm[33].y - lm[263].y) * H), n = Math.round(SPAN * iod), h = Math.round(1.12 * n), up = 0.12;
   if (n < 24) return added;
@@ -115,7 +115,12 @@ export function regrain(photo, out, lm) {
     for (let j = 0, i = 0; j < h; j++) for (let k = 0; k < n; k++, i++) from[i] = (top + fold(top - 1 - j, rows)) * n + x0 + fold(k - x0, cols);
     const grain = new Float32Array(size * 3), note = [];
     for (let c = 0; c < 3; c++) {
-      const [p, q] = [a, b].map(({ data }) => { const v = new Float32Array(size); for (let i = 0; i < size; i++) v[i] = data[4 * i + c]; return GRAIN.map((s) => blurred(v, n, h, s)); });
+      const bands = [];
+      for (const { data } of [a, b]) {
+        const v = new Float32Array(size); for (let i = 0; i < size; i++) v[i] = data[4 * i + c];
+        bands.push(GRAIN.map((s) => blurred(v, n, h, s))); await rest?.();
+      }
+      const [p, q] = bands;
       for (let s = 0; s < 2; s++) {
         const own = p[s].map((v, i) => v - p[s + 1][i]), has = q[s].map((v, i) => v - q[s + 1][i]), want = spread(own, skin), is = spread(has, lid);
         const k = want > 0.05 ? Math.sqrt(Math.max(0, want * want - is * is)) / want : 0; if (c === 1) note.push(+want.toFixed(2), +is.toFixed(2));
@@ -154,7 +159,7 @@ export function drawing(n) {
 // memory"). This network grows to 82 MB, whatever the photo and the number of tries. It still runs with a limit of 80, not
 // with 72: then it doesn't start. A larger network needs a higher limit.
 const PAGES = 128 * 16; // 128 MB
-function reserveLess() {
+export function reserveLess() {
   const { Memory } = WebAssembly;
   WebAssembly.Memory = function (d) { return new Memory(d.shared && d.maximum > PAGES ? { ...d, maximum: PAGES } : d); };
   WebAssembly.Memory.prototype = Memory.prototype;
@@ -179,13 +184,41 @@ export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null
   } finally { done(); }
 }
 
-async function load(url, backend, kept) {
-  const t0 = performance.now(), download = (work) => work.catch((e) => { throw Object.assign(e, { why: 'download' }); });
+export async function startRuntime() {
   // Once its start has failed, ONNX Runtime refuses every other one. Under another address it is a new copy that doesn't know.
-  const copy = copies++, ort = await download(import(`${ORT}ort.webgpu.min.mjs${copy ? `?${copy}` : ''}`));
+  const copy = copies++, ort = await import(`${ORT}ort.webgpu.min.mjs${copy ? `?${copy}` : ''}`);
   ort.env.wasm.wasmPaths = ORT;
   ort.env.wasm.numThreads = 1; // more would need cross-origin isolation headers
   ort.env.logLevel = 'error';
+  return ort;
+}
+// `run(input)` returns the picture that the network makes of two eyes of n x n
+export async function startNetwork(ort, bytes, ep) {
+  const session = await ort.InferenceSession.create(bytes, { executionProviders: [ep] }), n = session.inputMetadata?.[0]?.shape?.[2] ?? 128;
+  return { n, run: async (input) => {
+    const r = await session.run({ open: new ort.Tensor('float32', input, [2, 3, n, n]) });
+    const y = await r.closed.getData(); r.closed.dispose();
+    return y;
+  } };
+}
+// The same in a worker (eyelids-worker.js). Null if there can't be one here. When the network doesn't start in it, the worker is
+// gone, and all of its memory with it.
+async function beside(bytes) {
+  let worker, stop; const waiting = [];
+  try { worker = new Worker(new URL('./eyelids-worker.js', import.meta.url), { type: 'module' }); } catch { return null; }
+  const broken = new Promise((_, no) => { stop = no; }); broken.catch(() => {});
+  worker.onerror = (e) => { e.preventDefault?.(); stop(Object.assign(new Error(e.message || 'the worker stopped'), { worker: true })); };
+  worker.onmessage = ({ data }) => { const { yes, no } = waiting.shift(); if (data.error) no(Object.assign(new Error(data.error), { why: data.why })); else yes(data); };
+  const ask = (what) => Promise.race([broken, new Promise((yes, no) => { waiting.push({ yes, no }); worker.postMessage(what); })]);
+  try {
+    const { n } = await ask({ bytes });
+    return { n, beside: true, run: async (input) => (await ask({ input })).y };
+  } catch (e) { worker.terminate(); if (e.worker) { console.warn('eyelids: no worker', e); return null; } throw e; }
+}
+
+async function load(url, backend, kept) {
+  const t0 = performance.now(), download = (work) => work.catch((e) => { throw Object.assign(e, { why: 'download' }); });
+  let runtime = null;
   const [bytes, answers] = kept.files ??= await download(Promise.all([
     fetch(url).then(async (r) => { if (!r.ok) throw new Error(`eyelid model: HTTP ${r.status}`); return new Uint8Array(await r.arrayBuffer()); }),
     fetch(url.replace(/onnx$/, 'json')).then((r) => (r.ok ? r.json() : null)).catch(() => null)]));
@@ -194,19 +227,16 @@ async function load(url, backend, kept) {
   const gpu = await navigator.gpu?.requestAdapter().catch(() => null);
   const realGpu = gpu && !(gpu.info?.isFallbackAdapter ?? gpu.isFallbackAdapter) && !/swiftshader|llvmpipe/i.test(gpu.info?.architecture + gpu.info?.description);
   const tryOn = async (ep) => {
-    const session = await ort.InferenceSession.create(bytes, { executionProviders: [ep] });
-    const n = session.inputMetadata?.[0]?.shape?.[2] ?? 128, input = new Float32Array(2 * 3 * n * n);
-    const run = async () => {
-      const r = await session.run({ open: new ort.Tensor('float32', input, [2, 3, n, n]) });
-      const y = await r.closed.getData(); r.closed.dispose();
-      return y;
-    };
+    // The CPU takes a third of a second on a phone, and the mirror would stand still for that long: do it beside the page.
+    let own = ep === 'wasm' && globalThis.Worker ? await beside(bytes) : null;
+    if (!own) { runtime ??= await download(startRuntime()); own = await startNetwork(runtime, bytes, ep); }
+    const { n } = own, input = new Float32Array(2 * 3 * n * n), run = () => own.run(input);
     input.set(drawing(n));
     let y = await run(); // compiles the shaders, so the first photo isn't slow
     const start = performance.now(); y = await run();
     const ms = performance.now() - start, off = answers ? Math.max(...answers.at.map((i, k) => Math.abs(y[i] - answers.is[k]))) : 0;
     if (!(off < 0.03)) throw Object.assign(new Error(`wrong by ${off}`), { wrong: true }); // also when it is NaN
-    return { ep, n, input, run, ms, off };
+    return { ep, n, input, run, ms, off, beside: own.beside };
   };
   let net = null, error, gpuWrong = false;
   for (const ep of backend ? [backend] : [...(realGpu ? ['webgpu'] : []), 'wasm']) {
@@ -257,7 +287,7 @@ async function load(url, backend, kept) {
   }
 
   return {
-    enough: SHUT, backend: net.ep, size: n, bytes: bytes.length, loadMs, off: net.off, gpuWrong,
+    enough: SHUT, backend: net.ep, beside: !!net.beside, size: n, bytes: bytes.length, loadMs, off: net.off, gpuWrong,
     // For ?test=1: the last photo again on the other backend. Resolves to the largest difference in 0..1.
     async compare() {
       const other = await tryOn(net.ep === 'webgpu' ? 'wasm' : 'webgpu'), mine = await run();
@@ -267,18 +297,20 @@ async function load(url, backend, kept) {
       return off;
     },
     // Returns the finished picture, how closed each eye looks in it ([right, left], or null without a judge) and the tries it took.
-    // `grain`: whether the lids get the grain of the skin around them.
-    async close(photo, lm, judge = null, grain = false) {
+    // `grain`: whether the lids get the grain of the skin around them. `rest`: waits a moment between the steps, for a page
+    // that has something to draw meanwhile.
+    async close(photo, lm, judge = null, grain = false, rest = null) {
       const start = performance.now(), best = [null, null]; let tries = 0, out;
       for (const how of TRIES) {
-        const eyes = await draw(photo, lm, how); out = lay(photo, eyes); tries++;
+        const eyes = await draw(photo, lm, how); await rest?.(); out = lay(photo, eyes); tries++; await rest?.();
         const shut = await judge?.(out);
-        if (!shut) { if (tries === 1) { if (grain) regrain(photo, out, lm); return { canvas: out, shut: null, tries, ms: performance.now() - start }; } continue; }
+        if (!shut) { if (tries === 1) { if (grain) await regrain(photo, out, lm, rest); return { canvas: out, shut: null, tries, ms: performance.now() - start }; } continue; }
         eyes.forEach((eye, e) => { if (!(best[e]?.shut >= shut[e])) best[e] = { ...eye, shut: shut[e], at: tries }; });
         if (best.every((b) => b.shut >= SHUT) || performance.now() - start > PATIENCE) break;
       }
+      await rest?.();
       if (!best.every((b) => b.at === tries)) out = lay(photo, best);
-      if (grain) regrain(photo, out, lm);
+      if (grain) await regrain(photo, out, lm, rest);
       return { canvas: out, shut: best.map((b) => b.shut), tries, ms: performance.now() - start };
     },
   };

@@ -18,7 +18,9 @@ missing or slower, and always on the CPU in Safari: about 0.35 s for both eyes o
 a backend has to give the known answer for two drawings of an eye (`public/models/eyelids.json`). Some eyes, above all deep-set
 ones under low brows, stay half open at the first try, so MediaPipe checks each eye afterwards. Where one isn't closed, the
 network tries again with the patch cut a little differently, each eye keeps its best try, and if that isn't enough
-the mirror takes another photo, up to three. The network and its runtime add about 19 MB to the
+the mirror takes another photo, up to three. On the CPU the network runs in a worker (`public/eyelids-worker.js`), so that the mirror
+doesn't stand still when it closes the eyes in another photo later on. It paints at 192 px, so its lids are smoother than skin with
+camera noise: they get the grain they lack from the cheek below (`regrain`, `&grain=0` turns it off). The network and its runtime add about 19 MB to the
 first visit. `bench/eyelids.html` times it on a phone, `bench/compare-eyelids.mjs` puts it next to the large model it learned
 from, and `bench/modes.mjs` checks that nothing is uploaded. `bench/archive.mjs` runs the page's code on a folder of photos and
 prints how many eyes it closed and how much fine detail the lids have, next to the image API's result for the same photo.
@@ -62,7 +64,7 @@ The face tracker starts as the page loads. The photo then waits for the camera's
 | Room around the eyes, in distances between the outer corners (d) | 0.3 d to the edge of the picture, 0.15 d to the edge of the screen | Center your face |
 | Face towards the camera: nose along the eye line, depth across the eyes and from forehead to chin | about 20° | Face the camera |
 | No hand on the patches around the eyes, for 0.3 s (a photo waits up to 1.5 s for the hand mask to start) | 1% | Show both eyes |
-| Head still, over 120 ms | 0.7 d per second | Hold still |
+| Head still, over 120 ms, or between two frames on a device that is slower than that | 0.7 d per second | Hold still |
 
 Of the frames that pass, the one with the sharpest eyes becomes the photo. As long as the network is still downloading, a
 better one replaces it, at no cost. After 3 s with both eyes in the picture the best frame so far has to do, so that nobody gets stuck: somebody
@@ -91,6 +93,23 @@ ONNX Runtime can fail to start: it sets 4 GB of address space aside for a networ
 that after a few reloads. So its limit is 128 MB, and if it still fails, three more attempts with a fresh copy, then one reload of the page. The
 mirror never opens with the plain video: the feed stays frosted and says "please reload the page" while the attempts go on.
 The log has the reason (`eyelids-failed`: memory, download, wrong answer, runtime). `bench/failures.mjs` makes it fail.
+
+### When the light changes
+
+The composite matches the lids to the brightness and color of the skin around them. What it can't do is move the shading: somebody
+who turns from a dim room towards a window has light from one side, and lids from a photo without it. So five times a second
+`public/light.js` compares twelve spots on the forehead, the cheeks and the nose with the same spots in the photo, in stops.
+If they are spread differently (0.35), or all much brighter (0.65) or much darker (1.8), for half a second without changing further, there is
+a new photo, under the same conditions as the first one but without a hint or a time limit. The old lids stay until the new ones are
+ready, and turn into them within 0.35 s: the finished picture with the new photo is laid over the finished picture with the old one,
+so the open eyes never show. The last two photos are kept, and whoever turns back gets the old one back at once. After each photo there is a
+pause of 2.5 s, longer with every other photo in the last minute. The work on the new photo is cut into small steps with a frame of the mirror between them.
+
+`bench/light.mjs DIR` puts people in other light in front of the page (`&light=FILE&at=6&within=0.3&back=12` with a test person) and says when
+there was a new photo, and for how long the picture stood still. With eight synthetic people, four of them with very dark
+skin: light from the left, the right and the front gave a new photo every time, 2 to 3 s after the change, light from above in 6 of 8. Softer, half as
+much, slightly more or warmer light never did, nor did a flickering room or a passing shadow (`test/light.test.mjs`). The old photo was back each time the light was. The picture stood still
+for 0.1 s at most, 0.18 s before the work was cut up. One look at the light takes 0.4 ms, 1.8 ms on a CPU four times as slow.
 
 ### Every frame
 
@@ -416,4 +435,6 @@ images, face coordinates, free-form exception messages or persistent browser ide
 - `public/flow.js`: pyramidal Lucas-Kanade + fused optical-flow/detector tracker
 - `public/face.js`: MediaPipe loaders (face landmarker, occlusion segmenter) and the "stable" landmark sets (eyelids excluded)
 - `public/gpu.js`: the same two models on WebGPU
+- `public/photo.js`: which frame becomes the photo; `public/light.js`: when the light has changed so much that it takes another one
+- `public/eyelids.js`, `public/eyelids-worker.js`: the network that closes the eyes, on WebGPU or beside the page on the CPU
 - `bench/`: latency benchmark + results, synthetic test faces, hand cutouts, occlusion comparison page, phone profiler
