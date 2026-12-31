@@ -6,7 +6,7 @@ People, not patches, are split into training and validation, so the validation f
 """
 import argparse, copy, json, time
 from pathlib import Path
-import numpy as np, torch, torch.nn.functional as F
+import cv2, numpy as np, torch, torch.nn.functional as F
 from model import EyelidNet, Critic
 from eyes import SPAN
 
@@ -131,16 +131,17 @@ def lines(v):
     return torch.cat(out, 1)
 
 
-def camera(a, b, soft_share=0.85, colored=0.2, sharper=0.3):
+def camera(a, b, soft_share=0.85, colored=0.2, sharper=0.3, bright=0., crisp=None):
     """Make both look like they came through the same poor camera: exposure, color cast, softness, side light, noise.
     Both get the very same noise. The network can't invent it, but it can leave the photo's own grain on the lid, which
-    otherwise looks smoothed over between grainy skin."""
+    otherwise looks smoothed over between grainy skin. `bright`: share with far too much light. `crisp`: which ones stay sharp enough to see each lash."""
     n, _, s, _ = a.shape; dev = a.device
     gain = torch.exp(torch.randn(n, 3, 1, 1, device=dev) * 0.08) * torch.exp(torch.randn(n, 1, 1, 1, device=dev) * 0.3 - 0.05)
     gain = gain * torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.06, rnd(n, 0.04, 0.4, dev), 1.)  # hardly any light at all
     gamma = torch.exp(torch.randn(n, 1, 1, 1, device=dev) * 0.2)
     ramp = torch.linspace(-1, 1, s, device=dev)
     light = 1 + torch.randn(n, 1, 1, 1, device=dev) * 0.15 * ramp[None, None, None] + torch.randn(n, 1, 1, 1, device=dev) * 0.1 * ramp[None, None, :, None]
+    over = torch.rand(n, 1, 1, 1, device=dev) < bright; gain = torch.where(over, gain.clamp(min=0.9) * rnd(n, 1.2, 2.4, dev), gain)  # a face by the window: the skin is white, the lid mostly too
     grey = rnd(n, -0.3, 0.35, dev).clamp(min=0)
     # now and then harsh light from one side, or colored light
     harsh = F.interpolate(torch.randn(n, 1, 3, 3, device=dev) * 0.5, size=(s, s), mode='bicubic', align_corners=True).exp()
@@ -166,15 +167,27 @@ def camera(a, b, soft_share=0.85, colored=0.2, sharper=0.3):
     base = near(a); a, b = ((base + (v - base) * flat + lift * (1 - flat)).clamp(0, 1) for v in (a, b))
     # Softness: scale down and up again. Real photos have about a third of the fine detail of the generated ones, some only a
     # tenth, and an eye that is hard to make out must be closed too. The answer is a little sharper than the question.
-    for part in torch.randperm(n, device=dev).chunk(8):
-        if torch.rand(()) < soft_share:
-            k = 20 * (s / 20) ** float(torch.empty(()).uniform_(0, 0.97)); fine = k * (s / k) ** sharper
+    order = torch.randperm(n, device=dev); groups = [(p, 0.) for p in order.chunk(8)]
+    if crisp is not None: groups = [(p, 0.) for p in order[~crisp[order]].chunk(8)] + [(p, 0.72) for p in order[crisp[order]].chunk(3)]
+    for part, least in groups:
+        if len(part) and torch.rand(()) < soft_share:
+            k = 20 * (s / 20) ** float(torch.empty(()).uniform_(least, 0.97)); fine = k * (s / k) ** sharper
             soft = lambda v, k: F.interpolate(F.interpolate(v, size=(round(k), round(k)), mode='bilinear', antialias=True), size=(s, s), mode='bicubic', align_corners=False).clamp(0, 1)
             a[part], b[part] = soft(a[part], k), soft(b[part], fine)
     noise = torch.randn_like(a); noise = torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.5, noise, noise.mean(1, keepdim=True) * 1.7)
     coarse = F.avg_pool2d(F.pad(noise, (1, 1, 1, 1), mode='reflect'), 3, 1) * 2.2  # most cameras leave it in blots larger than a pixel
     noise = torch.where(torch.rand(n, 1, 1, 1, device=dev) < 0.6, coarse, noise) * rnd(n, -0.015, 0.04, dev).clamp(min=0)
     return (a + noise).clamp(0, 1), (b + noise).clamp(0, 1)
+
+
+def cooler(opened, closed, shift):
+    """The closed lids of light skin moved by `shift` in Lab, fading out towards the brow and the cheek."""
+    s = closed.shape[1]; y, x = np.mgrid[0:s, 0:s]; X, Y = (x - s / 2) / s * 3, (y - s / 2) / s * 3  # the patches have a margin of a quarter on each side
+    w = np.clip(1.6 * (1 - (X / 0.8) ** 2 - ((Y + 0.1) / 0.55) ** 2), 0, 1).astype(np.float32)[..., None]; out = closed.copy()
+    for i, (o, c) in enumerate(zip(opened, closed)):
+        skin = np.median(cv2.cvtColor(o[int(.7 * s):int(.85 * s), int(.3 * s):int(.7 * s)], cv2.COLOR_RGB2GRAY)); k = np.clip((skin - 90) / 50, 0, 1)
+        if k > 0: out[i] = (cv2.cvtColor(cv2.cvtColor(c.astype(np.float32) / 255, cv2.COLOR_RGB2LAB) + np.float32(shift) * np.float32(k) * w, cv2.COLOR_LAB2RGB) * 255).clip(0, 255).round()
+    return out
 
 
 def main():
@@ -198,10 +211,14 @@ def main():
     p.add_argument('--first', type=float, default=0, help='share of patches from the pairs drawn with the eyes closed first (generate.py --closed-first): pale lashes, creases')
     p.add_argument('--pale', type=float, default=0, help='share of patches from the fifth with the palest closed lashes, whoever they are of')
     p.add_argument('--even', action='store_true', help='people with very dark skin: only the pairs closed from the open photo (generate.py --again), not those drawn closed first, and the others with dark skin twice as often. Drawn closed first, Qwen gives them lines across the lid twice as deep as other people\'s, at every age, and the network did the same to everybody with dark skin')
+    p.add_argument('--proof', type=float, metavar='BROW', help='pale lashes only where the open eye proves them: brows less than BROW darker than the skin (0.3; 0: never), in pictures sharp enough to see them. The other pale ones are left out. In doubt lashes are dark, as nearly everybody\'s')
+    p.add_argument('--bright', type=float, default=0, help='share of patches with far too much light')
+    p.add_argument('--lid', type=float, nargs=3, default=(0, 0, 0), metavar=('L', 'a', 'b'), help='shift of the answer on the lids of light skin: generated lids are lighter and pinker than real ones (real.py)')
     p.add_argument('--resume', help='start from these weights: RUN/last.pt')
     a = p.parse_args()
     dev = 'cuda'; torch.manual_seed(0); torch.backends.cudnn.benchmark = True
-    d = np.load(ROOT / a.data); person = d['who'] // 2
+    z = np.load(ROOT / a.data); d = {k: z[k] for k in z.files}; person = d['who'] // 2
+    if any(a.lid): d['closed'] = cooler(d['open'], d['closed'], a.lid)
     held = np.where(person < 3000, person, (person - 3000) // 3) % 12 == 0  # from 3000 on every third person is fair, every third very dark: hold out some of each
     load = lambda k, m: torch.from_numpy(d[k][m]).permute(0, 3, 1, 2)
     A, B, VA, VB = load('open', ~held).to(dev), load('closed', ~held).to(dev), load('open', held).to(dev), load('closed', held).to(dev)
@@ -220,10 +237,16 @@ def main():
         odds = torch.from_numpy(~first(person[~held][NEW.cpu().numpy()])).float().to(dev)
         dark = np.array([grey(v)[SKIN].mean() for v in d['open'][~held][OLD.cpu().numpy()]]) < 110; old_odds = torch.from_numpy(1. + dark).float().to(dev)
         print(f'{int((odds == 0).sum())} closed-first patches with very dark skin left out, {dark.sum()} others with dark skin twice as often')
-    if a.pale:
+    if a.pale or a.proof is not None:
         from traits import lashes
         dark = np.array([lashes(v)[0] for v in d['closed'][~held]]); pale = dark < np.percentile(dark, 20); q = person[~held]
         if a.even: pale &= ~first(q)
+        if a.proof is not None:
+            from real import fringe; from traits import brow
+            mid = lambda v: cv2.resize(v[64:320, 64:320], (192, 192), interpolation=cv2.INTER_AREA)
+            dark = np.nan_to_num(np.array([fringe(mid(v))[0] for v in d['closed'][~held]]), nan=99); light = np.array([brow(v) for v in d['open'][~held]]) < a.proof; thin = dark < 40
+            pale = thin & light; out = torch.from_numpy(np.flatnonzero(thin & ~light)).to(dev); odds[torch.isin(NEW, out)] = 0; old_odds[torch.isin(OLD, out)] = 0
+            CRISP = torch.from_numpy(thin).to(dev); print(f'{int(pale.sum())} pale patches with pale brows, {len(out)} with dark ones left out')
         PALE = torch.from_numpy(np.flatnonzero(pale)).to(dev)
         print(f'lashes: darker than the skin by {np.percentile(dark, [5, 20, 50, 95]).round(2)}, {len(PALE)} pale patches')
     print(f'{len(LID)} on their way down, {len(WINK)} winks', flush=True); del H, d
@@ -277,15 +300,16 @@ def main():
         i = torch.randint(len(A), (a.batch,), device=dev)
         if a.first and len(NEW): m = torch.rand(a.batch, device=dev) < a.first; i = torch.where(m, NEW[torch.multinomial(odds, a.batch, replacement=True)], OLD[torch.multinomial(old_odds, a.batch, replacement=True)])
         if a.pale: m = torch.rand(a.batch, device=dev) < a.pale; i = torch.where(m, PALE[torch.randint(len(PALE), (a.batch,), device=dev)], i)
-        x, y = A[i], B[i]; u = torch.rand(len(i), 1, 1, 1, device=dev); kind = torch.where(u < a.shut, 0, torch.where(u < a.shut + a.half, 1, 2))
+        x, y = A[i], B[i]; crisp = CRISP[i] if a.proof is not None else None; u = torch.rand(len(i), 1, 1, 1, device=dev); kind = torch.where(u < a.shut, 0, torch.where(u < a.shut + a.half, 1, 2))
         if len(LID):
             m = kind.flatten() == 1; j = torch.randint(len(LID), (int(m.sum()),), device=dev); x[m] = LID[j]; y[m] = B[LID_OF[j]]
+            if a.proof is not None: crisp[m] = CRISP[LID_OF[j]]
         if len(WINK):
             m = (kind.flatten() == 0) & (torch.rand(len(i), device=dev) < 0.4); y[m] = WINK[torch.randint(len(WINK), (int(m.sum()),), device=dev)]
         x, y = crop(x.float() / 255, y.float() / 255, a.size, True, a.wide)
         x = torch.where(kind == 0, y, disguise(x))  # an eye that is already closed stays as it is
         x, y, _ = covers.lay(x, y, a.covers) if covers else (x, y, None)
-        x, y = camera(x, y, a.soft, a.colored, a.sharper)
+        x, y = camera(x, y, a.soft, a.colored, a.sharper, a.bright, crisp)
         with torch.autocast(dev, torch.bfloat16):
             g = net(x.to(memory_format=torch.channels_last), *([] if a.add else [True]))
         if not a.add: g, gate = g

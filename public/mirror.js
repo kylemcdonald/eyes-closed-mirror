@@ -598,7 +598,9 @@ void main() {
   // An additive offset alone leaves blown highlights from the reference
   // and crushes dark lashes when a hand casts a shadow. Scale detail
   // with local illumination when darkening, without amplifying noise.
-  vec3 gain = min(vec3(1.0), (db.rgb + 0.04) / (sb.rgb + 0.04));
+  // When it gets brighter, only what is clearly darker than the skin follows: lashes would turn grey otherwise.
+  vec3 most = 1.0 + 0.4 * smoothstep(0.05, 0.15, sb.rgb - w.rgb);
+  vec3 gain = min(most, (db.rgb + 0.04) / (sb.rgb + 0.04));
   // A brighter, less saturated skin sample also indicates veiling glare.
   // Compress the contrast of the lashes along with the surrounding face.
   float lift = dot(db.rgb - sb.rgb, vec3(0.299, 0.587, 0.114));
