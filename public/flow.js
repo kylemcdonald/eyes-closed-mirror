@@ -411,6 +411,9 @@ function solve6(H, g, out) {
 // Reliable patches steer the motion. Detector corrections are bounded and
 // have less influence where a hand makes the landmarks unreliable.
 const EYE_L0 = 31; // index of the other eye's outer corner in STABLE (index 0 is the first eye's)
+// where to look for a lost head, in distances between the eyes: where it was, then in three rings
+const PLACES = [[0, 0], ...[0.22, 0.44, 0.66].flatMap((d) => [0, 1, 2, 3, 4, 5, 6, 7].map((k) => [d * Math.cos(k * Math.PI / 4), d * Math.sin(k * Math.PI / 4)]))];
+
 export class FusedTracker {
   constructor(n, nEye = n, nRef = n) {
     this.n = n; this.nEye = nEye; this.nRef = nRef;
@@ -433,7 +436,7 @@ export class FusedTracker {
     this.reference = null; // recent clean reference shape and its pixels
     this.refPts = new Float32Array(2 * nRef); // all reference points projected by the head pose (rigid mode)
     this.key = null; this.keyPts = new Float32Array(2 * n); this.keySkip = new Uint8Array(n); this.skipNow = new Uint8Array(n); this.guess = new Float32Array(2 * n);
-    this.badDet = 0; this.maxRms = 3.5; this.maxRes = 15; this.refreshRms = 2; this.refreshAngle = 0.1; this.reanchorPx = 8; this.warpKey = true;
+    this.badDet = 0; this.maxRms = 3.5; this.search = 4; this.place = 0; this.sure = this.trail = null; this.maxRes = 15; this.refreshRms = 2; this.refreshAngle = 0.1; this.reanchorPx = 8; this.warpKey = true;
     this.mIdx = new Int32Array(3 * n); this.mXY = new Float32Array(6 * n); this.mW = new Float32Array(3 * n); this.mT = new Uint8Array(3 * n);
     this.visible = new Int8Array(n); this.farDet = 0; this.chained = 0; this.home = null; this.source = '';
     this.poseVel = null; this.coast = 0; this.eyeCover = 0;
@@ -495,7 +498,7 @@ export class FusedTracker {
     this.age++;
     if (this.rigid) {
       this.clearFrames = this.wantRigid ? 0 : this.clearFrames + 1;
-      if (this.clearFrames >= 6 && det) { this.rigid = this.rigidOk = false; this.key = this.home = null; }
+      if (this.clearFrames >= 6 && det) { this.rigid = this.rigidOk = false; this.key = this.home = this.sure = this.trail = null; }
     }
     // Enter the head lock before matching, so the very first match also uses a clean frame.
     if (this.rigidOn && this.wantRigid && !this.rigid && this.reference) {
@@ -515,6 +518,7 @@ export class FusedTracker {
       this.key = r.pyr; this.keySkip.fill(0); this.keyPts.set(r.xy.subarray(0, 2 * n));
       this.keyR = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]); this.keyS = 1; this.keyAge = 0;
       this.home = { key: this.key, keyPts: this.keyPts.slice(), keySkip: this.keySkip.slice(), keyR: this.keyR, keyS: this.keyS };
+      this.sure = this.trail = null;
     }
     // Match against a keyframe under occlusion, otherwise against the previous frame.
     if (this.rigid && this.key) {
@@ -664,7 +668,9 @@ export class FusedTracker {
       const levels = covered > n / 2 ? 2 : LEVELS;
       lucasKanade(this.pyr, cur, this.pts, n, this.vel, this.flow, this.q, this.r, this.ignore, 1e-4, null, this.corr, levels);
       ok = fitMatches(false); source = 'previous frame'; if (ok) this.chained++;
+      if (!det && this.search && this.sure && this.home && this.searchFrom(cur)) { ok = true; source = 'search'; this.chained = 0; }
     }
+    if (ok && source !== 'previous frame') this.trail = null;
     // Keep the drift correction separate from the robust motion fit.
     // Otherwise an accumulated offset can put *all* the detections outside
     // Tukey's cutoff. When flow is lost, coast briefly and follow a returning
@@ -755,7 +761,7 @@ export class FusedTracker {
         source = 'eye';
       }
     }
-    const relock = source === 'detector' || source === 'eye';
+    const relock = source === 'detector' || source === 'eye' || source === 'search';
     if (relock) this.poseVel.fill(0);
     else if (ok) {
       const span = Math.hypot(this.pts[0] - this.pts[2 * EYE_L0], this.pts[1] - this.pts[2 * EYE_L0 + 1]);
@@ -763,13 +769,49 @@ export class FusedTracker {
       this.poseVel[0] = f * vx; this.poseVel[1] = f * vy;
     }
     this.stats.inliers = hd.inliers; this.stats.rms = hd.rms; this.stats.measurements = m; this.stats.source = source;
-    this.rigidOk = !relock && ok && this.chained < 30; this.source = source;
+    this.rigidOk = (!relock || source === 'search') && ok && this.chained < 30; this.source = source;
+    if (det && this.rigidOk && !this.farDet) this.sure = { R: hd.R.slice(), s: hd.s, t: hd.t.slice(), span: Math.hypot(this.pts[0] - this.pts[2 * EYE_L0], this.pts[1] - this.pts[2 * EYE_L0 + 1]) };
     for (let i = 0; i < n; i++) {
       const px = this.pts[2 * i], py = this.pts[2 * i + 1];
       hd.project(i, this.pts, 2 * i);
       this.vel[2 * i] = relock ? 0 : this.pts[2 * i] - px; this.vel[2 * i + 1] = relock ? 0 : this.pts[2 * i + 1] - py;
     }
     for (let i = 0; i < this.nRef; i++) hd.project(i, this.refPts, 2 * i);
+  }
+
+  // The hand took the face along, or hid all of it, and no landmarks are found: compare the clean picture again where the head was
+  // last known to be, and around there. Without this the tracker only looked where the hand had left it, and an eye that came out
+  // from behind the hand stayed open until the whole face was free. One place per frame, with a quarter of the points, and with all
+  // of them only where those fit: matching everything everywhere took 24 ms, up to 180 on a slow device.
+  searchFrom(cur) {
+    const n = this.n, hd = this.head, S = this.sure, p = [0, 0], own = [this.pts, this.vel, this.flow, this.q, this.r, this.corr], old = own.map((a) => a.slice()), pose = [hd.R.slice(), hd.s, hd.t.slice()];
+    const match = (part) => { // the points that fit here, `part`: only every so many
+      let m = 0;
+      for (let i = 0; i < n; i++) { hd.project(i, this.pts, 2 * i); this.skipNow[i] = this.home.keySkip[i] || (i + this.place + Math.floor(this.place / PLACES.length)) % part ? 1 : 0; }
+      this.vel.fill(0); this.matchKey(this.home, cur, this.skipNow);
+      for (let i = 0; i < n; i++) if (this.q[i] > 2 && this.r[i] < this.maxRes && this.corr[i] >= 0.7) { this.mIdx[m] = i; this.mXY[2 * m] = this.flow[2 * i]; this.mXY[2 * m + 1] = this.flow[2 * i + 1]; this.mT[m] = 1; this.mW[m++] = this.corr[i] ** 2; }
+      return m >= 8 / part ? m : 0;
+    };
+    let next = null, m = 1, tries = 0;
+    if (this.trail) { ({ tries } = this.trail); hd.R.set(this.trail.R); hd.s = this.trail.s; hd.t = this.trail.t; }
+    else {
+      const [dx, dy] = PLACES[this.place++ % PLACES.length]; hd.R.set(S.R); hd.s = S.s; hd.t = [S.t[0] + dx * S.span, S.t[1] + dy * S.span, ...S.t.slice(2)];
+      m = match(this.search);
+    }
+    if (m && (m = match(1))) {
+      const mid = (c) => Array.from({ length: m }, (_, j) => this.mXY[2 * j + c] - this.pts[2 * this.mIdx[j] + c]).sort((a, b) => a - b)[m >> 1], x = mid(0), y = mid(1), matched = m;
+      for (let i = 0; i < n; i += 6) { this.mIdx[m] = i; this.mXY[2 * m] = this.pts[2 * i] + x; this.mXY[2 * m + 1] = this.pts[2 * i + 1] + y; this.mW[m++] = 0.1; }
+      hd.t[0] += x; hd.t[1] += y;
+      if (hd.fit(this.mIdx, this.mXY, this.mW, m) && hd.s > 0.5 && hd.s < 2) {
+        let good = 0, sum = 0;
+        for (let j = 0; j < matched; j++) { hd.project(this.mIdx[j], p, 0); const e = Math.hypot(p[0] - this.mXY[2 * j], p[1] - this.mXY[2 * j + 1]); if (e < 4) { good++; sum += e * e; } }
+        // most of them have to agree on where the head is, or it is chance
+        if (good >= 14 && good >= 0.6 * matched && Math.sqrt(sum / good) < 2.2) { this.pts.set(old[0]); hd.inliers = good; hd.rms = Math.sqrt(sum / good); this.verify(); this.place = 0; this.trail = null; return true; }
+        if (tries < 2 && good >= 6 && good >= 0.4 * matched) next = { R: hd.R.slice(), s: hd.s, t: hd.t.slice(), tries: tries + 1 }; // more may fit from here: go on in the next frame
+      }
+    }
+    this.trail = next; own.forEach((a, i) => a.set(old[i])); hd.R.set(pose[0]); hd.s = pose[1]; hd.t = pose[2];
+    return false;
   }
 
   // Points whose patch still looks as it did in the clean keyframe, right where the head pose puts them, are visible

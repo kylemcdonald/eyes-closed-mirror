@@ -170,6 +170,9 @@ decide how much of the lid should be visible through gaps between fingers.
   reliable lock (adjust with `&hold=` in milliseconds). While hands are
   still visible the tracker keeps matching the clean reference through
   the grace period, even if the overlay has faded out.
+- A hand that hides the whole face can take the pose along, and in dim light the detector and the
+  landmark model often miss a dark face that is still half covered. While no landmarks are found, the tracker therefore also compares
+  the clean reference where the head was last seen, and around there, one place per frame (`&search=0` turns it off).
 - Each eye learns a small grayscale template in coordinates aligned to its
   corners. Learning pauses when a hand enters that eye's patch. Local
   normalized correlation and mask history soften false positives without

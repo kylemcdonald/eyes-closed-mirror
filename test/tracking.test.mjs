@@ -128,6 +128,26 @@ test('a relock needs consistent detections and cannot launch the face on the nex
   }
 });
 
+test('a head that the hand has taken along is found again without landmarks', () => {
+  const bump = (x, y) => Math.sin(x * 0.31 + 2 * Math.sin(y * 0.083)) * Math.cos(y * 0.27 + 3 * Math.sin(x * 0.061)); // never the same twice
+  const face = (hidden = false) => ({ getImageData(x0, y0, w, h) {
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let v = 0; v < h; v++) for (let u = 0; u < w; u++) data.fill(hidden ? 128 : 128 + 70 * bump(u + x0, v + y0), 4 * (v * w + u), 4 * (v * w + u) + 3), data[4 * (v * w + u) + 3] = 255;
+    return { data };
+  } });
+  const offAfter = (search) => {
+    const tracker = new FusedTracker(64); tracker.search = search;
+    tracker.update(face(), size, size, points); tracker.remember(ref); tracker.wantRigid = true;
+    for (let k = 0; k < 3; k++) tracker.update(face(), size, size, points);
+    tracker.update(face(true), size, size, null);
+    tracker.head.t[0] += 30; tracker.head.t[1] += 12; for (let i = 0; i < 64; i++) { tracker.pts[2 * i] += 30; tracker.pts[2 * i + 1] += 12; }
+    let xy; for (let k = 0; k < 30; k++) xy = tracker.update(face(), size, size, null);
+    return Math.hypot(xy[0] - points[0], xy[1] - points[1]);
+  };
+  assert.ok(offAfter(0) > 15, `without the search: ${offAfter(0)}`);
+  assert.ok(offAfter(4) < 1.5, `with it: ${offAfter(4)}`);
+});
+
 test('one frame of coherent but implausible scale cannot be saved as the next reference', () => {
   const tracker = new FusedTracker(64);
   tracker.update(frame(), size, size, points);

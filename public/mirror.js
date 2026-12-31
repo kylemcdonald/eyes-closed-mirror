@@ -977,6 +977,7 @@ if (params.get('rigid') === '0') tracker.rigidOn = false;
 if (params.get('rigid') === '2d') tracker.head.planar = true;
 if (params.has('keyeps')) setKeyEps(+params.get('keyeps'));
 if (params.has('maxrms')) tracker.maxRms = +params.get('maxrms');
+if (params.has('search')) tracker.search = +params.get('search');
 if (params.has('maxres')) tracker.maxRes = +params.get('maxres');
 if (params.get('warpkey') === '0') tracker.warpKey = false;
 if (params.has('reanchor')) tracker.reanchorPx = +params.get('reanchor');
@@ -1726,16 +1727,35 @@ function benchStep(lm, t) {
     }
   }
   // how closed the uncovered eye looks: opacity of the drawn lid where that eye really is (flicker = it changing)
-  if (demoCover && bench.k >= bench.warm) {
+  if (demoHand && bench.k >= bench.warm) {
     const [ex, ey] = demoMap(T, ...[0, 1, 2].map((j) => (bench.Leye[0][j] + bench.Leye[1][j]) / 2), R);
-    let m = 0, n = 0;
-    for (let dy = -6; dy <= 6; dy += 3) for (let dx = -18; dx <= 18; dx += 6) {
-      const u = ((ex + dx) / W - occ.rect[0]) / occ.rect[2] * OCC_N | 0, v = ((ey + dy) / H - occ.rect[1]) / occ.rect[3] * OCC_N | 0;
-      const e = Math.max(0, Math.min(1, ((occ.mask[v * OCC_N + u] ?? 0) / 255 - occ.lo) / (occ.hi - occ.lo))); m += occ.on ? e : 0; n++;
-    }
+    const under = (ex, ey) => { // how much of an eye here is behind something
+      let m = 0, n = 0;
+      for (let dy = -6; dy <= 6; dy += 3) for (let dx = -18; dx <= 18; dx += 6) {
+        const u = ((ex + dx) / W - occ.rect[0]) / occ.rect[2] * OCC_N | 0, v = ((ey + dy) / H - occ.rect[1]) / occ.rect[3] * OCC_N | 0;
+        const e = Math.max(0, Math.min(1, ((occ.mask[v * OCC_N + u] ?? 0) / 255 - occ.lo) / (occ.hi - occ.lo))); m += occ.on ? e : 0; n++;
+      }
+      return m / n;
+    }, m = under(ex, ey), n = 1;
+    const drawn = est.output ? EYE_BANDS.map(([a, b]) => 1 - under((est.output[2 * a] + est.output[2 * b]) / 2, (est.output[2 * a + 1] + est.output[2 * b + 1]) / 2)) : [0]; // how much of the drawn lids shows
     const shown = est.output ? state.amount * state.sure : 0;
     (bench.lid ??= []).push([+(shown * (1 - m / n)).toFixed(2), +shown.toFixed(2), +(m / n).toFixed(2), lm ? 1 : 0, tracker.rigid ? 1 : 0, tracker.rigidOk ? 1 : 0, state.unsure ? 1 : 0, tracker.stats.inliers ?? 0, est.output ? bench.timeline.at(-1)?.[1] ?? -1 : -1,
-      ...EYE_BANDS.slice(1).flatMap((e) => [e.filter((i) => tracker.visible[i] > 0).length, e.filter((i) => tracker.visible[i] < 0).length])]);
+      ...EYE_BANDS.slice(1).flatMap((e) => [e.filter((i) => tracker.visible[i] > 0).length, e.filter((i) => tracker.visible[i] < 0).length]), +(shown * Math.max(...drawn)).toFixed(2)]);
+  }
+  // Both eyes, judged by the hand that is really there and not by the mask: how much of the eye it covers, how much of the lid shows
+  // at that place, and how far away the lid is drawn (px). An eye that is free while no lid shows there looks open.
+  if (demoHand && handGT && bench.k >= bench.warm) {
+    const g = handGT.getContext('2d'), show = est.output ? state.amount * state.sure : 0;
+    (bench.eyes ??= []).push(EYE_BANDS.map(([a, b]) => {
+      const x = (truth[2 * a] + truth[2 * b]) / 2, y = (truth[2 * a + 1] + truth[2 * b + 1]) / 2; let hand = 0, seen = 0, n = 0;
+      for (let dy = -6; dy <= 6; dy += 3) for (let dx = -18; dx <= 18; dx += 6) {
+        const u = ((x + dx) / W - occ.rect[0]) / occ.rect[2] * OCC_N | 0, v = ((y + dy) / H - occ.rect[1]) / occ.rect[3] * OCC_N | 0;
+        const cut = occ.on ? Math.max(0, Math.min(1, ((occ.mask[v * OCC_N + u] ?? 0) / 255 - occ.lo) / (occ.hi - occ.lo))) : 0, there = g.getImageData(x + dx, y + dy, 1, 1).data[3] / 255;
+        hand += there; if (there < 0.5) { seen += 1 - cut; n++; }
+      }
+      const off = est.output ? Math.hypot((est.output[2 * a] + est.output[2 * b]) / 2 - x, (est.output[2 * a + 1] + est.output[2 * b + 1]) / 2 - y) : -1;
+      return [+(hand / 35).toFixed(2), +(n ? show * seen / n : 0).toFixed(2), +off.toFixed(1)];
+    }));
   }
   bench.prevTruth = truth;
   if (++bench.k === bench.warm + bench.N) {
@@ -1758,7 +1778,7 @@ function benchStep(lm, t) {
         missed: bench.N - S.frames.length,
       };
     }
-    out.jumps = bench.jumps; out.timeline = bench.timeline; out.lid = bench.lid;
+    out.jumps = bench.jumps; out.timeline = bench.timeline; out.lid = bench.lid; out.eyes = bench.eyes;
     window.__bench = out; console.log('BENCH', JSON.stringify(out));
   }
 }
