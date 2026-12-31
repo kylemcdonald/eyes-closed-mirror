@@ -52,7 +52,8 @@ const apart = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) / Math.max(a.d, b.d); /
 
 const SAME = 0.5;        // closer together than this they are one and the same face
 const CLOSE = 0.95;      // one is so far in front of the other that only their eyes can be seen
-const TOUCH = 1.3;       // one is a little in front of the other: from here on they may be mixed up
+const TOUCH = 1.1;       // one is a little in front of the other: from here on they may be mixed up
+const NEAR = 1.6;        // side by side: they are compared more often
 const CHECK = 250, HURRY = 70; // ms from one comparison to the next: when all is well, and when it isn't
 const SURE = 0.5;        // so much evidence, added up over the comparisons, settles it. A single one counts for 0.35 at most
 const KNOWN = 0.5, OTHER = 0.3; // more alike than KNOWN: the same person is back. Less than OTHER: it is somebody else
@@ -116,7 +117,7 @@ export class Crowd {
     S.forEach((s, k) => {
       const o = now[1 - k]; if (now[k]) { if (s.behind) { ask(k, 0); if (o) ask(1 - k); } s.behind = false; return; }
       if (!s.place) return;
-      if (!s.behind && o && t - s.at < BRIEF && apart(s.place, o) < TOUCH + 0.35) { s.behind = true; ask(1 - k); }
+      if (!s.behind && o && t - s.at < BRIEF && apart(s.place, o) < NEAR) { s.behind = true; ask(1 - k); }
       // Behind the other one, or out of the picture: nothing may be painted there.
       const { x, y, d } = s.place, outside = Math.min(x, w - x, y, h - y) < 0.9 * d; if (s.behind || outside) out[k].hide = true;
       if (outside && !s.behind && t - s.at > BRIEF) s.looks = null;
@@ -133,7 +134,7 @@ export class Crowd {
       if (S.every((s, k) => !now[k] || !s.looks || s.sum > SURE) && !touching) S.forEach((s, k) => { // keep up with the light, and with how they look from other sides
         if (now[k] && s.looks && t - s.learned > 1000 && l[k] && v[k] > 0.1 && alike(l[k], s.looks) > 0.4) { s.looks = unit(s.looks.map((x, i) => 0.9 * x + 0.1 * l[k][i])); s.learned = t; }
       });
-      this.next = t + (touching || S.some((s, k) => now[k] && s.looks && s.sum <= SURE) ? HURRY : CHECK);
+      this.next = t + (gap < NEAR && gap != null || S.some((s, k) => now[k] && s.looks && s.sum <= SURE) ? HURRY : CHECK);
     }
     // One covers the other so far that only the eyes of the one in front can be seen: that is the face that looks more like its owner.
     // The other one is often taken for a face halfway between the two. Then it is better to look for it again.
@@ -154,7 +155,10 @@ export class Crowd {
   // For each person, whether their face is their own (above 0) or that of the other one (below). `seen`: looks() of the faces.
   evidence(seen) {
     const S = this.slots, like = (k, j) => alike(seen[k], S[j].looks);
-    if (S[0].looks && S[1].looks) return [0, 1].map((k) => (seen[k] ? like(k, k) - like(k, 1 - k) : null));
+    if (S[0].looks && S[1].looks) { // the more alike the two are, the more a small difference says
+      const weight = 0.65 / Math.sqrt(Math.max(0.03, 1 - alike(S[0].looks, S[1].looks)));
+      return [0, 1].map((k) => (seen[k] ? weight * (like(k, k) - like(k, 1 - k)) : null));
+    }
     const j = S[0].looks ? 0 : 1, o = 1 - j, v = [null, null]; // the only one whose photo has been taken
     if (seen[j] && seen[o]) { v[j] = like(j, j) - like(o, j); v[o] = v[j]; } // which of the two faces fits better?
     else if (S[j].sum <= SURE && seen[j]) v[j] = like(j, j) - (OTHER + KNOWN) / 2;
