@@ -41,7 +41,8 @@ const EXPRESSIVE = [0, 1, 4, 5, 6, 7, 8, 10, 13, 14, 17, 21, 33, 37, 39, 40, 46,
   390, 397, 398, 400, 402, 405, 409, 415, 454, 466, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477];
 
 // `lids`: the address of the eyelid network, to close the eyes in every frame (?live=1, see live.js).
-export async function createGpuModels({ lids } = {}) {
+// `people`: how many are followed at the same time.
+export async function createGpuModels({ lids, people = 1 } = {}) {
   if (!await navigator.gpu?.requestAdapter()) throw new Error('no WebGPU');
   const [L, task, segmenter, eyelids, answers] = await Promise.all([
     import(`${LITERT}/+esm`).then(async (m) => { await m.loadLiteRt(`${LITERT}/wasm/`); return m; }),
@@ -62,10 +63,11 @@ export async function createGpuModels({ lids } = {}) {
     return Promise.race([work, failed, late]).finally(() => clearInterval(timer));
   };
   const close = () => { device.destroy(); try { L.unloadLiteRt(); } catch {} };
-  try { return { ...await guard(prepare(L, device, task, segmenter, guard, eyelids, answers), STARTUP), close }; } catch (e) { close(); throw e; }
+  try { return { ...await guard(prepare(L, device, task, segmenter, guard, eyelids, answers, people), STARTUP), close }; } catch (e) { close(); throw e; }
 }
 
-async function prepare(L, device, task, segmenter, guard, eyelids, answers) {
+async function prepare(L, device, task, segmenter, guard, eyelids, answers, people) {
+  const each = (make) => Array.from({ length: people }, make);
   const { MAP_READ, COPY_DST, COPY_SRC, STORAGE } = GPUBufferUsage;
   const buffer = (size, usage) => device.createBuffer({ size, usage });
   const compile = async (model, precision) => {
@@ -106,7 +108,7 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers) {
   // any more. Like MediaPipe's video mode without its smoothing: the face is cut out around where it last was, turned
   // upright, so there is nothing to detect. It follows a face, it can't find one.
   const size = 478 * 3 * 4;
-  const portrait = input(mesh, 0, 1), answer = buffer(size + 4, MAP_READ | COPY_DST);
+  const portraits = each(() => ({ ...input(mesh, 0, 1), answer: buffer(size + 4, MAP_READ | COPY_DST) }));
   const output = (values) => mesh.getOutputDetails().findIndex((d) => d.shape.at(-1) === values);
   const points = output(478 * 3), presence = output(1);
   // The square around a face in frame px, with MediaPipe's margin, and how far the head is tilted.
@@ -116,11 +118,14 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers) {
     return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, k: N / (1.5 * Math.max(x1 - x0, y1 - y0)),
       roll: Math.atan2((lm[263].y - lm[33].y) * H, (lm[263].x - lm[33].x) * W) };
   }
-  async function look(frame, { cx, cy, k, roll }) {
-    const W = frame.width, H = frame.height, c = Math.cos(roll), s = Math.sin(roll), { ctx } = portrait;
+  // The outline of a face. `cover`: a face in front of this one, painted over. Otherwise the model takes that one, or a mix of both.
+  const OUTLINE = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+  async function look(frame, { cx, cy, k, roll }, person = 0, cover = null) {
+    const W = frame.width, H = frame.height, c = Math.cos(roll), s = Math.sin(roll), portrait = portraits[person], { ctx, answer } = portrait;
     ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, N, N);
     ctx.setTransform(k * c, -k * s, k * s, k * c, N / 2 - k * (c * cx + s * cy), N / 2 - k * (c * cy - s * cx));
     ctx.drawImage(frame, 0, 0);
+    if (cover) { ctx.fillStyle = '#777'; ctx.beginPath(); for (const i of OUTLINE) ctx.lineTo(cover[i].x * W, cover[i].y * H); ctx.fill(); }
     const out = await portrait.run(), encoder = device.createCommandEncoder();
     encoder.copyBufferToBuffer(out[points].toGpuBuffer(), 0, answer, 0, size);
     encoder.copyBufferToBuffer(out[presence].toGpuBuffer(), 0, answer, size, 4);
@@ -135,11 +140,11 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers) {
   }
   // The points are at their best when the face is in the middle of its square and upright. If it has moved since `last`,
   // cut it out again where it turned out to be: then a frame's landmarks don't depend on the frame before.
-  async function face(frame, last) {
-    const W = frame.width, H = frame.height, a = around(last, W, H), first = await look(frame, a);
+  async function face(frame, last, person, cover) {
+    const W = frame.width, H = frame.height, a = around(last, W, H), first = await look(frame, a, person, cover);
     if (!first) return null;
     const b = around(first, W, H), moved = Math.hypot(b.cx - a.cx, b.cy - a.cy) * a.k / N;
-    return moved < 0.01 && Math.abs(b.k / a.k - 1) < 0.03 && Math.abs(b.roll - a.roll) < 0.03 ? first : await look(frame, b);
+    return moved < 0.01 && Math.abs(b.k / a.k - 1) < 0.03 && Math.abs(b.roll - a.roll) < 0.03 ? first : await look(frame, b, person, cover);
   }
 
   // MediaPipe's 52 expression scores, from the landmarks. A tiny model: the CPU is quicker than the trip to the GPU.
@@ -197,9 +202,9 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers) {
   // Segment two square crops of one frame ({ x, y, s } in frame px). Resolves as soon as the GPU has the work; read()
   // then waits for the crops with their `live` (not face skin) and `body` (hand or sleeve), 0-255.
   const pack = await device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code: PACK }), entryPoint: 'main' } });
-  const half = N * N, crops = labels && [0, 1].map(() => ({ ...input(labels, -1, 1), packed: buffer(2 * half, STORAGE | COPY_SRC) }));
-  const both = buffer(4 * half, MAP_READ | COPY_DST);
-  async function masks(frame, rects, classes) {
+  const half = N * N, pairs = labels && each(() => ({ crops: [0, 1].map(() => ({ ...input(labels, -1, 1), packed: buffer(2 * half, STORAGE | COPY_SRC) })), both: buffer(4 * half, MAP_READ | COPY_DST) }));
+  async function masks(frame, rects, classes, person = 0) {
+    const { crops, both } = pairs[person];
     const outs = await Promise.all(rects.map(({ x, y, s }, i) => {
       const { ctx } = crops[i];
       ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, N, N);
@@ -236,15 +241,15 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers) {
     return out;
   }
 
-  let turn = Promise.resolve(); // the photo is measured with the same model as the live frames: one at a time
+  const turns = each(() => Promise.resolve()); // the photo is measured with the same model as the live frames: one at a time
   // the first runs compile the shaders
   const blank = document.createElement('canvas'), square = { x: 0, y: 0, s: N };
   for (let i = 0; i < 2; i++) { await look(blank, { cx: 0, cy: 0, k: 1, roll: 0 }); if (labels) await (await masks(blank, [square, square])).read(); if (closer) await lids(blank, [new DOMMatrix(), new DOMMatrix()]); }
   return {
-    face: (frame, last) => guard(turn = turn.catch(() => {}).then(() => face(frame, last))),
+    face: (frame, last, person = 0, cover = null) => guard(turns[person] = turns[person].catch(() => {}).then(() => face(frame, last, person, cover))),
     shapes: (lm, W, H) => guard(shapes(lm, W, H)),
     lids: closer && ((frame, mats) => guard(lids(frame, mats))),
-    masks: labels && ((frame, rects, classes) => guard(masks(frame, rects, classes)).then((m) => ({ rects, read: () => guard(m.read()) }))),
+    masks: labels && ((frame, rects, classes, person) => guard(masks(frame, rects, classes, person)).then((m) => ({ rects, read: () => guard(m.read()) }))),
   };
 }
 

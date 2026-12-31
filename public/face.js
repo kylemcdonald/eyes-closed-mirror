@@ -15,11 +15,11 @@ async function withDelegate(make) {
   try { return await make('GPU'); } catch (e) { console.warn('GPU delegate failed, using CPU', e); return await make('CPU'); }
 }
 
-export async function createLandmarker(runningMode = 'IMAGE') {
+export async function createLandmarker(runningMode = 'IMAGE', numFaces = 1) {
   const { mod, fileset } = await vision();
   return withDelegate((delegate) => mod.FaceLandmarker.createFromOptions(fileset, {
     baseOptions: { modelAssetPath: MODEL, delegate },
-    runningMode, numFaces: 1, outputFaceBlendshapes: true,
+    runningMode, numFaces, outputFaceBlendshapes: true,
     minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
   }));
 }

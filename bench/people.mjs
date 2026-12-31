@@ -1,0 +1,28 @@
+// Two people in front of the mirror (?people=2): does everybody get their own closed eyes, and how long does it take?
+//   node bench/people.mjs [URL] [--scenes cross,behind] [--faces A,B,C] [--dir FACES] [--safari] [--save DIR] [--json FILE]
+import fs from 'node:fs';
+import { chromium } from 'playwright';
+const args = process.argv.slice(2), opt = (n, or) => (args.includes(`--${n}`) ? args[args.indexOf(`--${n}`) + 1] : or);
+const url = args[0]?.startsWith('http') ? args[0] : 'http://localhost:8000', faces = opt('faces', 'synthetic-1,synthetic-2,synthetic-3').split(','), dir = opt('dir'), save = opt('save');
+const all = { still: 12, cross: 27, behind: 18, past: 18, close: 14, half: 16, leave: 18, other: 19, jump: 14, come: 17, third: 20 }, scenes = opt('scenes', Object.keys(all).join(',')).split(',');
+const browser = await chromium.launch({ channel: 'chromium', args: ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan', '--ignore-gpu-blocklist'] });
+const out = [];
+for (const scene of scenes) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } }), errors = []; page.on('pageerror', (e) => errors.push(e.message)); page.on('console', (m) => { if (m.type() === 'error' && !/INFO:|WARNING:|status of 404/.test(m.text())) errors.push(m.text().slice(0, 200)); });
+  if (args.includes('--safari')) await page.addInitScript(() => { Object.defineProperty(navigator, 'vendor', { get: () => 'Apple Computer, Inc.' }); Object.defineProperty(navigator, 'gpu', { get: () => undefined }); });
+  if (dir) await page.route('**/bench/faces/*.jpg', (r) => { const f = `${dir}/${decodeURIComponent(r.request().url().split('/').pop())}`; return fs.existsSync(f) ? r.fulfill({ contentType: 'image/jpeg', body: fs.readFileSync(f) }) : r.continue(); });
+  const f = scene === 'other' || scene === 'third' ? faces : faces.slice(0, 2);
+  await page.goto(`${url}/?people=2&demo=${f[0]}&demo2=${f[1]}${f[2] ? `&demo3=${f[2]}` : ''}&scene=${scene}${opt('extra', '')}`);
+  const ok = await page.waitForFunction((s) => globalThis.__ecm?.pair?.time > 1000 * s, all[scene], { timeout: 90000, polling: 500 }).then(() => true, () => false);
+  const log = await page.evaluate(() => ({ log: globalThis.__ecm?.pair?.log ?? [], speed: globalThis.__ecm?.speed })), L = log.log;
+  if (save) { fs.mkdirSync(save, { recursive: true }); await page.screenshot({ path: `${save}/${scene}.png` }); }
+  const wrong = L.filter((l) => l.shown.some((s) => s.of && s.on && s.of !== s.on)), nobody = L.filter((l) => l.shown.some((s) => !s.on)), has = (l, n) => l.shown.some((s) => s.of === n && s.on === n);
+  const since = (from, n) => { const l = L.find((v) => v.t >= from && has(v, n)); return l ? +((l.t - from) / 1000).toFixed(1) : null; };
+  const end = L.filter((l) => l.t > 1000 * all[scene] - 2000), r = { scene, ok, frames: L.length, first: f.map((n) => since(0, n)), wrong: wrong.length, longest: 0, nobody: nobody.length, end: f.map((n) => Math.round(100 * end.filter((l) => has(l, n)).length / Math.max(1, end.length))), fps: +(1000 * end.length / Math.max(1, end.at(-1)?.t - end[0]?.t)).toFixed(0), errors: [...new Set(errors)] };
+  let run = null; for (const l of L) { if (wrong.includes(l)) { run ??= l.t; r.longest = Math.max(r.longest, l.t - run + 16); } else run = null; }
+  r.hidden = L.filter((l) => l.t > 7000 && l.there.length && !l.shown.length).length; r.speed = log.speed; r.log = L; out.push(r);
+  console.log(`${wrong.length || !ok || errors.length ? '!!' : 'ok'} ${scene.padEnd(7)} first eyes after ${r.first.join(' / ')} s | somebody else's eyes in ${r.wrong} of ${r.frames} pictures (longest ${r.longest} ms), on nobody ${r.nobody}, no eyes at all after 7 s ${r.hidden} | at the end ${r.end.join('% / ')}% | ${r.fps} fps${errors.length ? ` | ${r.errors.join(' ; ').slice(0, 400)}` : ''}`);
+  await page.close();
+}
+if (opt('json')) fs.writeFileSync(opt('json'), JSON.stringify(out));
+await browser.close();
