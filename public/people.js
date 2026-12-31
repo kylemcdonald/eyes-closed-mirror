@@ -42,6 +42,19 @@ const unit = (v) => { const e = Math.hypot(...v) || 1; return v.map((x) => x / e
 // 1: the same picture, 0: nothing in common
 export const alike = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
 
+// The outline of a face, in the order of the points along it
+export const OUTLINE = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+// Marks a face in a square mask of n x n that shows the part of the picture from x, y on, `s` px wide: whatever is there belongs to that face.
+export function mark(mask, n, lm, w, h, x, y, s) {
+  const p = OUTLINE.map((i) => [(lm[i].x * w - x) / s * n, (lm[i].y * h - y) / s * n]), mx = p.reduce((a, q) => a + q[0], 0) / p.length, my = p.reduce((a, q) => a + q[1], 0) / p.length;
+  for (const q of p) { q[0] = mx + 1.05 * (q[0] - mx); q[1] = my + 1.05 * (q[1] - my); }
+  for (let j = Math.max(0, Math.ceil(Math.min(...p.map((q) => q[1])))); j < n && j <= Math.max(...p.map((q) => q[1])); j++) {
+    let from = Infinity, to = -Infinity; // the outline is convex, more or less: one stretch in each row
+    p.forEach(([ax, ay], i) => { const [bx, by] = p[(i + 1) % p.length]; if ((ay <= j) === (by <= j)) return; const q = ax + (j - ay) / (by - ay) * (bx - ax); from = Math.min(from, q); to = Math.max(to, q); });
+    if (from < n && to > 0) mask.fill(255, j * n + Math.max(0, Math.floor(from)), j * n + Math.min(n, Math.ceil(to)));
+  }
+}
+
 // Where a face is and how big, in px of the frame. `d`: the distance between the outer eye corners, at least 0.6 of the height of the
 // upper face, because that distance shrinks when the head turns.
 export function place(lm, w, h) {

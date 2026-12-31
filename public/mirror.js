@@ -14,7 +14,7 @@ import { createLive } from './live.js';
 import { Progress, TIMES, PAUSE, course, countDownloads } from './progress.js';
 import { NoseEdge } from './nose.js';
 import { LightWatch, lightOf } from './light.js';
-import { Crowd, looks, place } from './people.js';
+import { Crowd, looks, place, mark } from './people.js';
 import { PhotoGuard, HAND, handShare, sharpness, HOLD } from './photo.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
@@ -947,6 +947,8 @@ function updateOcclusion(pts, layers) {
   const { x0, y0, x1, y1 } = eyeBand(pts), [{ x, y, s }] = layers;
   occ.layers = { tight: layers[0], wide: layers[1] };
   mergeLayers(occ.layers);
+  const other = TWO && crowd.before(me); // the face of somebody in front of this one is no place for these eyes
+  if (other) for (const m of [occ.mask, occ.buf]) mark(m, OCC_N, other, W, H, x, y, s);
   // share of the eye band's bounding box that is covered (gates captures, extends the face-lost grace)
   const toM = (v, c0) => Math.max(0, Math.min(OCC_N - 1, Math.round((v - c0) / s * OCC_N)));
   const bx0 = toM(x0 * W, x), bx1 = toM(x1 * W, x), by0 = toM(y0 * H, y), by1 = toM(y1 * H, y);
@@ -1950,17 +1952,20 @@ async function seeBoth(t) {
   }
   use(0); trackLast = performance.now() - t0; trackMs += (trackLast - trackMs) * 0.1;
 }
-// paint() for two: the picture with the closed eyes of the first one, and over it, only around their eyes, that with those of the other.
+const backToFront = () => (crowd.front ? [0, 1] : [1, 0]);
+function drawPeople(order = backToFront(), fresh = false) {
+  const active = order.filter((k, i) => { use(k); return render(lastPts && projected, fresh && !i, i > 0); });
+  use(0); return active;
+}
+// paint() for two: the picture with the closed eyes of one, and over it, only around their eyes, that with those of the other.
 function paintBoth(t, fresh) {
   const dt = (t - lastT) / 1000; lastT = t;
   if (fresh) { if (freshAt) gap += (Math.min(1000, t - freshAt) - gap) * (gap ? 0.05 : 1); freshAt = t; fps = gap ? 1000 / gap : 0; }
   if (!people.length) { render(null, fresh); return; }
-  const shown = [];
-  for (const k of [0, 1]) {
-    use(k); advance(t, dt); if (crowded[k].hide) state.sure = 0;
-    const active = !!render(lastPts && projected, fresh && !k, k ? 'over' : '');
-    if (active) shown.push(k); maybeReveal(active);
-  }
+  const order = backToFront();
+  for (const k of order) { use(k); advance(t, dt); if (crowded[k].hide) state.sure = 0; }
+  const shown = drawPeople(order, fresh);
+  for (const k of order) { use(k); maybeReveal(shown.includes(k)); }
   use(0); demoPair?.check(shown.map((k) => { use(k); return { k, of: lids.of, pts: projected, mix: state.amount * state.sure }; }), W, H, t); use(0);
 }
 
@@ -2085,7 +2090,7 @@ function showError(msg) {
         requestAnimationFrame(loop);
       }
     }
-    window.__ecm = { state, settings, tracker, guard, light, earlier, demoLight, occ, depth, selfOccDiff, get lids() { return lids; }, get fading() { return fading; }, get live() { return live; }, frame: () => frameSource, get people() { return people.length ? (use(0), people[0] = mine(), people) : []; }, crowd, get pair() { return demoPair; }, get speed() { return { fps, trackMs, behind }; }, get gpu() { return gpu; } }; // for debugging / automated screenshots
+    window.__ecm = { state, settings, tracker, guard, light, earlier, demoLight, occ, depth, selfOccDiff, get lids() { return lids; }, get fading() { return fading; }, get live() { return live; }, frame: () => frameSource, get people() { return people.length ? (use(0), people[0] = mine(), people) : []; }, crowd, get pair() { return demoPair; }, drawPeople, get speed() { return { fps, trackMs, behind }; }, get gpu() { return gpu; } }; // for debugging / automated screenshots
   } catch (e) {
     trace?.error(e);
     console.error(e);

@@ -2,6 +2,7 @@
 // LiteRT.js. The page stays free while the GPU works, and mirror.js holds the camera frame back until its answers are in.
 // Where this can't load, or stops working, mirror.js goes back to MediaPipe (face.js).
 import { drawing } from './eyelids.js';
+import { OUTLINE } from './people.js';
 import { MODEL, SEG_MODEL, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, drawSquare } from './face.js';
 
 const LITERT = 'https://cdn.jsdelivr.net/npm/@litertjs/core@2.6.0';
@@ -118,8 +119,7 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
     return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, k: N / (1.5 * Math.max(x1 - x0, y1 - y0)),
       roll: Math.atan2((lm[263].y - lm[33].y) * H, (lm[263].x - lm[33].x) * W) };
   }
-  // The outline of a face. `cover`: a face in front of this one, painted over. Otherwise the model takes that one, or a mix of both.
-  const OUTLINE = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+  // `cover`: a face in front of this one, painted over. Otherwise the model takes that one, or a mix of both.
   async function look(frame, { cx, cy, k, roll }, person = 0, cover = null) {
     const W = frame.width, H = frame.height, c = Math.cos(roll), s = Math.sin(roll), portrait = portraits[person], { ctx, answer } = portrait;
     ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, N, N);
