@@ -197,7 +197,7 @@ def main():
     p.add_argument('--lines', type=float, default=0, help='weight of having lines as strong as the real ones, about where they are: creases and lashes')
     p.add_argument('--first', type=float, default=0, help='share of patches from the pairs drawn with the eyes closed first (generate.py --closed-first): pale lashes, creases')
     p.add_argument('--pale', type=float, default=0, help='share of patches from the fifth with the palest closed lashes, whoever they are of')
-    p.add_argument('--even', action='store_true', help='leave out the closed-first pairs of people with very dark skin, and show the others with dark skin twice as often. Drawn closed first, Qwen gives them lines across the lid twice as deep as other people\'s, at every age, and the network did the same to everybody with dark skin. Picking only the calm ones did not help: it knew those by heart')
+    p.add_argument('--even', action='store_true', help='people with very dark skin: only the pairs closed from the open photo (generate.py --again), not those drawn closed first, and the others with dark skin twice as often. Drawn closed first, Qwen gives them lines across the lid twice as deep as other people\'s, at every age, and the network did the same to everybody with dark skin')
     p.add_argument('--resume', help='start from these weights: RUN/last.pt')
     a = p.parse_args()
     dev = 'cuda'; torch.manual_seed(0); torch.backends.cudnn.benchmark = True
@@ -216,13 +216,14 @@ def main():
     odds, old_odds = torch.ones(len(NEW), device=dev), torch.ones(len(OLD), device=dev)
     if a.even:
         from traits import grey, SKIN
-        odds = torch.from_numpy(person[~held][NEW.cpu().numpy()] % 3 != 1).float().to(dev)  # as in generate.sleeper
+        first = lambda q: (q >= 3000) & (q < 4800) & (q % 3 == 1)  # as in generate.sleeper and AGAIN
+        odds = torch.from_numpy(~first(person[~held][NEW.cpu().numpy()])).float().to(dev)
         dark = np.array([grey(v)[SKIN].mean() for v in d['open'][~held][OLD.cpu().numpy()]]) < 110; old_odds = torch.from_numpy(1. + dark).float().to(dev)
         print(f'{int((odds == 0).sum())} closed-first patches with very dark skin left out, {dark.sum()} others with dark skin twice as often')
     if a.pale:
         from traits import lashes
         dark = np.array([lashes(v)[0] for v in d['closed'][~held]]); pale = dark < np.percentile(dark, 20); q = person[~held]
-        if a.even: pale &= (q < 3000) | (q % 3 != 1)
+        if a.even: pale &= ~first(q)
         PALE = torch.from_numpy(np.flatnonzero(pale)).to(dev)
         print(f'lashes: darker than the skin by {np.percentile(dark, [5, 20, 50, 95]).round(2)}, {len(PALE)} pale patches')
     print(f'{len(LID)} on their way down, {len(WINK)} winks', flush=True); del H, d

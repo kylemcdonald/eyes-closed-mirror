@@ -184,7 +184,7 @@ decide how much of the lid should be visible through gaps between fingers.
   frames. The overlay fades after 1.5 seconds without a detection or a
   reliable lock (adjust with `&hold=` in milliseconds). When a hand
   is over the eyes it fades after 0.12 seconds (`&lost=`): the eyes are hidden then, and in
-  dim light the lids were as often beside them as on them. While hands are
+  dim light the lids could end up beside them, in plain sight. While hands are
   still visible the tracker keeps matching the clean reference through
   the grace period, even if the overlay has faded out.
 - Each eye learns a small grayscale template in coordinates aligned to its

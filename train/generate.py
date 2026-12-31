@@ -5,7 +5,7 @@ Each person is invented from a random description. No visitor photo is used: onl
 Resumable: a pair that already exists is skipped.  python generate.py --start 0 --count 2000
 Pale lashes, very dark skin, lids with and without a crease:  python generate.py --start 3000 --count 1200 --closed-first
 """
-import argparse, json, os, random, time
+import argparse, json, os, random, shutil, time
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 os.environ.setdefault('USE_HUB_KERNELS', 'NO')  # plain PyTorch, no compiled kernels from the Hub
 from pathlib import Path
@@ -94,6 +94,9 @@ LID = ['a clear, deep crease running across each closed upper eyelid', 'a soft, 
 SMOOTH = ['smooth closed monolid eyelids without any crease', 'full, smooth closed eyelids without a crease']
 EAST = ('Chinese', 'Japanese', 'Korean', 'Mongolian', 'Vietnamese')
 REST = ['Both eyes gently and fully closed, as if resting, the lashes lying against the skin below the eye'] * 3 + ['Both eyes calmly closed, face relaxed', 'Both eyes fully closed, a very slight smile']
+# Drawn closed first, very dark skin gets lines across the lids twice as deep as anybody else's, and the network gave them to everybody
+# with dark skin. Closing the open photo gives calm lids. The new pair keeps the person's group in train.py's held-out split.
+AGAIN = 1800
 OPEN = 'Edit this photo so the person has both eyes open and looks into the camera, relaxed, with natural eyes. The eyelashes keep exactly the color and length they have in the photo.'
 
 
@@ -135,6 +138,7 @@ def main():
     a.add_argument('--small', action='store_true', help='the image model in 4 bits too: slower to load, about half the memory')
     a.add_argument('--out', type=Path, default=OUT)
     a.add_argument('--closed-first', action='store_true', help='draw the closed eyes first and then open them (sleeper)')
+    a.add_argument('--again', action='store_true', help='close the opened eyes of the people with very dark skin once more, as a pair of its own (AGAIN)')
     a.add_argument('--half', action='store_true', help='add a third picture to pairs that exist: the eyes on their way down (HALF)')
     a = a.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -169,6 +173,17 @@ def main():
             im.convert('RGB').save(a.out / f'{i:05d}-half.jpg', quality=95)
             (a.out / f'{i:05d}-half.json').write_text(json.dumps({'id': i, 'kind': kind, 'model': 'Qwen-Image-2.1-Turbo'}))
             if k % 10 == 9: print(f'{k + 1}/{len(todo)} half closed  left {(time.time() - t0) / (k + 1) * (len(todo) - k - 1) / 60:.0f} min', flush=True)
+        return
+    if a.again:
+        todo = [i for i in range(a.start, a.start + a.count) if (a.out / f'{i:05d}.json').exists() and not (a.out / f'{i + AGAIN:05d}.json').exists()]
+        todo = [(i, d) for i in todo for d in [json.loads((a.out / f'{i:05d}.json').read_text())] if d.get('first') == 'closed' and d['kind'] == 'dark']; t0 = time.time()
+        for k, (i, d) in enumerate(todo):
+            torch.cuda.empty_cache(); opened = a.out / f'{i:05d}-open.jpg'; n = i + AGAIN
+            try: im = pipe(prompt=CLOSE, image=Image.open(opened).convert('RGB'), width=a.size, height=a.size, generator=torch.Generator('cpu').manual_seed(n * 2 + 1)).images[0]
+            except torch.OutOfMemoryError: print('out of GPU memory, skipped', i, flush=True); torch.cuda.empty_cache(); time.sleep(10); continue
+            im.convert('RGB').save(a.out / f'{n:05d}-closed.jpg', quality=95); shutil.copy(opened, a.out / f'{n:05d}-open.jpg')
+            (a.out / f'{n:05d}.json').write_text(json.dumps({'id': n, 'prompt': d['prompt'], 'again': i, 'kind': 'dark', 'model': 'Qwen-Image-2.1-Turbo'}))
+            if k % 10 == 9: print(f'{k + 1}/{len(todo)} closed again  left {(time.time() - t0) / (k + 1) * (len(todo) - k - 1) / 60:.0f} min', flush=True)
         return
     todo = [i for i in range(a.start, a.start + a.count) if not (a.out / f'{i:05d}.json').exists()]
     if a.closed_first:
