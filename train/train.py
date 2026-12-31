@@ -120,6 +120,17 @@ def detail(v):
     return torch.cat(out, 1)
 
 
+def lines(v):
+    """How strong the dark lines across the lid are, creases and lashes, in three widths. Not exactly where: a crease a little too
+    high counts as right. Nobody can tell from an open eye where it will be, and pixel by pixel, painting none was the safe answer."""
+    s = v.shape[-1]; v = v.mean(1, keepdim=True); v = v / (F.avg_pool2d(v, s // 6 * 2 + 1, 1, s // 6, count_include_pad=False) + 0.05); out = []
+    for w in (s // 96, s // 48, s // 24):
+        soft = F.avg_pool2d(F.pad(v, (2 * w, 2 * w, w // 2, w // 2), mode='replicate'), (2 * (w // 2) + 1, 4 * w + 1), 1); up = F.pad(soft, (0, 0, 2 * w, 2 * w), mode='replicate')
+        line = (torch.minimum(up[:, :, :-4 * w], up[:, :, 4 * w:]) - soft).clamp(min=0)
+        near = F.max_pool2d(line, (s // 16 * 2 + 1, 1), 1, (s // 16, 0)); out.append(F.avg_pool2d(near, s // 16))
+    return torch.cat(out, 1)
+
+
 def camera(a, b, soft_share=0.85, colored=0.2, sharper=0.3):
     """Make both look like they came through the same poor camera: exposure, color cast, softness, side light, noise.
     Both get the very same noise. The network can't invent it, but it can leave the photo's own grain on the lid, which
@@ -183,6 +194,8 @@ def main():
     p.add_argument('--soft', type=float, default=0.85); p.add_argument('--sharper', type=float, default=0.3); p.add_argument('--colored', type=float, default=0.2)
     p.add_argument('--wide', type=float, default=1.35, help='show up to this much more of the face around the eye')
     p.add_argument('--hue', type=float, default=1.5, help='weight of the loss against patches of wrong color')
+    p.add_argument('--lines', type=float, default=0, help='weight of having lines as strong as the real ones, about where they are: creases and lashes')
+    p.add_argument('--first', type=float, default=0, help='share of patches from the pairs drawn with the eyes closed first (generate.py --closed-first): pale lashes, creases')
     p.add_argument('--resume', help='start from these weights: RUN/last.pt')
     a = p.parse_args()
     dev = 'cuda'; torch.manual_seed(0); torch.backends.cudnn.benchmark = True
@@ -197,6 +210,7 @@ def main():
     LID_OF = torch.from_numpy(row[of[~hh & ~sh]]).to(dev); VLID_TO = torch.from_numpy(d['closed'][of[hh & ~sh]]).permute(0, 3, 1, 2).to(dev)
     if not a.shut:  # a closed eye becomes a closed eye like any other, so that there is never a reason to change nothing
         LID, LID_OF, WINK = torch.cat([LID, WINK]), torch.cat([LID_OF, torch.from_numpy(row[of[~hh & sh]]).to(dev)]), WINK[:0]
+    NEW, OLD = (torch.from_numpy(np.flatnonzero(m[~held])).to(dev) for m in (person >= 3000, person < 3000)); print(f'{len(NEW)} patches drawn closed first, {len(OLD)} others')
     print(f'{len(LID)} on their way down, {len(WINK)} winks', flush=True); del H, d
     print(f'{len(A)} training patches, {len(VA)} from {len(set(person[held]))} held-out people', flush=True)
     import lpips
@@ -246,6 +260,7 @@ def main():
             validate(step)
             if step == a.steps or time.time() - t0 > a.minutes * 60: break
         i = torch.randint(len(A), (a.batch,), device=dev)
+        if a.first and len(NEW): m = torch.rand(a.batch, device=dev) < a.first; i = torch.where(m, NEW[torch.randint(len(NEW), (a.batch,), device=dev)], OLD[torch.randint(len(OLD), (a.batch,), device=dev)])
         x, y = A[i], B[i]; u = torch.rand(len(i), 1, 1, 1, device=dev); kind = torch.where(u < a.shut, 0, torch.where(u < a.shut + a.half, 1, 2))
         if len(LID):
             m = kind.flatten() == 1; j = torch.randint(len(LID), (int(m.sum()),), device=dev); x[m] = LID[j]; y[m] = B[LID_OF[j]]
@@ -267,6 +282,7 @@ def main():
             r = a.size // 32 * 2 + 1; there = F.avg_pool2d(F.max_pool2d((x - y).abs().amax(1, keepdim=True), r, 1, r // 2), r, 1, r // 2)
             guide = F.binary_cross_entropy_with_logits(gate.float(), ((there - 0.06) / 0.08).clamp(0, 1), reduction='none')
             loss = loss + (guide * net.window).mean() * (0.3 if step < a.steps // 4 else 0.03)
+        if a.lines: loss = loss + ((lines(g) - lines(y)).abs() * F.interpolate(W, size=(16, 16), mode='area')).mean() * a.lines
         if step >= gan_from: loss = loss + ((detail(g) - detail(y)).abs() * F.interpolate(W, size=(24, 24), mode='area')).mean() * a.detail
         if step >= gan_from:
             says, sees = critic(x, g, True)

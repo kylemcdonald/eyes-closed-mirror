@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 const { chromium } = createRequire(import.meta.url)('playwright');
 const args = process.argv.slice(2), base = args[0]?.startsWith('http') ? args[0] : 'http://localhost:8433', save = args.includes('--save') && args[args.indexOf('--save') + 1];
 if (save) fs.mkdirSync(save, { recursive: true });
-const jobs = []; for (const leave of [2, 4, 8, 900]) for (const [hand, to, face] of [['most', 'down', 1], ['half', 'side', 2], ['open', 'down', 3], ['open', 'side', 4], ['most', 'side', 3]]) jobs.push({ hand, to, face, leave });
+const jobs = []; for (const leave of (process.env.LEAVE ? process.env.LEAVE.split(",").map(Number) : [2, 4, 8, 900])) for (const [hand, to, face] of [['most', 'down', 1], ['half', 'side', 2], ['open', 'down', 3], ['open', 'side', 4], ['most', 'side', 3]]) jobs.push({ hand, to, face, leave });
 const rows = [];
 async function visit(j) {
   for (let again = 0; again < 3; again++) {

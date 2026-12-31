@@ -267,12 +267,13 @@ async function load(url, backend, kept) {
       return off;
     },
     // Returns the finished picture, how closed each eye looks in it ([right, left], or null without a judge) and the tries it took.
+    // `grain`: whether the lids get the grain of the skin around them.
     async close(photo, lm, judge = null, grain = false) {
       const start = performance.now(), best = [null, null]; let tries = 0, out;
       for (const how of TRIES) {
         const eyes = await draw(photo, lm, how); out = lay(photo, eyes); tries++;
         const shut = await judge?.(out);
-        if (!shut) { if (tries === 1) return { canvas: out, shut: null, tries, ms: performance.now() - start }; continue; }
+        if (!shut) { if (tries === 1) { if (grain) regrain(photo, out, lm); return { canvas: out, shut: null, tries, ms: performance.now() - start }; } continue; }
         eyes.forEach((eye, e) => { if (!(best[e]?.shut >= shut[e])) best[e] = { ...eye, shut: shut[e], at: tries }; });
         if (best.every((b) => b.shut >= SHUT) || performance.now() - start > PATIENCE) break;
       }

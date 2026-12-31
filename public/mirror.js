@@ -1192,7 +1192,7 @@ async function localEdit(cropC, cropLm, ticket) {
     }
     first = false;
     return eyes;
-  }).catch((e) => { eyelids = null; trouble.push('run'); reportTrouble(ticket); throw e; }); // it starts afresh for the next photo
+  }, params.get('grain') !== '0').catch((e) => { eyelids = null; trouble.push('run'); reportTrouble(ticket); throw e; }); // it starts afresh for the next photo
   const [right, left] = (shut ?? [0, 0]).map((v) => Math.round(v * 100));
   if (params.has('stages') || LOOK) state.stages = { photo: cropC, lm: cropLm, edit: closed, shut, tries, ms, backend: net.backend }; // bench/stages.js, look.js
   console.info(`eyes closed on this device in ${Math.round(ms)} ms (${net.backend}), ${tries} tries: right ${right}%, left ${left}%`);

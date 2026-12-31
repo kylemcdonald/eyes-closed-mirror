@@ -46,6 +46,23 @@ def match(a, img, m, limit):
     return (b.round().astype(np.uint8), 'kept') if err < limit else (None, 'skin changed')
 
 
+UPPER = [[33, 246, 161, 160, 159, 158, 157, 173, 133], [263, 466, 388, 387, 386, 385, 384, 398, 362]]  # the edge of the upper lid
+LOWER = [[33, 7, 163, 144, 145, 153, 154, 155, 133], [263, 249, 390, 373, 374, 380, 381, 382, 362]]
+
+
+def lash_darkness(img, lm, side, closed):
+    """How dark the lashes are, 0 = like the skin of the cheek, 1 = black: the darkest place across the edge of the upper lid, on
+    the outer half of the eye, where no iris is behind it."""
+    q = lm[:, :2].astype(np.float32); iod = np.linalg.norm(q[R_OUT] - q[L_OUT]); h, w = img.shape[:2]
+    g = cv2.GaussianBlur(img, (0, 0), iod / 270).astype(np.float32) @ np.float32([.3, .59, .11])
+    at = lambda p: g[np.clip(p[..., 1], 0, h - 1).astype(int), np.clip(p[..., 0], 0, w - 1).astype(int)]
+    edge = np.stack([np.interp(np.linspace(.54, 3.5, 22), range(9), q[UPPER[side], k]) for k in (0, 1)], 1)
+    x = (q[L_OUT] - q[R_OUT]) / iod; up = np.float32([x[1], -x[0]]); lo, hi = (-.12, .05) if closed else (-.05, .09)
+    across = np.arange(lo, hi, .004)[:, None] * iod * up
+    cheek = q[LOWER[side]].mean(0) - up * .16 * iod; spot = np.stack(np.meshgrid(np.linspace(-.07, .07, 15), np.linspace(-.045, .045, 11)), -1) * iod
+    return float(1 - np.median(at(edge[:, None] + across).min(1)) / max(np.median(at(cheek + spot)), 6))
+
+
 def process(i):
     global net
     cv2.setNumThreads(1)
@@ -58,6 +75,10 @@ def process(i):
     dist = np.hypot(*(lo[R_OUT] - lo[L_OUT])[:2])
     if np.hypot(*(lo[STABLE] - lc[STABLE])[:, :2].T).mean() / dist > 0.08:
         return i, 'face moved', []
+    # Drawn with the eyes closed first, and then the open lashes came out much darker than the closed ones: that would teach the
+    # network to bleach dark lashes.
+    if json.loads((ROOT / f'pairs/{i}.json').read_text()).get('first') == 'closed' and np.mean([lash_darkness(c, lc, s, True) - lash_darkness(o, lo, s, False) for s in (0, 1)]) < -0.16:
+        return i, 'other lashes', []
     out = []; why = 'kept'; half = None; kind = None
     if (ROOT / f'pairs/{i}-half.json').exists():
         half = cv2.imread(str(ROOT / f'pairs/{i}-half.jpg'))[..., ::-1]; kind = json.loads((ROOT / f'pairs/{i}-half.json').read_text())['kind']
