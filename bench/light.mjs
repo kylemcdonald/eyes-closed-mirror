@@ -32,7 +32,7 @@ await Promise.all(Array.from({ length: +opt('parallel', 3) }, async () => { whil
 const med = (v) => v.slice().sort((a, b) => a - b)[v.length >> 1];
 for (const light of lights) {
   const v = rows.filter((r) => r.light === light && !r.error), hit = v.filter((r) => r.changes.length);
-  console.log(`${light.padEnd(9)} new photo for ${hit.length} of ${v.length}${hit.length ? ` after ${med(hit.map((r) => r.changes[0]))} ms, more than one: ${hit.filter((r) => r.changes.length > 1).length}` : ''} | score ${v.map((r) => r.score.toFixed(1)).join(' ')} | afterwards ${med(v.map((r) => r.after)).toFixed(1)} | the old one back when the light is: ${v.filter((r) => r.same).length} | before the change ${v.reduce((a, r) => a + r.calm, 0)} | longest still ${med(v.map((r) => r.gap))} ms (calm ${med(v.map((r) => r.calmGap))})`);
+  console.log(`${light.padEnd(9)} new photo for ${hit.length} of ${v.length}${hit.length ? ` after ${med(hit.map((r) => r.changes[0]))} ms, more than one: ${hit.filter((r) => r.changes.length > 1).length}` : ''} | score ${v.map((r) => r.score.toFixed(1)).join(' ')} | afterwards ${med(v.map((r) => r.after)).toFixed(1)} | the old one back when the light is: ${v.filter((r) => r.same).length}${v.some((r) => r.same) ? ` after ${med(v.filter((r) => r.same).map((r) => r.back[0]))} ms` : ''} | before the change ${v.reduce((a, r) => a + r.calm, 0)} | longest still ${med(v.map((r) => r.gap))} ms (calm ${med(v.map((r) => r.calmGap))})`);
 }
 for (const r of rows.filter((r) => r.error)) console.log('failed', r.name, r.light, r.error);
 if (opt('json')) fs.writeFileSync(opt('json'), JSON.stringify(rows));

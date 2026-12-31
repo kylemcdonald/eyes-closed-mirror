@@ -38,11 +38,24 @@ test('a room that never settles: a new photo for light from the side all the sam
   const at = watch((t) => plus(t < 5000 ? even : side, wander(t)), 30); assert.ok(at.length >= 1 && at[0] >= 6900 && at[0] < 10000, String(at));
 });
 
-test('back to an earlier photo when that fits much better, even if the one in use is not wrong enough for a new one', () => {
+test('back to an earlier photo as soon as that fits much better, even if the one in use is not wrong enough for a new one', () => {
   const bright = plus(even, 1), w = new LightWatch(), photos = [{ light: null }, { light: side }, { light: even }]; w.took(bright, 0);
-  for (let t = 200; t <= 1000; t += 200) { assert.equal(w.look(even, t), false); if (t < 600) assert.equal(w.better(photos), null); }
-  assert.equal(w.better(photos), photos[2]); assert.equal(w.better(photos.slice(0, 2)), null);
-  w.took(even, 1000); for (let t = 1200; t <= 2000; t += 200) w.look(even, t); assert.equal(w.better([{ light: even }]), null); // that one fits as well
+  w.look(bright, 200); assert.equal(w.better(photos, 200), null);
+  w.look(even, 400); assert.equal(w.better(photos, 400), null); assert.ok(w.due(480)); // once can be chance
+  assert.equal(w.look(even, 480), false); assert.equal(w.better(photos, 480), photos[2]); assert.equal(w.better(photos.slice(0, 2), 480), null);
+  w.back(even, 480); for (let t = 700; t <= 3000; t += 200) { w.look(even, t); assert.equal(w.better([{ light: plus(even, 0.05) }, { light: bright }], t), null); } // that one fits as well
+});
+
+test('from the left to the right: first the photo from the even light, and a new one no later than without it', () => {
+  const other = Float32Array.from(side, (v) => -6 - v), w = new LightWatch(), photos = [{ light: even }]; w.took(even, 0); w.took(side, 100000); let old, at;
+  for (let t = 100200; t < 110000 && !at; t += 200) { const wanted = w.look(t < 105000 ? side : other, t), v = w.better(photos, t); if (v) { old = t; w.back(v.light, t); } else if (wanted) at = t; }
+  assert.ok(old >= 105000 && old <= 105400, String(old)); assert.ok(at >= 105400 && at <= 106000, String(at));
+});
+
+test('light that keeps changing between two photos: no more than one change a second', () => {
+  const w = new LightWatch(), A = { light: even }, B = { light: side }; let use = A, n = 0; w.took(even, 0);
+  for (let t = 200; t < 20000; t += 100) if (w.due(t)) { w.look(Math.floor(t / 300) % 2 ? side : even, t); const v = w.better([use === A ? B : A], t); if (v) { use = v; n++; w.back(v.light, t); } }
+  assert.ok(n <= 20, String(n));
 });
 
 test('back and forth all the time: fewer and fewer photos', () => {

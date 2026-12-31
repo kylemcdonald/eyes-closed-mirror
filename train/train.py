@@ -196,6 +196,7 @@ def main():
     p.add_argument('--hue', type=float, default=1.5, help='weight of the loss against patches of wrong color')
     p.add_argument('--lines', type=float, default=0, help='weight of having lines as strong as the real ones, about where they are: creases and lashes')
     p.add_argument('--first', type=float, default=0, help='share of patches from the pairs drawn with the eyes closed first (generate.py --closed-first): pale lashes, creases')
+    p.add_argument('--pale', type=float, default=0, help='share of patches from the fifth with the palest closed lashes, whoever they are of')
     p.add_argument('--resume', help='start from these weights: RUN/last.pt')
     a = p.parse_args()
     dev = 'cuda'; torch.manual_seed(0); torch.backends.cudnn.benchmark = True
@@ -211,6 +212,10 @@ def main():
     if not a.shut:  # a closed eye becomes a closed eye like any other, so that there is never a reason to change nothing
         LID, LID_OF, WINK = torch.cat([LID, WINK]), torch.cat([LID_OF, torch.from_numpy(row[of[~hh & sh]]).to(dev)]), WINK[:0]
     NEW, OLD = (torch.from_numpy(np.flatnonzero(m[~held])).to(dev) for m in (person >= 3000, person < 3000)); print(f'{len(NEW)} patches drawn closed first, {len(OLD)} others')
+    if a.pale:
+        from traits import lashes
+        dark = np.array([lashes(v)[0] for v in d['closed'][~held]]); PALE = torch.from_numpy(np.flatnonzero(dark < np.percentile(dark, 20))).to(dev)
+        print(f'lashes: darker than the skin by {np.percentile(dark, [5, 20, 50, 95]).round(2)}, {len(PALE)} pale patches')
     print(f'{len(LID)} on their way down, {len(WINK)} winks', flush=True); del H, d
     print(f'{len(A)} training patches, {len(VA)} from {len(set(person[held]))} held-out people', flush=True)
     import lpips
@@ -261,6 +266,7 @@ def main():
             if step == a.steps or time.time() - t0 > a.minutes * 60: break
         i = torch.randint(len(A), (a.batch,), device=dev)
         if a.first and len(NEW): m = torch.rand(a.batch, device=dev) < a.first; i = torch.where(m, NEW[torch.randint(len(NEW), (a.batch,), device=dev)], OLD[torch.randint(len(OLD), (a.batch,), device=dev)])
+        if a.pale: m = torch.rand(a.batch, device=dev) < a.pale; i = torch.where(m, PALE[torch.randint(len(PALE), (a.batch,), device=dev)], i)
         x, y = A[i], B[i]; u = torch.rand(len(i), 1, 1, 1, device=dev); kind = torch.where(u < a.shut, 0, torch.where(u < a.shut + a.half, 1, 2))
         if len(LID):
             m = kind.flatten() == 1; j = torch.randint(len(LID), (int(m.sum()),), device=dev); x[m] = LID[j]; y[m] = B[LID_OF[j]]

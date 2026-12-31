@@ -102,13 +102,14 @@ who turns from a dim room towards a window has light from one side, and lids fro
 If they are spread differently (0.35), or all much brighter (0.65) or much darker (1.8), for half a second without changing further, there is
 a new photo, under the same conditions as the first one but without a hint or a time limit. The old lids stay until the new ones are
 ready, and turn into them within 0.35 s: the finished picture with the new photo is laid over the finished picture with the old one,
-so the open eyes never show. The last two photos are kept, and whoever turns back gets the old one back at once. After each photo there is a
+so the open eyes never show. The last two photos are kept. If one of them
+fits the light much better, it is back within half a second: that needs no steady light, no still head and no work. After each photo there is a
 pause of 2.5 s, longer with every other photo in the last minute. The work on the new photo is cut into small steps with a frame of the mirror between them.
 
 `bench/light.mjs DIR` puts people in other light in front of the page (`&light=FILE&at=6&within=0.3&back=12` with a test person) and says when
 there was a new photo, and for how long the picture stood still. With eight synthetic people, four of them with very dark
 skin: light from the left, the right and the front gave a new photo every time, 2 to 3 s after the change, light from above in 6 of 8. Softer, half as
-much, slightly more or warmer light never did, nor did a flickering room or a passing shadow (`test/light.test.mjs`). The old photo was back each time the light was. The picture stood still
+much, slightly more or warmer light never did, nor did a flickering room or a passing shadow (`test/light.test.mjs`). The old photo was back each time the light was, after 0.5 s. The picture stood still
 for 0.1 s at most, 0.18 s before the work was cut up. One look at the light takes 0.4 ms, 1.8 ms on a CPU four times as slow.
 
 ### Every frame

@@ -12,6 +12,7 @@ export const LIMIT = { pattern: 0.35, brighter: 0.65, darker: 1.8 };
 const CHECK = 200;           // ms from one look to the next
 const STEADY = 500;          // ms without a change: not while the head turns, a shadow passes or the camera adjusts its exposure
 const WANDER = 2000;         // ms with other shading, after which it may still get brighter and darker: some rooms and cameras never settle
+const SWAP = 1000;           // ms from one change back to an earlier photo to the next
 const PAUSE = 2500;          // ms from one photo to the next, longer with every other one in the last minute
 
 let probe;
@@ -48,7 +49,7 @@ export function score(a, b) {
 
 export class LightWatch {
   constructor() { this.reset(); }
-  reset() { this.photo = null; this.log = []; this.next = this.rest = 0; this.wanted = false; this.score = 0; this.taken = []; this.other = null; this.steady = false; }
+  reset() { this.photo = null; this.log = []; this.next = this.rest = 0; this.wanted = false; this.score = 0; this.taken = []; this.other = this.guess = null; this.swapped = -1e9; }
   // There is a new photo, taken in this light.
   took(light, t) {
     this.photo = light; this.log = []; this.wanted = false; this.other = null; this.next = t + CHECK;
@@ -62,15 +63,17 @@ export class LightWatch {
     this.log.push([t, light]); while (this.log.length > 1 && t - this.log[1][0] >= STEADY) this.log.shift();
     this.other = change(this.photo, light).pattern < LIMIT.pattern ? null : this.other ?? t;
     const loose = this.other !== null && t - this.other >= WANDER ? 2.5 : 1;
-    this.steady = t - this.log[0][0] >= STEADY && this.log.every(([, v]) => { const { mean, pattern } = change(v, light); return pattern < 0.15 * loose && Math.abs(mean) < 0.2 * loose; });
-    return (this.wanted = this.steady && t >= this.rest && this.score >= (this.wanted ? 0.7 : 1));
+    const steady = t - this.log[0][0] >= STEADY && this.log.every(([, v]) => { const { mean, pattern } = change(v, light); return pattern < 0.15 * loose && Math.abs(mean) < 0.2 * loose; });
+    return (this.wanted = steady && t >= this.rest && this.score >= (this.wanted ? 0.7 : 1));
   }
-  // Which of these photos fits the light as it is now, and much better than the one in use? It costs nothing to go back to it, so
-  // this doesn't wait until that one is as wrong as for a new photo.
-  better(photos) {
-    if (!this.steady || this.score < 0.4) return null;
-    const now = this.log.at(-1)[1], fit = (v) => score(v.light, now); // the best of them
-    const best = photos.filter((v) => v.light).sort((a, b) => fit(a) - fit(b))[0];
-    return best && fit(best) < 0.5 * this.score && fit(best) < 0.5 ? best : null;
+  // After look(): which of these photos fits the light much better than the one in use? It is there already, so going back to it
+  // doesn't wait until the light is steady: two looks in a row are enough. Nor does it have to fit well if the one in use is wrong.
+  better(photos, t) {
+    const now = this.log.at(-1)[1], fit = (v) => score(v.light, now), best = photos.filter((v) => v.light).sort((a, b) => fit(a) - fit(b))[0];
+    const good = this.score >= 0.4 && t - this.swapped >= SWAP && best && fit(best) < 0.6 * this.score && (fit(best) < 0.5 || this.score >= 1), sure = good && this.guess === best;
+    this.guess = good && !sure ? best : null; if (this.guess) this.next = t + 80;
+    return sure ? best : null;
   }
+  // An earlier photo is back in use. If it doesn't fit well either, there can be a new one as soon as without it.
+  back(light, t) { this.photo = light; this.wanted = false; this.other = null; this.swapped = t; }
 }

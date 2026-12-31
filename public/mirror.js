@@ -1493,8 +1493,8 @@ function considerPhoto(result, t) {
     const was = light.wanted;
     if (!(t - state.handAt < 300) && faceMetrics(lm).facing) {
       if (light.look(lightOf(frameSource, lm, W, H), t) && !was) guard.reset(); // nothing from before the change
-      const old = light.better(earlier);
-      if (old) { setLids(old); light.took(old.light, t); state.makeshift = false; }
+      const old = !state.makeshift && light.better(earlier, t);
+      if (old) { setLids(old); light.back(old.light, t); }
     }
   }
   if (again && !state.makeshift && !light.wanted) return;
