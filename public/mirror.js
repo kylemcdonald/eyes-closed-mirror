@@ -13,6 +13,7 @@ import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.0.1/+esm';
 import { createLive } from './live.js';
 import { Progress, TIMES, PAUSE, course, countDownloads } from './progress.js';
 import { NoseEdge } from './nose.js';
+import { eyeFrame, LiveBrows, photoBrows } from './brows.js';
 import { LightWatch, lightOf } from './light.js';
 import { Crowd, Company, alike, apart, facing, looks, place, mark, turned } from './people.js';
 import { PhotoGuard, HAND, handShare, sharpness, HOLD } from './photo.js';
@@ -524,6 +525,10 @@ const FS_WARP = `#version 300 es
 precision highp float; in vec2 vTex; in float vW;
 uniform sampler2D uSrc; uniform vec4 uLeft, uRight, uNose, uArc, uPhotoLeft, uPhotoRight; uniform float uTurn;
 uniform vec2 uAspect;
+// Where the brows begin (brows.js), for the left and the right eye: here, in the photo, and where the eyes are in the photo
+uniform vec4 uBrowLeft, uBrowRight, uHairLeft, uHairRight, uFrameLeft, uFrameRight; uniform vec2 uSize, uLift;
+float edgeAt(vec3 c, float u) { u = clamp(u, -0.8, 0.8); return c.x + u * (c.y + u * c.z); }
+vec2 inEye(vec2 p, vec4 eye, float aspect) { p -= eye.xy; return vec2(dot(p, eye.zw), dot(p, vec2(eye.w, -eye.z)) * aspect); } // u, h
 layout(location = 0) out vec4 o;
 layout(location = 1) out float skin;
 float eyeRadiusSquared(vec4 eye, float aspect) {
@@ -546,6 +551,13 @@ void main() {
     vec4 photo = left < right ? uPhotoLeft : uPhotoRight;
     from -= photo.zw / dot(photo.zw, photo.zw) * abs(uTurn) * max(0.0, dot(vTex - photo.xy, photo.zw) - 0.62);
   }
+  // No eyebrow from the photo: above its edge, continue the skin below it.
+  vec4 eye = left < right ? uLeft : uRight, frame = left < right ? uFrameLeft : uFrameRight, hair = left < right ? uHairLeft : uHairRight;
+  vec2 at = inEye(from * uSize, frame, hair.w); float made = max(0.0, at.y - edgeAt(hair.xyz, at.x));
+  from += vec2(-frame.w, frame.z) / dot(frame.zw, frame.zw) * (made + min(0.35 * made, 0.08)) / hair.w / uSize;
+  // And the one in the camera picture stays as it is: be gone before it begins.
+  at = inEye(gl_FragCoord.xy, eye, left < right ? uAspect.y : uAspect.x); vec4 brow = left < right ? uBrowLeft : uBrowRight;
+  float edge = edgeAt(brow.xyz, at.x), free = 1.0 - smoothstep(edge - brow.w, edge, at.y);
   // Fade the edit into the live brow and cheek even where the mesh
   // compresses the outer strip to a few pixels.
   float radius2 = min(left, right);
@@ -553,9 +565,10 @@ void main() {
   // End the fade sooner on the nose-facing side of each inner corner.
   float medial = left < right ? dot(uLeft.xy - gl_FragCoord.xy, uLeft.zw)
                              : dot(gl_FragCoord.xy - uRight.xy, uRight.zw);
-  feather = min(feather, 1.0 - smoothstep(0.48, 0.76, medial));
+  feather = min(min(feather, free), 1.0 - smoothstep(0.48, 0.76, medial));
   o = vec4(texture(uSrc, from).rgb, visible > 0.0 ? 0.5 + 0.5 * feather * visible : 0.0);
-  skin = visible * smoothstep(0.8, 1.2, radius2);
+  // Brightness and color are compared on skin only, and less where the photo's was made up.
+  skin = visible * smoothstep(0.8, 1.2, radius2) * (1.0 - smoothstep(edge - 0.08, edge - 0.02, at.y + (left < right ? uLift.y : uLift.x))) * (1.0 - 0.9 * smoothstep(0.0, 0.1, made));
 }`;
 // Separable normalized convolution. Both images use exactly the same
 // weights and hand mask. Write them together to share those texture reads.
@@ -768,17 +781,13 @@ const VIEWS = ['final', 'warp', 'mask', 'feather', 'mesh', 'occlusion'];
 const SHADER_VIEW = { final: 0, warp: 1, mask: 2, feather: 3, mesh: 0, occlusion: 4 };
 // Reuse the rendered corners so the colour correction stays registered
 // with the actual lid through a blink, a roll, or a change of tracker.
-function updateHoles(pts) {
-  EYE_BANDS.forEach(([a, b], side) => {
-    const x = pts[2 * a] * W, y = pts[2 * a + 1] * H;
-    const dx = pts[2 * b] * W - x, dy = pts[2 * b + 1] * H - y;
-    const sign = side ? -1 : 1, scale = sign / Math.max(1, dx * dx + dy * dy);
+function updateHoles(pts, brows) {
+  EYE_BANDS.forEach((_, side) => {
     // A head turn foreshortens the corner span but leaves the vertical
     // aperture largely intact. Use the 3D span for the vertical feather.
-    const span = Math.max(1, Math.hypot(dx, dy));
-    eyeAspect[side] = Math.max(0.35, span / Math.hypot(span, depth.eyeZ[side]));
-    // Move a little towards the brow to include the upper lid crease.
-    holeData[side].set([x + dx / 2 + 0.05 * dy * sign, y + dy / 2 - 0.05 * dx * sign, dx * scale, dy * scale]);
+    // The middle is a little towards the brow to include the upper lid crease.
+    const eye = eyeFrame(pts, side, W, H, depth.eyeZ[side], holeData[side]);
+    eyeAspect[side] = eye.aspect; depth.brows.at(pts, side, W, H, eye, brows[side]);
   });
 }
 
@@ -817,8 +826,10 @@ function drawLids(photo, livePts, active) {
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, photo.tri, gl.DYNAMIC_DRAW); loaded = photo;
     }
     bindTex(0, photo.tex, P.warp, 'uSrc');
-    updateHoles(livePts);
+    updateHoles(livePts, photo.brows);
     gl.uniform2fv(P.warp.u.uAspect, eyeAspect);
+    gl.uniform4fv(P.warp.u.uBrowRight, depth.brows.edge[0]); gl.uniform4fv(P.warp.u.uBrowLeft, depth.brows.edge[1]); gl.uniform2fv(P.warp.u.uSize, photo.size); gl.uniform2fv(P.warp.u.uLift, depth.brows.lift);
+    photo.brows.forEach((v, side) => { const n = side ? 'Left' : 'Right'; gl.uniform4f(P.warp.u['uHair' + n], ...v.edge, v.aspect); gl.uniform4fv(P.warp.u['uFrame' + n], v.frame); });
     gl.uniform4fv(P.warp.u.uNose, depth.across); gl.uniform4fv(P.warp.u.uArc, depth.along);
     gl.uniform1f(P.warp.u.uTurn, depth.off ? 0 : depth.turn);
     gl.uniform4fv(P.warp.u.uRight, holeData[0]); gl.uniform4fv(P.warp.u.uLeft, holeData[1]);
@@ -1066,13 +1077,17 @@ function trackLive(lm, t) {
     livePts[i * 2 + 1] = filters[i][1].filter(ghX[i * 2 + 1], t) / H;
   }
   updateDepth(t);
+  if (lm) depth.brows.lids(lm, W, H);
+  const v = tracker.pyr, g = v?.levels[0], [c0, c1] = EYE_BANDS[0], d = 0.04 * Math.hypot((livePts[2 * c0] - livePts[2 * c1]) * W, (livePts[2 * c0 + 1] - livePts[2 * c1 + 1]) * H);
+  const at = (x, y) => { const i = Math.floor((x / W - occ.rect[0]) / occ.rect[2] * OCC_N), j = Math.floor((y / H - occ.rect[1]) / occ.rect[3] * OCC_N); return i >= 0 && j >= 0 && i < OCC_N && j < OCC_N && occ.buf[j * OCC_N + i] > 100; };
+  depth.brows.look(g && lids ? { data: g.data, w: g.w, h: g.h, x0: v.x0, y0: v.y0, covered: occ.on && occ.frac > 0 ? (x, y) => at(x - d, y) || at(x + d, y) || at(x, y - d) || at(x, y + d) : null } : null, lm, livePts, W, H, depth.eyeZ, t);
   return livePts;
 }
 
 // The fitted eye band already includes the ridge. Use its filtered position
 // so the silhouette stays registered through detector dropouts and hand motion.
 // Estimate bridge width and head turn from the same 3D pose as the eyes.
-let depth = { off: params.get('selfocc') === '0', turn: 0, bridge: new Float32Array(4), across: new Float32Array(4), along: new Float32Array(4), eyeZ: new Float32Array(2), tri: null };
+let depth = { off: params.get('selfocc') === '0', turn: 0, bridge: new Float32Array(4), across: new Float32Array(4), along: new Float32Array(4), eyeZ: new Float32Array(2), brows: new LiveBrows(), tri: null };
 if (debugOn) faceTriangles().then((t) => { depth.tri = t; }, (e) => console.warn('face mesh unavailable', e));
 const NO_NORMAL = [0, 0];
 let nose = new NoseEdge();
@@ -1128,7 +1143,7 @@ function findNose(dz, unit, t, clear) {
 }
 const resetFilters = () => {
   filters.forEach((f) => { f[0].x = null; f[1].x = null; });
-  lastPts = null; depth.time = depth.anchor = undefined; nose.reset();
+  lastPts = null; depth.time = depth.anchor = undefined; depth.brows.reset(); nose.reset();
   for (const eye of eyeTemplates) eye.reset();
   tracker.reset();
 };
@@ -1436,8 +1451,9 @@ async function applyEdit(blob, photo, t0, apiMs, model = settings.model, ticket,
     const [x, y] = srcPts[a], dx = srcPts[b][0] - x, dy = srcPts[b][1] - y, k = 1 / Math.max(1e-9, dx * dx + dy * dy);
     return new Float32Array([x + dx / 2, y + dy / 2, dx * k, dy * k]);
   });
+  const brows = photoBrows(bmp, bmp.width, bmp.height, srcPts.flat(), [[33, 133], [263, 362]].map(([a, b]) => (genLm ? (genLm[a].z - genLm[b].z) * bmp.width : 0)));
   if (lids && state.wasMakeshift) lids.light = null;
-  setLids({ tex, pts: new Float32Array(srcPts.flat()), tri: new Uint16Array(new Delaunator(srcPts.flat()).triangles), eyes, normal, light: photo.light });
+  setLids({ brows, size: [bmp.width, bmp.height], tex, pts: new Float32Array(srcPts.flat()), tri: new Uint16Array(new Delaunator(srcPts.flat()).triangles), eyes, normal, light: photo.light });
   if (photo.light) light.took(photo.light, performance.now());
 
   const total = Math.round(performance.now() - t0);
@@ -1930,7 +1946,7 @@ function secondPerson() {
   Object.defineProperty(s, 'revealed', { get: () => first.revealed, set: (v) => { first.revealed = v; } }); const first = state;
   people[0] = mine();
   people[1] = { holeData: [f(4), f(4)], lids: null, fading: null, earlier: [], warpCount: 0, occTex: tex, occ: mask, eyeTemplates: templates, filters: STABLE.map(() => [new OneEuro(), new OneEuro()]), livePts: f(n), projected: f(n), projectedBefore: f(n),
-    ref3d: { xy: f(REF.length * 2), z: f(REF.length) }, tracker: t, ghX: f(n), ghV: f(n), depth: { ...depth, turn: 0, bridge: f(4), across: f(4), along: f(4), eyeZ: f(2) }, nose: new NoseEdge(), state: s, kept: { canvas: document.createElement('canvas'), result: null },
+    ref3d: { xy: f(REF.length * 2), z: f(REF.length) }, tracker: t, ghX: f(n), ghV: f(n), depth: { ...depth, turn: 0, bridge: f(4), across: f(4), along: f(4), eyeZ: f(2), brows: new LiveBrows() }, nose: new NoseEdge(), state: s, kept: { canvas: document.createElement('canvas'), result: null },
     guard: new PhotoGuard(keepFrame), light: new LightWatch(), hands: { left: 1500, seen: 0 }, lastResult: null, lastPts: null };
 }
 let pairReady = 0, crowded = [{}, {}], host = 0; // host: who was here first

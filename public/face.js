@@ -72,6 +72,7 @@ export const CORE = [...R.corners, ...R.ring2lower, ...R.ring3, ...R.browLower,
   ...L.corners, ...L.ring2lower, ...L.ring3, ...L.browLower, 168, 6];
 export const OUTER = [...R.browUpper, ...R.ring4, ...L.browUpper, ...L.ring4, 9, 197, 139, 368];
 export const STABLE = [...CORE, ...OUTER];
+export const BROWS = [R.browLower, L.browLower];
 export const EYE_BANDS = [R, L].map(({ corners, ring2lower, ring3 }) =>
   [...corners, ...ring2lower, ...ring3].map(i => STABLE.indexOf(i)));
 export const WEIGHTS = STABLE.map((_, i) => (i < CORE.length ? 1 : 0));

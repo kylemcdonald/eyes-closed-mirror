@@ -100,6 +100,22 @@ that after a few reloads. So its limit is 128 MB, and if it still fails, three m
 mirror never opens with the plain video: the feed stays frosted and says "please reload the page" while the attempts go on.
 The log has the reason (`eyelids-failed`: memory, download, wrong answer, runtime). `bench/failures.mjs` makes it fail.
 
+### Eyebrows
+
+Brows move, the lids of the photo must not take a piece of them along. The mesh only roughly knows where the hair begins: with raised or
+drawn-together brows it is off by up to a quarter of the eye's width. So `public/brows.js` looks for it, in the photo once and in the camera picture in
+every frame: from the darkest place near the mesh's brow down to where the skin is as light as on the lid, in 15 columns, and one curve through them.
+
+- Above this edge nothing of the photo is used. The skin just below it continues instead, and doesn't count when brightness and color are compared.
+- In the camera picture the lids fade out before the real brow begins, and at most 0.12 of the eye's width beyond the photo's edge: there the camera
+  shows better skin. The open eye stays covered in any case, even if the brow hangs down to it.
+- Where a hand is in front, the edge moves along with the mesh.
+
+`bench/brows.py OUT FACE.jpg ...` moves the brows of test faces up, down and together, `bench/brows.mjs OUT` lets them do that in front of the page (or takes
+the photo that way and relaxes them) and counts dark strips above the lids that the camera doesn't have, and how much of the real brow is covered. Eight synthetic people
+pass all 48 moves, but did before as well: in moved pictures the mesh follows the hair too closely. On real recordings, where the skin folds as well, the strips went from 3.3-9.9% of the eye's width squared to 0.2-2.4%, most of that creases of the lid. What is
+left: a photo taken with a hard frown in dim light is a little too dark at the inner corner once the brows are up (4.7-5.8, was 10). It takes 0.25 ms per frame on a desktop.
+
 ### When the light changes
 
 The composite matches the lids to the brightness and color of the skin around them. What it can't do is move the shading: somebody
@@ -477,5 +493,6 @@ images, face coordinates, free-form exception messages or persistent browser ide
 - `public/gpu.js`: the same two models on WebGPU
 - `public/photo.js`: which frame becomes the photo; `public/light.js`: when the light has changed so much that it takes another one
 - `public/people.js`: who is who, with two people
+- `public/brows.js`, `public/nose.js`: where the lids end at the eyebrows, and behind the nose
 - `public/eyelids.js`, `public/eyelids-worker.js`: the network that closes the eyes, on WebGPU or beside the page on the CPU
 - `bench/`: latency benchmark + results, synthetic test faces, hand cutouts, occlusion comparison page, phone profiler
