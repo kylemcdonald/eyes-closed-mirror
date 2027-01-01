@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Crowd, Company, alike, eyesOf } from '../public/people.js';
+import { Crowd, Company, alike, eyesOf, tooLarge } from '../public/people.js';
 
 const W = 1000, H = 600, A = Float32Array.from([1, 0, 0]), B = Float32Array.from([0, 1, 0]), C = Float32Array.from([0, 0, 1]);
 // a face at x, y with the eyes d apart; `who`: what it looks like
@@ -83,7 +83,7 @@ function visit(faces, ms, until, c = new Company(), { t = 0, twice = 1.5, find =
 
 test('with one person the mirror stays the one for one, and looking around takes next to no time', () => {
   for (const [ms, find] of [[12, 3], [25, 12], [29, 40]]) {
-    const r = visit(() => 1, () => ms, 60000, undefined, { find }); assert.deepEqual(r.began, []); assert.ok(r.spent / 60000 < 0.021, `${ms}: ${r.spent}`); assert.ok(r.looks > 25);
+    const r = visit(() => 1, () => ms, 60000, undefined, { find }); assert.deepEqual(r.began, []); assert.ok(r.spent / 60000 < 0.045, `${ms}: ${r.spent}`); assert.ok(r.looks > 25);
   }
 });
 
@@ -93,7 +93,7 @@ test('somebody else comes: the mirror is for two within half a second, and for o
 });
 
 test('a device that needs too long for two never tries', () => {
-  const r = visit(() => 2, () => 35, 60000); assert.deepEqual(r.began, []);
+  const r = visit(() => 2, () => 42, 60000); assert.deepEqual(r.began, []);
 });
 
 test('a device that gets too slow with two goes back to one, and waits longer every time before it tries again', () => {
@@ -148,4 +148,16 @@ test('somebody who looks like the first person takes their place while the mirro
   const d = new Crowd(); d.begin(0, { lm: face(A, 500), known: A, now: A, suspect: true }, W, H, 0); let n = 0;
   for (let t = 0; t < 1500; t += 33) n += d.look([face(A, 500), null], null, (lm) => lm.who, W, H, t).filter((r) => r.doubt).length;
   assert.equal(n, 0);
+});
+
+test('a face that is partly outside the picture because it is so close: nobody can tell whose it is', () => {
+  const face = (k, y = 0.5) => { const lm = Array.from({ length: 478 }, () => ({ x: 0.5, y, z: 0 })); lm[33] = { x: 0.5 - k / 2, y, z: 0 }; lm[263] = { x: 0.5 + k / 2, y, z: 0 }; lm[152] = { x: 0.5, y: y + 0.9 * k, z: 0 }; return lm; };
+  assert.equal(tooLarge(face(0.25), 720, 1280), false); assert.equal(tooLarge(face(0.25, 0.9), 720, 1280), false); // small, at the edge: as before
+  assert.equal(tooLarge(face(0.5), 720, 1280), false); assert.equal(tooLarge(face(0.5, 0.7), 720, 1280), true);
+});
+
+test('a device that was fast enough for two a moment ago still is, also if it is a little slower just now', () => {
+  const c = new Company(); let t = 0; const go = (ms, n, faces) => { for (let i = 0; i < n; i++, t += 40) { c.frame(ms, t, false); if (c.two) { if (c.there(faces, t)) c.alone(t); } else if (c.due(t)) c.looked(c.wanted(t) && faces > 1 ? 1 : 0, t, 4); } };
+  go(25, 50, 1); go(50, 100, 2); assert.equal(c.two, true); go(50, 100, 1); assert.equal(c.two, false); go(40, 60, 1); assert.equal(c.room, true); go(40, 30, 2); assert.equal(c.two, true);
+  const d = new Company(); for (let i = 0; i < 50; i++) d.frame(40, 40 * i, false); assert.equal(d.room, false);
 });

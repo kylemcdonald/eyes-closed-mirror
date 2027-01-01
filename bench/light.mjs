@@ -16,14 +16,14 @@ async function one({ name, light }) {
   try {
     await p.waitForFunction(() => globalThis.__ecm?.state.revealed && __ecm.gpu?.trusted, null, { timeout: 60000 }); await p.waitForTimeout(3500);
     Object.assign(row, await p.evaluate(async () => {
-      const e = __ecm, wait = (ms) => new Promise((r) => setTimeout(r, ms)), log = []; let first = e.lids, before = first, last = performance.now(), gap = 0, on = true;
-      (function tick() { const now = performance.now(); gap = Math.max(gap, now - last); last = now; if (e.lids !== before) { log.push(Math.round(now - from)); before = e.lids; } if (on) requestAnimationFrame(tick); })();
-      var from = performance.now(); await wait(2500); const calm = log.length, calmGap = gap; gap = 0;
+      const e = __ecm, wait = (ms) => new Promise((r) => setTimeout(r, ms)), log = []; let first = e.lids, before = first, last = performance.now(), gap = 0, on = true, open = 0;
+      (function tick() { const now = performance.now(); gap = Math.max(gap, now - last); if (e.state.amount * e.state.sure < 0.5) open += now - last; last = now; if (e.lids && e.lids !== before) { log.push(Math.round(now - from)); before = e.lids; } if (on) requestAnimationFrame(tick); })();
+      var from = performance.now(); await wait(2500); const calm = log.length, calmGap = gap; gap = open = 0;
       from = performance.now(); e.demoLight.at = from; log.length = 0;
       await wait(1000 * 0.6); const old = document.querySelector('#out').toDataURL('image/jpeg', 0.95), score = []; for (let i = 0; i < 27; i++) { await wait(200); score.push(e.light.score); }
-      const changes = [...log], now = document.querySelector('#out').toDataURL('image/jpeg', 0.95), moved = gap; const second = e.lids;
+      const changes = [...log], now = document.querySelector('#out').toDataURL('image/jpeg', 0.95), moved = gap, openFor = Math.round(open), alarms = e.company?.alarms.slice(); const second = e.lids;
       from = performance.now(); e.demoLight.back = from; log.length = 0; await wait(5000); on = false;
-      return { calm, changes, score: score[6], after: score.at(-1), gap: Math.round(moved), calmGap: Math.round(calmGap), back: [...log], same: e.lids === first && second !== first, pics: [old, now], fps: Math.round(e.speed.fps) };
+      return { calm, changes, openFor, alarms, score: score[6], after: score.at(-1), gap: Math.round(moved), calmGap: Math.round(calmGap), back: [...log], same: e.lids === first && second !== first, pics: [old, now], fps: Math.round(e.speed.fps) };
     }));
   } catch (e) { row.error = e.message.slice(0, 90); }
   await b.close(); if (save && row.pics) row.pics.forEach((v, i) => fs.writeFileSync(`${save}/${name}-${light}-${i}.jpg`, Buffer.from(v.split(',')[1], 'base64'))); delete row.pics; rows.push(row);
@@ -32,7 +32,7 @@ await Promise.all(Array.from({ length: +opt('parallel', 3) }, async () => { whil
 const med = (v) => v.slice().sort((a, b) => a - b)[v.length >> 1];
 for (const light of lights) {
   const v = rows.filter((r) => r.light === light && !r.error), hit = v.filter((r) => r.changes.length);
-  console.log(`${light.padEnd(9)} new photo for ${hit.length} of ${v.length}${hit.length ? ` after ${med(hit.map((r) => r.changes[0]))} ms, more than one: ${hit.filter((r) => r.changes.length > 1).length}` : ''} | score ${v.map((r) => r.score.toFixed(1)).join(' ')} | afterwards ${med(v.map((r) => r.after)).toFixed(1)} | the old one back when the light is: ${v.filter((r) => r.same).length}${v.some((r) => r.same) ? ` after ${med(v.filter((r) => r.same).map((r) => r.back[0]))} ms` : ''} | before the change ${v.reduce((a, r) => a + r.calm, 0)} | longest still ${med(v.map((r) => r.gap))} ms (calm ${med(v.map((r) => r.calmGap))})`);
+  console.log(`${light.padEnd(9)} new photo for ${hit.length} of ${v.length}${hit.length ? ` after ${med(hit.map((r) => r.changes[0]))} ms, more than one: ${hit.filter((r) => r.changes.length > 1).length}` : ''} | score ${v.map((r) => r.score.toFixed(1)).join(' ')} | afterwards ${med(v.map((r) => r.after)).toFixed(1)} | the old one back when the light is: ${v.filter((r) => r.same).length}${v.some((r) => r.same) ? ` after ${med(v.filter((r) => r.same).map((r) => r.back[0]))} ms` : ''} | before the change ${v.reduce((a, r) => a + r.calm, 0)} | own eyes open for ${v.map((r) => r.openFor).join(' ')} ms | longest still ${med(v.map((r) => r.gap))} ms (calm ${med(v.map((r) => r.calmGap))})`);
 }
 for (const r of rows.filter((r) => r.error)) console.log('failed', r.name, r.light, r.error);
 if (opt('json')) fs.writeFileSync(opt('json'), JSON.stringify(rows));

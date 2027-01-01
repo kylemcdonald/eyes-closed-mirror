@@ -61,7 +61,7 @@ If the browser hasn't already granted camera access, the about card is shown fir
 visitor presses **BEGIN** (the tracker downloads meanwhile). Otherwise the mirror opens directly.
 
 The face tracker starts as the page loads. The photo then waits for the camera's exposure to settle and for a good moment
-(`public/photo.js`). All of this has to last 250 ms, 700 ms for a photo after the first one:
+(`public/photo.js`). All of this has to last 250 ms, 700 ms for a photo that only replaces another one:
 
 | What | Limit | Hint |
 | --- | --- | --- |
@@ -137,19 +137,23 @@ for 0.1 s at most, 0.18 s before the work was cut up. One look at the light take
 ### Two people
 
 When a second person comes, the mirror closes the eyes of both, if the device has the time for it. `Company` in `public/people.js`
-decides that. With one person the page runs the same code as before and only looks around after a picture is on the screen, up to four
-times a second and for no more than 1% of the time: MediaPipe's small face detector, on the CPU, takes 2 to 4 ms. Two people take 1.1 to
-1.6 times as long as one, so a device that needs more than about 29 ms for one never tries. If two turn out to take more than 62 ms for 2 s,
+decides that. With one person the page runs the same code as before and only looks around after a picture is on the screen, up to five
+times a second and for no more than 3% of the time, 10% in the first 10 s and in the 30 s after somebody has left: MediaPipe's small face
+detector, on the CPU, takes 2 to 4 ms. Two people take 1.1 to 1.6 times as long as one on computers and about twice as long on an iPhone, so a
+device that needs more than about 34 ms for one doesn't try, unless it was fast enough for two a moment ago. If two turn out to take more than 62 ms for 2 s,
 the eyes of the second one fade out, the first one keeps theirs, and the next attempt is 30 s later, then 2 min. After 3 s alone the
 mirror is for one again. `?people=1` turns all of this off, `?people=2` is always for two, however slow.
 
 Each of the two has their own photo, tracking and mesh, and `Crowd` decides who is who: by where they were, how large they are, and how light and dark is
 spread over the face. Somebody else's eyes would be the worst mistake, so when it is not clear, for example while two faces cross, a
 person has their own open eyes for a moment. Whoever is in front is drawn last, and nothing of the other one is painted on their face.
-Whoever leaves gets a new photo when they come back. A third person keeps their eyes open until there is room.
+Whoever leaves and comes back within a minute gets their own closed eyes again at once, if two pictures in a row are more like them than any two
+of 4,095 pairs of different synthetic people are, and a new photo replaces them about a second later in any case. In the meantime the page keeps the lids
+and the comparison values in its memory, nowhere else. With another expression or in other light that is often not so; then they wait for a new photo
+like everybody else, a little more than a second. A third person keeps their eyes open until there is room.
 
 The same comparison of faces helps with one person: if somebody else steps into the place of the first one without a gap, they no longer keep
-the eyes of the one before. It only counts for a face that looks the same way as in the photo, without a hand in front of it, and it is stricter after the
+the eyes of the one before. It only counts for a face that is all in the picture and looks the same way as in the photo, without a hand in front of it, and it is stricter after the
 face has jumped or was gone for half a second. If there is a doubt then, a new photo is faded in over the eyes that are there: that is so for 97% of 4,095 pairs
 of synthetic people (89% of the 66 pairs of light-haired people), and nobody notices when it was the same person after all.
 
@@ -157,7 +161,9 @@ of synthetic people (89% of the 66 pairs of light-haired people), and nobody not
 which somebody has the wrong eyes: none in most scenes. When two people swap places from one frame to the next, or somebody walks in right in front of
 the first one, it can take up to 0.5 s. When one takes the place of the other without a gap, nothing was wrong in 13 of 18 runs, and in the others
 it took up to 1.9 s.
-A second person has closed eyes about 2 s after they arrive, and about 0.4 s after crossing behind somebody. Somebody who looks out from behind
+`bench/soon.mjs` measures how long everybody waits, on a computer slowed down to the speed of a phone (20 pictures per second with two people): two who
+are there from the start get their closed eyes 1.1 to 1.4 s apart, somebody who joins later has them after about 1.6 s, and somebody who comes back, after 2 or 6 s,
+after 0.3 to 0.5 s. Before, all of this took 2 to 3 s on a computer that is a little faster, and 5 s and more, or never ended, at this speed. After crossing behind somebody it takes about 0.4 s. Somebody who looks out from behind
 the other with one eye keeps it open.
 
 ### Every frame
@@ -217,6 +223,11 @@ decide how much of the lid should be visible through gaps between fingers.
   reliable lock (adjust with `&hold=` in milliseconds). While hands are
   still visible the tracker keeps matching the clean reference through
   the grace period, even if the overlay has faded out.
+- A face right in front of the camera is lost by the detector while it is still in the picture, often with the eyes or the chin outside. Flow then takes
+  whatever it can hold on to on the visible part of the face, in a smaller picture the larger the face is, and moves the head with it: sideways, in size, in
+  tilt, and in space when it turns, from the last picture in which that worked, up to four pictures back. The landmark model is asked again where flow has the face. With an eye outside the picture it squeezes the whole face into
+  the visible part, so a result that disagrees with flow about the eyes doesn't count. If there is nothing to hold on to, the closed eyes fade out
+  within 0.1 s instead of standing still. `bench/near.mjs` brings a test face closer until it is lost, moves it and takes it back.
 - A hand that hides the whole face can take the pose along, and in dim light the detector and the
   landmark model often miss a dark face that is still half covered. While no landmarks are found, the tracker therefore also compares
   the clean reference where the head was last seen, and around there, one place per frame (`&search=0` turns it off).

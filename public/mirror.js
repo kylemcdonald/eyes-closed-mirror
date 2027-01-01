@@ -15,7 +15,7 @@ import { Progress, TIMES, PAUSE, course, countDownloads } from './progress.js';
 import { NoseEdge } from './nose.js';
 import { eyeFrame, LiveBrows, photoBrows } from './brows.js';
 import { LightWatch, lightOf } from './light.js';
-import { Crowd, Company, alike, apart, facing, looks, place, mark, turned } from './people.js';
+import { Crowd, Company, alike, apart, facing, looks, place, mark, tooLarge, turned } from './people.js';
 import { PhotoGuard, HAND, handShare, sharpness, HOLD } from './photo.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
@@ -254,7 +254,7 @@ async function refreshCameraList() {
 // Returns true when a new frame was snapshotted into frameSource.
 let lastVideoTime = -1;
 function grabFrame(t) {
-  if (demo) { newVideoFrame = false; if (demoPair) demoPair.draw(frameCtx, t, W, H); else drawDemo(t); exposure.observe(); return true; }
+  if (demo) { if (!bench && params.has('fps') && t - demoAt < 1000 / BENCH_FPS - 3) return false; demoAt = t; newVideoFrame = false; if (demoPair) demoPair.draw(frameCtx, t, W, H); else drawDemo(t); exposure.observe(); return true; }
   // phones rotate: the stream switches between landscape and portrait sizes
   if (video.videoWidth && (video.videoWidth !== W || video.videoHeight !== H)) {
     W = video.videoWidth; H = video.videoHeight;
@@ -476,7 +476,7 @@ function drawDemoLight(c, t) {
   if (k > 0) { c.globalAlpha = k; c.drawImage(demoLight.img, 0, 0, demoImg.width, demoImg.height); c.globalAlpha = 1; }
 }
 // &demo=A&demo2=B&scene=cross: two test people at once (bench/pair.js, only on the development server)
-let demoPair = null;
+let demoPair = null, demoAt = 0;
 let noiseTiles = null;
 function drawDemo(t) {
   const c = frameCtx, T = demoTransform(t);
@@ -718,7 +718,30 @@ let lids = null;
 let fading = null; // the one it replaces, as long as that takes: { from, since, k }
 const FADE = 350;  // ms
 let earlier = []; // photos of the same visitor in other light: whoever turns back to the window gets the old one back
-function forget(photo) { if (photo) gl.deleteTexture(photo.tex); }
+function forget(photo) { if (photo && !photo.saved) gl.deleteTexture(photo.tex); }
+// Whoever leaves and comes back gets their own closed eyes again at once, without a new photo. Like everything about a face this is only kept in
+// this page, and for a minute.
+let album = []; // { photo, light, looks, looked, at }
+// `same`: none of 4,095 pairs of different people is this much alike. The same person is when they look the same way as before, with the same expression; otherwise
+// they wait for a new photo like everybody else. `lead`: more than anybody else here
+const ALBUM = { people: 3, ms: 60000, same: 0.95, lead: 0.1 };
+function drop(a) { a.photo.saved = false; forget(a.photo); return false; }
+function putAway() { // the closed eyes of whoever was here
+  if (!PAIRS || state.phase !== 'ready' || state.makeshift || !lids?.light || !state.looks) return;
+  album = album.filter((a) => alike(a.looks, state.looks) < ALBUM.same || drop(a)); while (album.length >= ALBUM.people) drop(album.shift());
+  album.push({ photo: lids, light: lids.light, looks: state.looks, looked: state.looked, at: performance.now() }); lids.saved = true; lids = null; warpCount = 0;
+}
+// Is this somebody who was here a moment ago? Two pictures in a row have to say so.
+function recall(lm, t) {
+  album = album.filter((a) => t - a.at < ALBUM.ms || drop(a)); if (!album.length || t < state.askAt) return false;
+  state.askAt = t + 50; const way = facing(lm, W, H), now = looks(frameSource, lm, W, H), other = two && crowd.slots[1 - me].looks;
+  const like = album.map((a) => (turned(way, a.looked) < 0.5 ? alike(now, a.looks) : 0)), v = Math.max(...like), a = album[like.indexOf(v)], next = Math.max(0, ...like.filter((_, i) => album[i] !== a), other ? alike(now, other) : 0);
+  const sure = v >= ALBUM.same && v > next + ALBUM.lead, twice = sure && state.guess === a; state.guess = sure ? a : null; if (!twice) return false;
+  album.splice(album.indexOf(a), 1); a.photo.saved = false; a.photo.light = a.light; setLids(a.photo); light.back(a.light, t); state.guess = null; guard.reset();
+  Object.assign(state, { phase: 'ready', target: 1, message: '', looks: a.looks, looked: a.looked, makeshift: true, hurry: true }); // a new photo replaces it, in case it is somebody else after all
+  if (two) crowd.met(me, a.looks);
+  return true;
+}
 function setLids(photo) {
   if (earlier.includes(photo)) earlier.splice(earlier.indexOf(photo), 1);
   if (fading) { retire(fading.from); fading = null; }
@@ -1189,6 +1212,7 @@ let state = {
   occludedAt: -1e9, // last time a hand covered the eye band
   closeAt: -1e9, // last time the face was right in front of the camera
   help: '', // what a visitor can do when closing the eyes keeps failing
+  askAt: 0, guess: null, // recall()
   takes: 0, best: null, // photos taken because an eye stayed open, and the best one so far
 };
 
@@ -1504,6 +1528,7 @@ function reset(reason) {
   nextCapture = reason === 'face-return' ? reason : 'reset';
   trace?.note('reset', { cause: nextCapture });
   if (state.phase === 'generating' || state.phase === 'ready') bar.step('face');
+  if (reason === 'face-return') putAway();
   state.genId++; state.target = 0; state.phase = 'idle'; guard.reset(); state.takes = 0; state.best = null; state.makeshift = state.unchecked = state.hurry = false; resetFilters();
   light.reset(); while (earlier.length) forget(earlier.pop());
   for (const old of [lids, fading?.from]) if (old) old.light = null;
@@ -1603,10 +1628,12 @@ function considerPhoto(result, t) {
     }
   }
   if (again && !state.makeshift && !light.wanted) return;
+  if (!again && !(hand > HAND) && recall(lm, t)) return;
   if (!again) state.phase = 'watching';
   kept.now = result; state.hand = hand;
   const { hint, take } = guard.look({ lm, w: W, h: H, viewW: canvas.clientWidth || W, viewH: canvas.clientHeight || H, pose: faceMetrics(lm), t,
-    sharp: () => sharpness(frameSource, lm, W, H), hold: first || light.wanted || state.hurry ? HOLD.first : HOLD.later, hand, must: again,
+    sharp: () => sharpness(frameSource, lm, W, H), hand, must: again,
+    hold: !again || light.wanted || state.hurry ? HOLD.first : HOLD.later, // somebody without closed eyes is waiting for them
     blocked: !first && !again && blink >= 0.45 ? 'eyes open please' : '' });
   if (!exposure.settled && !exposure.run) guard.best = null; // the light in this frame is still changing
   state.message = hint || 'hold still';
@@ -1932,7 +1959,7 @@ async function see(t) {
 // controls immediately.
 const displayed = {};
 function advance(t, dt) {
-  state.amount += Math.sign(state.target - state.amount) * Math.min(Math.abs(state.target - state.amount), dt / 0.8);
+  state.amount += Math.sign(state.target - state.amount) * Math.min(Math.abs(state.target - state.amount), dt / (state.target > state.amount ? 0.4 : 0.8));
   state.sure = Math.max(0, Math.min(1, state.sure + (state.unsure ? -dt / 0.2 : dt / 0.3)));
   if (state.amount === 0 && state.target === 0 && state.phase === 'idle') warpCount = 0;
   if (fading) {
@@ -1981,7 +2008,7 @@ function secondPerson() {
   const f = (n) => new Float32Array(n), n = STABLE.length * 2, templates = [new EyeTemplate(), new EyeTemplate()], t = new FusedTracker(TRACK.length, STABLE.length, REF.length); t.eyes = templates;
   const tex = texture(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, OCC_N, OCC_N, 0, gl.RED, gl.UNSIGNED_BYTE, null);
   const mask = Object.assign(Object.create(shared), { on: false, rect: f(4), frac: 0, ms: 0, last: 0, layers: {}, buf: new Uint8Array(OCC_N * OCC_N), mask: new Uint8Array(OCC_N * OCC_N) });
-  const s = { ...state, phase: 'idle', amount: 0, target: 0, genId: 0, last: null, thumb: null, looks: null, best: null, takes: 0, failures: 0, retryAt: 0, makeshift: false, wasMakeshift: false, unchecked: false, unsure: false, occludedAt: -1e9, closeAt: -1e9, lastSeen: -1e9, lockedAt: -1e9 };
+  const s = { ...state, phase: 'idle', amount: 0, target: 0, genId: 0, last: null, thumb: null, looks: null, best: null, takes: 0, failures: 0, retryAt: 0, makeshift: false, wasMakeshift: false, unchecked: false, unsure: false, occludedAt: -1e9, closeAt: -1e9, askAt: 0, guess: null, lastSeen: -1e9, lockedAt: -1e9 };
   Object.defineProperty(s, 'revealed', { get: () => first.revealed, set: (v) => { first.revealed = v; } }); const first = state;
   people[0] = mine();
   people[1] = { holeData: [f(4), f(4)], lids: null, fading: null, earlier: [], warpCount: 0, occTex: tex, occ: mask, eyeTemplates: templates, filters: STABLE.map(() => [new OneEuro(), new OneEuro()]), livePts: f(n), projected: f(n), projectedBefore: f(n),
@@ -2014,10 +2041,10 @@ async function lookAround(t, ms) {
     if (best) other = best.score > 2 ? 2 : 1;
   }
   let odd = 0;
-  // Only a face without a hand in front of it, that looks the same way as in the photo, can be compared with it
+  // Only a face without a hand in front of it, that is all in the picture and looks the same way as in the photo, can be compared with it
   if (occ.on && occ.frac > 0.01) state.handAt = t;
   if (state.looks && lastResult.faceLandmarks[0] === lm && !(t - state.handAt < 500)) {
-    company.turn = turned(facing(lm, W, H), state.looked);
+    company.turn = tracker.nearby() || tooLarge(lm, W, H) ? 9 : turned(facing(lm, W, H), state.looked);
     if (company.turn < 0.35) {
       const now = looks(frameSource, lm, W, H), like = alike(now, state.looks); odd = company.stranger(like, t);
       if (!other && company.learns(like)) state.looks = state.looks.map((v, i) => 0.9 * v + 0.1 * now[i]); // keep up with how this person looks
@@ -2057,11 +2084,12 @@ function waitForOther() {
 async function seeBoth(t) {
   if (!people.length) secondPerson();
   const t0 = performance.now(), both = [0, 1];
-  let faces = [null, null], found = null; const scores = new Map();
+  let faces = [null, null], found = null, back = []; const scores = new Map();
   if (gpu?.trusted) { // as in findFace(): where somebody's face was, or where flow has it, unless the other one is near
     const S = crowd.slots, from = S.map(({ lm, behind, place: p }, k) => { use(k); const o = S[1 - k]; return lm ?? (p && !behind && !(o.lm && apart(p, o.place) < 2) && tracker.pts && tracker.rigid && tracker.rigidOk ? whereItIs() : null); });
     faces = await Promise.all(from.map((lm, k) => (lm ? gpu.face(frameSource, lm, k, crowd.before(k)) : null)));
     faces = faces.map((lm, k) => { use(k); return lm && (S[k].lm ? believable(lm) : nearby(lm, tracker.adrift ? 0.2 : 0.15)) ? lm : null; }); use(0);
+    back = faces.filter((lm, k) => lm && !S[k].lm); faces = faces.map((lm, k) => (S[k].lm ? lm : null)); // somebody else may be there by now: for the crowd it is a face like any other it has found
   }
   const all = !gpu?.trusted || crowd.search(t) ? imageLM?.detect(frameSource) : null;
   if (all) {
@@ -2074,6 +2102,7 @@ async function seeBoth(t) {
       faces = crowd.slots.map(({ lm }) => { if (!lm) return null; const a = px(lm), [d, f] = [...left].map((v) => { const b = px(v); return [Math.hypot(a.x - b.x, a.y - b.y) / a.d, v]; }).sort((p, q) => p[0] - q[0])[0] ?? [9]; if (!(d < 0.7)) return null; left.delete(f); return f; });
     }
   }
+  if (back.length) found = [...back, ...(found ?? []).filter((lm) => !back.some((b) => apart(place(lm, W, H), place(b, W, H)) < 0.3))];
   crowded = crowd.look(faces, found, (lm) => looks(frameSource, lm, W, H), W, H, t);
   const masks = [null, null];
   for (const k of both) {

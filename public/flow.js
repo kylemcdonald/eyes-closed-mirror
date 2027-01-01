@@ -489,7 +489,7 @@ export class FusedTracker {
     this.badDet = 0; this.maxRms = 3.5; this.search = 4; this.place = 0; this.sure = this.trail = null; this.maxRes = 15; this.refreshRms = 2; this.refreshAngle = 0.1; this.reanchorPx = 8; this.warpKey = true;
     this.mIdx = new Int32Array(3 * n); this.mXY = new Float32Array(6 * n); this.mW = new Float32Array(3 * n); this.mT = new Uint8Array(3 * n);
     this.visible = new Int8Array(n); this.farDet = 0; this.chained = 0; this.home = null; this.source = '';
-    this.poseVel = null; this.coast = 0; this.eyeCover = 0;
+    this.poseVel = null; this.coast = 0; this.eyeCover = 0; this.anchor = null;
     this.stats = {};
   }
   reset() {
@@ -610,7 +610,7 @@ export class FusedTracker {
       if (!Number.isFinite(v) || Math.abs(v) > 4 * Math.max(W, H)) { this.reset(); return det; }
     }
     // Keep active references out of the reusable pyramid buffers.
-    const saved = this.pyr === this.key || this.pyr === this.home?.key || this.pyr === this.reference?.pyr;
+    const saved = this.pyr === this.key || this.pyr === this.home?.key || this.pyr === this.reference?.pyr || this.pyr === this.anchor?.pyr;
     this.spare = saved ? this.retired : this.pyr;
     this.retired = null;
     this.pyr = cur;
@@ -713,13 +713,26 @@ export class FusedTracker {
       return inl.length >= (k < 8 ? 4 : 8) && inl.length >= 0.55 * k &&
         hd.rms < Math.min(this.maxRms, 1 + 0.08 * inl.length);
     };
+    // follow() from the last picture in which it worked. If one or two don't fit, in a sudden movement, the one after them often does
+    // again. Going on from the one just before it would leave out how far the face has moved in the meantime, for good.
+    let lead = null; const was = this.anchor, step = this.step, start = this.coast ? null : { pyr: this.pyr, pts: this.pts.slice(), R: R0, s: s0, t: t0, step, missed: 0, adrift: this.adrift };
+    const along = () => {
+      if (was) {
+        const { pyr, pts } = this, k = was.missed + 1, times = (S, q) => S && [1 + q * (S[0] - 1), q * S[1], q * S[2], q * S[3]];
+        hd.R.set(was.R); hd.s = was.s; hd.t = was.t.slice(); Object.assign(this, { pyr: was.pyr, pts: was.pts, step: times(was.step, k) });
+        const found = this.follow(cur); Object.assign(this, { pyr, pts });
+        if (found) { this.step = times(this.step, 1 / k); lead = [(hd.t[0] - was.t[0]) / k, (hd.t[1] - was.t[1]) / k]; return true; }
+        restore(); this.step = step;
+      }
+      return this.follow(cur);
+    };
     let source = 'keyframe', ok = fitMatches(true);
     if (!ok && this.home && this.home.key !== this.key) { restore(); this.matchKey(this.home, cur); ok = fitMatches(true); source = 'first keyframe'; }
     if (ok) { this.verify(); this.chained = 0; }
     else {
       this.visible.fill(0);
       restore();
-      if (bare && this.follow(cur)) { ok = true; source = 'follow'; this.chained++; } else {
+      if (bare && along()) { ok = true; source = 'follow'; this.chained++; } else {
       // When nearly all of the face is covered, the coarsest window
       // usually contains more of the palm than the visible skin.
       const levels = covered > n / 2 ? 2 : LEVELS;
@@ -732,6 +745,9 @@ export class FusedTracker {
       if (!(source === 'follow' && ok && this.held) && !det && this.search && this.sure && this.home && this.searchFrom(cur)) { ok = true; source = 'search'; this.chained = 0; }
     }
     if (ok && source !== 'previous frame' && source !== 'follow') this.trail = null;
+    if (!bare || (ok && (source !== 'follow' || lead || !was))) this.anchor = null;
+    else { this.anchor = was ?? start; if (this.anchor && ++this.anchor.missed > 4) this.anchor = null; }
+    if (lead && !was.adrift) this.adrift = false;
     // Nothing to hold on to for several frames, and nothing in front of the face: what flow says after that can't be known to be right,
     // until the detector or the clean picture finds the face again.
     if (trustDet || (ok && (source.endsWith('keyframe') || source === 'search'))) this.adrift = false; else if (!ok && bare && this.coast >= 2) this.adrift = true;
@@ -754,7 +770,7 @@ export class FusedTracker {
     // Measure velocity before the detector pulls us back onto the face.
     // A relock after occlusion can be a whole eye-span away. Extrapolating
     // that correction on the next missed frame can send the head offscreen.
-    const vx = hd.t[0] - t0[0], vy = hd.t[1] - t0[1];
+    const [vx, vy] = lead ?? [hd.t[0] - t0[0], hd.t[1] - t0[1]];
     if (det) {
       const span = Math.hypot(det[0] - det[2 * EYE_L0], det[1] - det[2 * EYE_L0 + 1]);
       const errors = [];
@@ -871,7 +887,7 @@ export class FusedTracker {
       for (let i = 0; i < n; i++) good[i] = F.q[i] > 2 && F.r[i] < this.maxRes && F.corr[i] > 0.75 ? 1 : 0;
       const S = similarity(from, F.to, good, n, least, share), k = S && Math.hypot(S[0], S[1]), fits = S && k > 0.75 && k < 1.33 && S.rms <= 1.6;
       // A head that turns or nods is no flat picture: then more of the points agree on a motion in space.
-      if (!fits || S.count < 0.85 * good.reduce((p, v) => p + v, 0)) { if (this.turn(from, F.to, good, n, f, half, least, share, fits ? 1.1 * S.count : 0)) { this.step = fits ? back(S) : null; return true; } }
+      if (!fits || S.count < 0.85 * good.reduce((p, v) => p + v, 0)) { if (this.turn(from, F.to, good, n, f, half, least, share, fits ? 1.1 * S.count : 0)) { if (fits) this.step = back(S); return true; } }
       if (!fits) continue;
       back(S);
       rotateLeft(hd.R, 0, 0, 1, Math.atan2(S[1], S[0])); hd.s *= k;
@@ -897,7 +913,7 @@ export class FusedTracker {
     let count = 0, sum = 0; for (let i = 0; i < n; i++) if (good[i]) { T.project(i, p, 0); const e = Math.hypot(p[0] - to[2 * i], p[1] - to[2 * i + 1]); if (e < 3) { count++; sum += e * e; } }
     let tr = 0; for (let q = 0; q < 9; q++) tr += R[q] * T.R[q];
     const rms = Math.sqrt(sum / count), k = T.s / s; if (!(count >= least && count >= share * all && count > more && rms < 1.6 && k > 0.75 && k < 1.33 && tr > 1 + 2 * Math.cos(0.3))) return false;
-    hd.R.set(T.R); hd.s = f * T.s; hd.t = [f * T.t[0] + half, f * T.t[1] + half]; hd.inliers = count; hd.rms = rms; return true;
+    hd.R.set(T.R); hd.s = f * T.s; hd.t = [f * T.t[0] + half, f * T.t[1] + half]; hd.inliers = count; hd.rms = rms; this.step = [1, 0, f * dx[all >> 1], f * dy[all >> 1]]; return true;
   }
 
   // The hand took the face along, or hid all of it, and no landmarks are found: compare the clean picture again where the head was
