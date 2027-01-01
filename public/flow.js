@@ -178,6 +178,8 @@ export function lucasKanade(prev, cur, pts, n, guess, out, quality, residual, sk
     if (corr) corr[i] = 0;
     if (skip?.[i]) { quality[i] = 0; residual[i] = 1e9; continue; }
     const px = pts[2 * i], py = pts[2 * i + 1];
+    // Outside the picture there is only its edge, repeated: that matches itself and says the face isn't moving.
+    if (px < prev.x0 || py < prev.y0 || px > prev.x0 + prev.w - 1 || py > prev.y0 + prev.h - 1) { out[2 * i] = px; out[2 * i + 1] = py; quality[i] = 0; residual[i] = 1e9; continue; }
     let gx = guess ? guess[2 * i] / (1 << (levels - 1)) : 0;
     let gy = guess ? guess[2 * i + 1] / (1 << (levels - 1)) : 0;
     let ok = true, minEig = 0, res = 0;
@@ -227,6 +229,7 @@ export function lucasKanade(prev, cur, pts, n, guess, out, quality, residual, sk
       }
     }
     out[2 * i] = px + gx; out[2 * i + 1] = py + gy;
+    if (px + gx < cur.x0 || py + gy < cur.y0 || px + gx > cur.x0 + cur.w - 1 || py + gy > cur.y0 + cur.h - 1) ok = false;
     quality[i] = ok ? minEig : 0;
     residual[i] = ok ? res : 1e9;
   }
@@ -292,6 +295,53 @@ export function registerEdit(before, after, corners) {
   const [a, b, c, d, tx, ty] = fit;
   if (Math.hypot(a - 1, b, c, d - 1) > 0.12) return null;
   return ([x, y]) => [a * x + b * y + tx / size, c * x + d * y + ty / size];
+}
+
+// The same region of the picture, `by` times halved: a face right in front of the camera is blurred and moves far from one frame to the next.
+// Frame px (x, y) is ((x + 0.5) / 2^by - 0.5) in it.
+function smaller(pyr, by) {
+  if (!by) return pyr;
+  if (pyr.small?.by === by) return pyr.small;
+  const levels = pyr.levels.slice(by), f = 1 << by;
+  while (levels.length < LEVELS) {
+    const S = levels.at(-1), w = S.w >> 1, h = S.h >> 1, data = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = 2 * y * S.w + 2 * x; data[y * w + x] = 0.25 * (S.data[i] + S.data[i + 1] + S.data[i + S.w] + S.data[i + S.w + 1]); }
+    levels.push({ data, w, h });
+  }
+  return (pyr.small = { by, levels, x0: pyr.x0 / f, y0: pyr.y0 / f, w: levels[0].w, h: levels[0].h });
+}
+
+// The places in a region of the picture that flow can hold on to, at most one in each cell of a grid: corners and hairs, not smooth skin.
+// inside(x, y): may it be here? Returns [x, y, ...] in frame px.
+export function corners(pyr, inside, cells = 12, step = 2) {
+  const P = pyr.levels[step], f = 1 << step, half = f / 2 - 0.5, { w, h, data } = P, out = [], cw = Math.max(3, Math.floor((w - 6) / cells)), ch = Math.max(3, Math.floor((h - 6) / cells));
+  for (let cy = 3; cy + ch <= h - 3; cy += ch) for (let cx = 3; cx + cw <= w - 3; cx += cw) {
+    let best = 6, bx = 0, by = 0;
+    for (let y = cy; y < cy + ch; y += 2) for (let x = cx; x < cx + cw; x += 2) {
+      let a = 0, b = 0, c = 0;
+      for (let v = -2; v <= 2; v++) for (let u = -2, i = (y + v) * w + x - 2; u <= 2; u++, i++) { const gx = data[i + 1] - data[i - 1], gy = data[i + w] - data[i - w]; a += gx * gx; b += gx * gy; c += gy * gy; }
+      const e = (a + c - Math.sqrt((a - c) ** 2 + 4 * b * b)) / 200; // the smaller eigenvalue per pixel, for half the difference
+      if (e > best && inside(pyr.x0 + f * x + half, pyr.y0 + f * y + half)) { best = e; bx = x; by = y; }
+    }
+    if (best > 6) out.push(pyr.x0 + f * bx + half, pyr.y0 + f * by + half);
+  }
+  return out;
+}
+// Turn, size and shift together, [a, b, x, y]: x' = a x - b y + x, y' = b x + a y + y, from points that don't all tell the truth. Null when
+// fewer than `least` or less than `share` of them agree.
+export function similarity(from, to, good, n, least = 12, share = 0.5) {
+  const w = new Float64Array(n), e = new Float64Array(n); let fit = null, all = 0, cut = Infinity; for (let i = 0; i < n; i++) if (good[i]) { w[i] = 1; all++; }
+  if (all < least) return null;
+  for (let it = 0; it < 8; it++) {
+    let s = 0, px = 0, py = 0, qx = 0, qy = 0; for (let i = 0; i < n; i++) if (w[i]) { s += w[i]; px += w[i] * from[2 * i]; py += w[i] * from[2 * i + 1]; qx += w[i] * to[2 * i]; qy += w[i] * to[2 * i + 1]; }
+    if (!(s > 3)) return null; px /= s; py /= s; qx /= s; qy /= s;
+    let c = 0, d = 0, r = 0; for (let i = 0; i < n; i++) if (w[i]) { const x = from[2 * i] - px, y = from[2 * i + 1] - py, u = to[2 * i] - qx, v = to[2 * i + 1] - qy; c += w[i] * (x * u + y * v); d += w[i] * (x * v - y * u); r += w[i] * (x * x + y * y); }
+    if (!(r > 1)) return null; const a = c / r, b = d / r; fit = [a, b, qx - a * px + b * py, qy - b * px - a * py];
+    const es = []; for (let i = 0; i < n; i++) if (good[i]) { e[i] = Math.hypot(a * from[2 * i] - b * from[2 * i + 1] + fit[2] - to[2 * i], b * from[2 * i] + a * from[2 * i + 1] + fit[3] - to[2 * i + 1]); es.push(e[i]); }
+    es.sort((p, q) => p - q); cut = Math.max(1.5, 3 * es[es.length >> 1]); for (let i = 0; i < n; i++) w[i] = good[i] && e[i] < cut ? (1 - (e[i] / cut) ** 2) ** 2 : 0;
+  }
+  let count = 0, sum = 0; for (let i = 0; i < n; i++) if (good[i] && e[i] < Math.min(cut, 3)) { count++; sum += e[i] ** 2; }
+  return count >= least && count >= share * all ? Object.assign(fit, { count, rms: Math.sqrt(sum / count) }) : null;
 }
 
 export let KEY_EPS2 = 1e-3;
@@ -450,8 +500,8 @@ export class FusedTracker {
 
   // The segmenter runs after tracking. Save the shape with the same frame's
   // pixels only once the caller has checked that mask.
-  remember(ref3d) {
-    if (!this.pyr || !this.pts || this.rigid || this.suspect || (this.reference && this.age % 5)) return;
+  remember(ref3d, must = false) {
+    if (!this.pyr || !this.pts || this.rigid || (this.suspect && !must) || (this.reference && this.age % 5)) return;
     const r = this.reference ??= { xy: new Float32Array(2 * this.nRef), z: new Float32Array(this.nRef) };
     r.xy.set(ref3d.xy); r.xy.set(this.pts); r.z.set(ref3d.z);
     // Pinning the current frame takes one buffer out of circulation.
@@ -476,6 +526,7 @@ export class FusedTracker {
       const x = ref[2 * i], y = ref[2 * i + 1];
       if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
     }
+    this.frame = { w: W, h: H };
     const bandW = x1 - x0, M = 64 + 0.25 * bandW;
     const A = 1 << (LEVELS - 1); // align ROI to the coarsest pixel grid so pyramids line up between frames
     x0 = Math.max(0, Math.floor((x0 - M) / A) * A); y0 = Math.max(0, Math.floor((y0 - M) / A) * A);
@@ -508,7 +559,7 @@ export class FusedTracker {
       let k = 0;
       for (let i = 0; i < n; i++) if (!this.ignore[i]) { this.mIdx[k] = i; this.mXY[2 * k] = this.pts[2 * i]; this.mXY[2 * k + 1] = this.pts[2 * i + 1]; this.mW[k++] = 1; }
       this.head.fit(this.mIdx, this.mXY, this.mW, k, 10);
-      this.rigid = true; this.clearFrames = 0; this.badDet = 0; this.coast = 0; this.farDet = 0; this.chained = 0; this.visible.fill(0);
+      this.rigid = this.held = true; this.adrift = false; this.clearFrames = 0; this.badDet = 0; this.coast = 0; this.farDet = 0; this.chained = 0; this.visible.fill(0);
       // head velocity so far: the mean motion of the tracked points over the last frame
       let vx = 0, vy = 0; for (let i = 0; i < n; i++) { vx += this.vel[2 * i]; vy += this.vel[2 * i + 1]; }
       this.poseVel = [vx / n, vy / n];
@@ -556,7 +607,7 @@ export class FusedTracker {
     // last line of defence: never hand non-finite or absurd coordinates to the renderer
     for (let i = 0; i < 2 * n; i++) {
       const v = this.pts[i];
-      if (!Number.isFinite(v) || v < -W || v > 2 * W) { this.reset(); return det; }
+      if (!Number.isFinite(v) || Math.abs(v) > 4 * Math.max(W, H)) { this.reset(); return det; }
     }
     // Keep active references out of the reusable pyramid buffers.
     const saved = this.pyr === this.key || this.pyr === this.home?.key || this.pyr === this.reference?.pyr;
@@ -604,10 +655,14 @@ export class FusedTracker {
     const trustDet = det && covered < 0.2 * n;
     // Nothing is in front of the face, and hasn't been for a moment. A point or two on the jaw always count as covered: by the neck.
     this.bare = this.eyeCover < 0.02 && covered < 0.06 * n ? this.bare + 1 : 0;
-    const clear = trustDet && this.bare > 3;
+    // A face right in front of the camera is too large for the hand mask, which takes parts of it for a hand.
+    const close = this.close = this.nearby(), bare = close || (this.eyeCover < 0.02 && covered < 0.06 * n), clear = trustDet && this.bare > 3;
     const R0 = hd.R.slice(), s0 = hd.s, t0 = hd.t.slice(), tmp = [0, 0];
     const restore = () => { hd.R.set(R0); hd.s = s0; hd.t = t0.slice(); };
-    const sane = (relocated = false) => Number.isFinite(hd.s + hd.t[0] + hd.t[1] + hd.R[0] + hd.R[4] + hd.R[8]) && hd.s > 0.5 && hd.s < 2 &&
+    // How much larger or smaller than in the clean picture the head can be. Coming right up to the camera makes it five times as large;
+    // a few patches beside a hand must not.
+    const [small, big] = bare ? [0.1, 10] : [Math.min(0.5, 0.8 * s0), Math.max(2, 1.25 * s0)];
+    const sane = (relocated = false) => Number.isFinite(hd.s + hd.t[0] + hd.t[1] + hd.R[0] + hd.R[4] + hd.R[8]) && hd.s > small && hd.s < big &&
       (relocated || (Math.abs(hd.t[0] - t0[0]) < 200 && Math.abs(hd.t[1] - t0[1]) < 200));
     let m = 0;
     const add = (i, src, w, type) => { this.mIdx[m] = i; this.mXY[2 * m] = src[2 * i]; this.mXY[2 * m + 1] = src[2 * i + 1]; this.mT[m] = type; this.mW[m++] = w; };
@@ -663,14 +718,24 @@ export class FusedTracker {
     if (ok) { this.verify(); this.chained = 0; }
     else {
       this.visible.fill(0);
+      restore();
+      if (bare && this.follow(cur)) { ok = true; source = 'follow'; this.chained++; } else {
       // When nearly all of the face is covered, the coarsest window
       // usually contains more of the palm than the visible skin.
       const levels = covered > n / 2 ? 2 : LEVELS;
       lucasKanade(this.pyr, cur, this.pts, n, this.vel, this.flow, this.q, this.r, this.ignore, 1e-4, null, this.corr, levels);
       ok = fitMatches(false); source = 'previous frame'; if (ok) this.chained++;
-      if (!det && this.search && this.sure && this.home && this.searchFrom(cur)) { ok = true; source = 'search'; this.chained = 0; }
+      else if (!det && !bare) { restore(); if (this.follow(cur, 16, 0.65)) { ok = true; source = 'follow'; this.chained++; } } // what is beside the hand
+      }
+      // only from a place that was certain: a hand may have moved the face while nothing could be seen
+      if (source !== 'follow') this.step = null;
+      if (!(source === 'follow' && ok && this.held) && !det && this.search && this.sure && this.home && this.searchFrom(cur)) { ok = true; source = 'search'; this.chained = 0; }
     }
-    if (ok && source !== 'previous frame') this.trail = null;
+    if (ok && source !== 'previous frame' && source !== 'follow') this.trail = null;
+    // Nothing to hold on to for several frames, and nothing in front of the face: what flow says after that can't be known to be right,
+    // until the detector or the clean picture finds the face again.
+    if (trustDet || (ok && (source.endsWith('keyframe') || source === 'search'))) this.adrift = false; else if (!ok && bare && this.coast >= 2) this.adrift = true;
+    this.held = ok && source !== 'previous frame' && (this.held || !!trustDet); // never out of sight since the detector had it
     // Keep the drift correction separate from the robust motion fit.
     // Otherwise an accumulated offset can put *all* the detections outside
     // Tukey's cutoff. When flow is lost, coast briefly and follow a returning
@@ -713,11 +778,11 @@ export class FusedTracker {
       const strong = this.farDet >= 2 || (clear && !ok);
       let gain = 0;
       if (!ok) gain = trustDet ? 0.66 : 0.46;
-      else if (source === 'previous frame') gain = trustDet ? 0.21 : 0.09;
+      else if (source === 'previous frame' || source === 'follow') gain = trustDet ? 0.21 : 0.09;
       if (this.badDet >= 3) gain = Math.max(gain, 0.3);
       if (this.chained > 6 && !trustDet && e > 0.06 * span) gain = Math.max(gain, 0.3);
       if (this.farDet || strong) gain = strong ? 1 : 0;
-      else if (clear && source === 'previous frame' && e > 0.06 * span) gain = 0.8;
+      else if (clear && (source === 'previous frame' || source === 'follow') && e > 0.06 * span) gain = 0.8;
       if (gain) {
         const inliers = hd.inliers, rms = hd.rms;
         const limit = strong || clear ? Infinity : span * (ok ? 0.1 : 0.18);
@@ -748,7 +813,7 @@ export class FusedTracker {
     // Check the eyes themselves when no landmarks survive the hand and
     // the few remaining patches could be moving with it. An individual
     // eye can constrain translation, but cannot measure yaw or scale.
-    if (!det && this.eyes && this.eyeCover < 0.94 && (!ok || (source === 'previous frame' && hd.inliers < 24))) {
+    if (!det && !close && this.eyes && this.eyeCover < 0.94 && (!ok || (source === 'previous frame' && hd.inliers < 24))) {
       let best = null;
       for (let i = 0; i < 2; i++) {
         const a = i * EYE_L0;
@@ -769,7 +834,7 @@ export class FusedTracker {
       this.poseVel[0] = f * vx; this.poseVel[1] = f * vy;
     }
     this.stats.inliers = hd.inliers; this.stats.rms = hd.rms; this.stats.measurements = m; this.stats.source = source;
-    this.rigidOk = (!relock || source === 'search') && ok && this.chained < 30; this.source = source;
+    this.rigidOk = (!relock || source === 'search') && ok && this.chained < (source === 'follow' ? 120 : 30); this.source = source;
     if (det && this.rigidOk && !this.farDet) this.sure = { R: hd.R.slice(), s: hd.s, t: hd.t.slice(), span: Math.hypot(this.pts[0] - this.pts[2 * EYE_L0], this.pts[1] - this.pts[2 * EYE_L0 + 1]) };
     for (let i = 0; i < n; i++) {
       const px = this.pts[2 * i], py = this.pts[2 * i + 1];
@@ -777,6 +842,62 @@ export class FusedTracker {
       this.vel[2 * i] = relock ? 0 : this.pts[2 * i] - px; this.vel[2 * i + 1] = relock ? 0 : this.pts[2 * i + 1] - py;
     }
     for (let i = 0; i < this.nRef; i++) hd.project(i, this.refPts, 2 * i);
+  }
+
+  // So close that the face is larger than the picture, or cut off so that an eye is missing.
+  nearby() {
+    const { w, h } = this.frame ?? {}, a = this.pts, b = 2 * EYE_L0; if (!w) return false;
+    return Math.hypot(a[0] - a[b], a[1] - a[b + 1]) > 0.45 * Math.min(w, h) || [0, b].some((i) => a[i] < 0 || a[i + 1] < 0 || a[i] > w || a[i + 1] > h);
+  }
+
+  // The detector has lost the face, and nothing is in front of it: it is too close, or partly outside the picture. The points that are
+  // tracked otherwise are outside as well then, or on smooth skin. So take whatever there is to hold on to on the part of the face that can
+  // be seen, and move the head along with it, sideways, in size and in tilt.
+  follow(cur, least = 12, share = 0.5) {
+    const hd = this.head, P = this.refPts, m = this.nRef; let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    const ax = this.pts[2 * EYE_L0] - this.pts[0], ay = this.pts[2 * EYE_L0 + 1] - this.pts[1], d = Math.hypot(ax, ay) || 1, c = ax / d, s = ay / d;
+    for (let i = 0; i < m; i++) hd.project(i, P, 2 * i);
+    for (let i = 0; i < m; i++) { const u = c * P[2 * i] + s * P[2 * i + 1], v = c * P[2 * i + 1] - s * P[2 * i]; if (u < x0) x0 = u; if (u > x1) x1 = u; if (v < y0) y0 = v; if (v > y1) y1 = v; }
+    // Everything below is measured in the smaller picture, where the eyes are 200 to 400 px apart at most.
+    const by = d > 800 ? 2 : d > 400 ? 1 : 0, f = 1 << by, half = (f - 1) / 2, A = smaller(this.pyr, by), B = smaller(cur, by);
+    const mx = (x0 + x1) / 2, my = (y0 + y1) / 2, rx = 0.46 * (x1 - x0), ry = 0.48 * (y1 - y0), on = (u, v) => { const x = f * u + half, y = f * v + half; return !this.covers?.(x, y) && ((c * x + s * y - mx) / rx) ** 2 + ((c * y - s * x - my) / ry) ** 2 < 1; };
+    const from = corners(A, on, 12, by ? 1 : 2), n = from.length / 2, last = this.step ?? [1, 0, 0, 0]; if (n < least) return false;
+    const F = (this.room?.to.length ?? 0) >= 2 * n ? this.room : (this.room = { to: new Float32Array(2 * n), q: new Float32Array(n), r: new Float32Array(n), corr: new Float32Array(n) }), good = new Uint8Array(n);
+    const back = (S) => { S[2] = f * S[2] + half * (1 - S[0] + S[1]); S[3] = f * S[3] + half * (1 - S[0] - S[1]); return S; }; // to the full picture: p = f u + half
+    // first the way it moved in the last frame, then as if it had stopped
+    for (const [a, b, x, y] of [last, [1, 0, 0, 0]]) {
+      const guess = Float32Array.from(from, (_, j) => (j % 2 ? b * from[j - 1] + (a - 1) * from[j] + y / f : (a - 1) * from[j] - b * from[j + 1] + x / f));
+      lucasKanade(A, B, from, n, guess, F.to, F.q, F.r, null, 1e-4, null, F.corr);
+      for (let i = 0; i < n; i++) good[i] = F.q[i] > 2 && F.r[i] < this.maxRes && F.corr[i] > 0.75 ? 1 : 0;
+      const S = similarity(from, F.to, good, n, least, share), k = S && Math.hypot(S[0], S[1]), fits = S && k > 0.75 && k < 1.33 && S.rms <= 1.6;
+      // A head that turns or nods is no flat picture: then more of the points agree on a motion in space.
+      if (!fits || S.count < 0.85 * good.reduce((p, v) => p + v, 0)) { if (this.turn(from, F.to, good, n, f, half, least, share, fits ? 1.1 * S.count : 0)) { this.step = fits ? back(S) : null; return true; } }
+      if (!fits) continue;
+      back(S);
+      rotateLeft(hd.R, 0, 0, 1, Math.atan2(S[1], S[0])); hd.s *= k;
+      hd.t = [S[0] * hd.t[0] - S[1] * hd.t[1] + S[2], S[1] * hd.t[0] + S[0] * hd.t[1] + S[3]]; hd.inliers = S.count; hd.rms = S.rms; this.step = S; return true;
+    }
+    this.step = null; return false;
+  }
+  // The same with the head in space: each point gets the depth of the face where it is. More than `more` points have to agree.
+  turn(from, to, good, n, f, half, least, share, more) {
+    const hd = this.head, P = this.refPts, m = this.nRef, T = new RigidHead(n), idx = new Int32Array(n), w = new Float64Array(n), R = hd.R, p = [0, 0]; let all = 0;
+    for (let i = 0; i < n; i++) {
+      idx[i] = i; if (!good[i]) continue; w[i] = 1; all++;
+      const x = f * from[2 * i] + half, y = f * from[2 * i + 1] + half; let sum = 0, z = 0;
+      for (let j = 0; j < m; j++) { const a = P[2 * j] - x, b = P[2 * j + 1] - y, v = 1 / (a * a + b * b + 1) ** 2; sum += v; z += v * hd.depth(j); }
+      const a = (x - hd.t[0]) / hd.s, b = (y - hd.t[1]) / hd.s, c = z / sum / hd.s;
+      for (let q = 0; q < 3; q++) T.X[3 * i + q] = R[q] * a + R[3 + q] * b + R[6 + q] * c;
+    }
+    if (all < least) return false;
+    T.R.set(R); T.s = hd.s / f; T.t = [(hd.t[0] - half) / f, (hd.t[1] - half) / f]; const s = T.s;
+    const dx = [], dy = []; for (let i = 0; i < n; i++) if (good[i]) { dx.push(to[2 * i] - from[2 * i]); dy.push(to[2 * i + 1] - from[2 * i + 1]); }
+    T.t[0] += dx.sort((a, b) => a - b)[all >> 1]; T.t[1] += dy.sort((a, b) => a - b)[all >> 1];
+    if (!T.fit(idx, to, w, n, 10)) return false;
+    let count = 0, sum = 0; for (let i = 0; i < n; i++) if (good[i]) { T.project(i, p, 0); const e = Math.hypot(p[0] - to[2 * i], p[1] - to[2 * i + 1]); if (e < 3) { count++; sum += e * e; } }
+    let tr = 0; for (let q = 0; q < 9; q++) tr += R[q] * T.R[q];
+    const rms = Math.sqrt(sum / count), k = T.s / s; if (!(count >= least && count >= share * all && count > more && rms < 1.6 && k > 0.75 && k < 1.33 && tr > 1 + 2 * Math.cos(0.3))) return false;
+    hd.R.set(T.R); hd.s = f * T.s; hd.t = [f * T.t[0] + half, f * T.t[1] + half]; hd.inliers = count; hd.rms = rms; return true;
   }
 
   // The hand took the face along, or hid all of it, and no landmarks are found: compare the clean picture again where the head was

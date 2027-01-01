@@ -101,11 +101,16 @@ function dropGpu(e) {
 async function findFace(t) {
   const last = lastResult?.faceLandmarks?.[0], video = settings.detector === 'video' && videoLM;
   if (gpu?.trusted && last && !video) {
-    const lm = await gpu.face(frameSource, last);
+    const own = await gpu.face(frameSource, last), lm = own && believable(own) ? own : null;
     // whether the eyes are open only matters for the next photo
     const asked = debugOn || (state.revealed && (state.phase === 'idle' || state.phase === 'watching'));
     const scores = lm && asked ? await gpu.shapes(lm, W, H) : [];
     if (lm) return { faceLandmarks: [lm], faceBlendshapes: [{ categories: scores.map((score, i) => ({ categoryName: gpu.names[i], score })) }] };
+  }
+  // Lost, but flow knows where it is: the face model can go on from there, long before the detector finds such a big face again.
+  if (gpu?.trusted && !last && !video && tracker.pts && tracker.rigid && tracker.rigidOk) {
+    const lm = await gpu.face(frameSource, whereItIs());
+    if (lm && nearby(lm, tracker.adrift ? 0.2 : 0.15)) return { faceLandmarks: [lm], faceBlendshapes: [{ categories: [] }] };
   }
   const result = video ? videoLM.detectForVideo(frameSource, t) : imageLM?.detect(frameSource), lm = result?.faceLandmarks?.[0];
   if (!gpu || !lm || video) return result;
@@ -114,7 +119,20 @@ async function findFace(t) {
     gpu.trusted = true; gpu.names = result.faceBlendshapes[0].categories.map((c) => c.categoryName);
     trace?.note('webgpu'); console.info(`models on WebGPU after ${gpu.tries} frame${gpu.tries > 1 ? 's' : ''}`);
   }
+  if (gpu.trusted && !believable(own ?? lm)) return { faceLandmarks: [] };
   return gpu.trusted && own ? { ...result, faceLandmarks: [own] } : result;
+}
+// All landmarks where the head lock has them, and whether the eyes of a face found there are where they were a frame ago.
+const whereItIs = () => Array.from({ length: 468 }, (_, i) => ({ x: tracker.refPts[2 * REF_POS[i]] / W, y: tracker.refPts[2 * REF_POS[i] + 1] / H, z: 0 }));
+const corner = (i) => { const k = 2 * REF_POS[i]; return [tracker.pts[k], tracker.pts[k + 1]]; }; // 33 and 263, the outer corners, are among the tracked points
+function nearby(lm, far) {
+  const a = corner(33), b = corner(263), d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+  return [[33, a], [263, b]].every(([i, [x, y]]) => Math.hypot(lm[i].x * W - x, lm[i].y * H - y) < far * d);
+}
+// With an eye outside the picture the face model squeezes the whole face into the part that can be seen. Flow knows better, as long as it has the face.
+function believable(lm) {
+  if (!tracker.pts || !tracker.pyr || lastT - state.lastSeen > 5000 || (tracker.rigid && (!tracker.rigidOk || tracker.adrift)) || ![33, 263].some((i) => { const [x, y] = corner(i); return x < 0 || y < 0 || x > W || y > H; })) return true;
+  return nearby(lm, 0.15);
 }
 // A browser can get a shader wrong and not say so. WebGPU takes over once it puts the landmarks where MediaPipe does, and
 // finds skin on that face, or a hand in front of it, and something else around it.
@@ -142,6 +160,7 @@ async function measure(image, lm) {
 // to a newer frame in between, which makes the eyes trail the face.) The cost is that the displayed video
 // is delayed by the tracking time, which the HUD reports.
 let frameSource, frameCtx, video, W, H, demoImg;
+const SIZE = demo && params.has('tall') ? [720, 1280] : [1280, 720]; // of the picture of a test person. &tall: as from a phone
 
 // Webcams deliver dark frames for a moment after connecting while auto-exposure ramps up. No still is taken
 // until the camera has delivered at least MIN_FRAMES frames AND its brightness has
@@ -172,7 +191,7 @@ async function setupSource() {
     demoImg.src = `/bench/faces/${demo}.jpg`;
     await demoImg.decode();
     if (params.has('demo2')) demoPair = await (await import('/bench/pair.js')).createPair(demoImg, params, () => imageLM);
-    W = 1280; H = 720;
+    [W, H] = SIZE;
     exposure.reset();
   } else {
     video = $('#video');
@@ -257,6 +276,16 @@ const fastMotion = params.get('motion') === 'fast';
 // the first row to the last; &fps: camera frames a second. All of it known exactly, so the error is too.
 const num = (name, or) => +(params.get(name) ?? or);
 const JUMP = params.get('motion') === 'jump' && { far: num('jump', 0.8), swing: num('swing', 180), shutter: num('shutter', 16), readout: num('readout', 15), rest: num('rest', 700), eyes: num('eyes', 200) };
+// motion=near: the face comes so close that no model finds it any more, moves sideways there, and goes back, again and again. &near: the
+// distance between the eyes then, in widths of the picture; &come, &stay, &rest: ms; &aside: how far it moves, and
+// &soft: how blurred it is, in % of the distance between the eyes: a camera in a phone can't focus that close
+const NEAR = params.get('motion') === 'near' && { near: num('near', 0.8), far: num('far', 0.16), come: num('come', 700), stay: num('stay', 2500), rest: num('rest', 1500), aside: num('aside', 0.3), soft: num('soft', 0) };
+function nearAt(t) {
+  const { near, far, come, stay, rest, aside } = NEAR, all = 2 * come + stay + rest, k = Math.floor(t / all), u = t - k * all, ease = (v) => { v = Math.max(0, Math.min(1, v)); return v * v * (3 - 2 * v); };
+  const e = ease((u - rest) / come) - ease((u - rest - come - stay) / come), d = W * far * (near / far) ** e, s = d / (demoEyes?.iod ?? 300), a = Math.max(0, Math.min(1, (u - rest - come) / stay)) * Math.PI * 4;
+  const rot = 0.03 + 0.06 * e * Math.sin(a / 2), x = W / 2 + (k % 2 ? -1 : 1) * e * aside * d * Math.sin(a), y = H * (0.45 + 0.03 * e * Math.sin(a * 0.75)), [mx, my] = demoEyes ? demoEyes.mid.map((v, i) => v - (i ? demoImg.height : demoImg.width) / 2) : [0, 0];
+  return { cx: x - s * (Math.cos(rot) * mx - Math.sin(rot) * my), cy: y - s * (Math.sin(rot) * mx + Math.cos(rot) * my), rot, s, k, since: u - rest, d };
+}
 const BENCH_FPS = num('fps', 30);
 function jumpAt(t) {
   const place = (k) => { // where the camera rests after the k-th swing: anywhere, but `far` from the last place and on the screen
@@ -305,6 +334,7 @@ function demoTransform(t) {
     yaw: +(params.get('turnyaw') ?? 0.35) * Math.sin(TAU * 0.13 * τ), pitch: 0.18 * Math.sin(TAU * 0.21 * τ + 1),
   };
   if (JUMP) return jumpAt(t);
+  if (NEAR) return nearAt(t);
   if (params.get('motion') === 'still') return { cx: W / 2, cy: H / 2, rot: 0.03, s: H / demoImg.height };
   return {
     cx: W / 2 + Math.sin(t * 0.0007) * 60, cy: H / 2 + Math.sin(t * 0.0011) * 20,
@@ -463,7 +493,7 @@ function drawDemo(t) {
   };
   if (JUMP) drawJump(c, t);
   else if (turn) { drawDemoMesh(T); c.save(); toFace(c); drawDemoHand(c, t); c.restore(); }
-  else { c.save(); toFace(c); c.drawImage(demoImg, 0, 0); drawDemoLight(c, t); drawDemoHand(c, t); c.restore(); }
+  else { c.save(); toFace(c); if (NEAR?.soft) c.filter = `blur(${(NEAR.soft / 100 * W * NEAR.near * ((T.d / W - NEAR.far) / (NEAR.near - NEAR.far))).toFixed(1)}px)`; c.drawImage(demoImg, 0, 0); c.filter = 'none'; drawDemoLight(c, t); drawDemoHand(c, t); c.restore(); }
   if (demoHand && (bench || LEAVE)) {
     handGT ??= Object.assign(document.createElement('canvas'), { width: W, height: H });
     const g = handGT.getContext('2d', { willReadFrequently: true });
@@ -1060,6 +1090,7 @@ function trackLive(lm, t) {
   // (also when the detector finds no face: whatever the reason, the patches may well still match)
   tracker.wantRigid = FORCE_RIGID || !lm || (occ.on && (covered > 0 || occ.frac > 0.02));
   tracker.eyeCover = occ.on ? occ.frac : 0;
+  tracker.covers = occ.on && occ.frac > 0 ? (x, y) => { const d = 0.04 * OCC_N, u = (x / W - occ.rect[0]) / occ.rect[2] * OCC_N, v = (y / H - occ.rect[1]) / occ.rect[3] * OCC_N; return [[-d, 0], [d, 0], [0, -d], [0, d]].some(([a, b]) => { const i = Math.floor(u + a), j = Math.floor(v + b); return i >= 0 && j >= 0 && i < OCC_N && j < OCC_N && occ.buf[j * OCC_N + i] > 100; }); } : null;
   const px = tracker.update(frameCtx, W, H, lm ? detPx : null, settings.flow);
   if (!px) { depth.turn = 0; return null; }
   for (let i = 0; i < STABLE.length; i++) {
@@ -1156,6 +1187,7 @@ let state = {
   lockedAt: -1e9, // last time the head lock was confident
   sure: 1, // 0..1, fades the eyes out when the face has been gone for a while, and back in
   occludedAt: -1e9, // last time a hand covered the eye band
+  closeAt: -1e9, // last time the face was right in front of the camera
   help: '', // what a visitor can do when closing the eyes keeps failing
   takes: 0, best: null, // photos taken because an eye stayed open, and the best one so far
 };
@@ -1489,10 +1521,13 @@ function update(result, t) {
   if (dropped(t)) lm = null;
   if (lm) state.lastSeen = t;
   // As long as the head lock's patches keep matching, the head is right there, detected or not.
-  if (tracker.rigid && tracker.rigidOk) state.lockedAt = t;
+  const adrift = tracker.rigid && tracker.adrift && (tracker.close || (!(occ.on && occ.frac > 0.02) && t - state.occludedAt > 500)); // it moves on without them, and no hand is in the way
+  if (tracker.rigid && tracker.rigidOk && !adrift) state.lockedAt = t;
   // A hand over the face often makes the detector lose it. If the eye band was covered just before, keep this
   // person's generated image for longer instead of paying for a new one when the hand comes down.
-  const grace = state.occludedAt > state.lastSeen - 1500 ? 10000 : 2000;
+  // The same when it was right in front of the camera: nobody else has come in between.
+  if (tracker.pts && tracker.nearby()) state.closeAt = t;
+  const grace = Math.max(state.occludedAt, state.closeAt) > state.lastSeen - 1500 ? 10000 : 2000;
   const gone = t - Math.max(state.lastSeen, state.lockedAt) > grace;
   if (gone && state.phase !== 'idle' && state.phase !== 'loading') reset('face-return');
   if (!lm) {
@@ -1503,14 +1538,16 @@ function update(result, t) {
     // (or holds still), and without one, optical flow bridges the first 0.3 s (0.7 s with a hand in view; it drifts
     // after that) and then the eyes stay where they are. Every sighting starts the clock again, so a detector that
     // flickers can't make the eyes flicker. Only after HOLD_MS with no sign of the face do they fade out.
-    const since = t - Math.max(state.lastSeen, state.lockedAt);
-    if (!state.unsure && since > HOLD_MS && state.phase === 'ready') trace?.note('tracking-lost');
-    state.unsure = since > HOLD_MS;
+    // With nothing in front of the face, holding still only means that it moves on without them: then they go at once.
+    const since = t - Math.max(state.lastSeen, state.lockedAt), hold = adrift ? Math.min(HOLD_MS, 120) : HOLD_MS;
+    if (!state.unsure && since > hold && state.phase === 'ready') trace?.note('tracking-lost');
+    state.unsure = since > hold;
     // Fading the overlay and forgetting the reference have different
     // lifetimes. While hands remain in view keep matching the clean face,
     // so that the first frame back cannot become a reference full of fingers.
     const hidden = tracker.rigid && occ.on && occ.frac > 0.1 && !gone;
     if (tracker.pts && (since < HOLD_MS + 300 || hidden)) {
+      if (!tracker.reference && !(occ.on && occ.frac > 0.02)) tracker.remember(ref3d, true); // lost before there was a good moment for it
       const bridge = state.occludedAt > state.lastSeen - 500 ? 700 : 300;
       if (tracker.rigid || (tracker.rigidOn && tracker.reference) || t - state.lastSeen < bridge) return trackLive(null, t);
       tracker.pyr = null; // start over from the detector when it's back
@@ -1774,6 +1811,8 @@ function benchStep(lm, t) {
     detector: lm ? STABLE.flatMap((idx) => [lm[idx].x * W, lm[idx].y * H]) : null,
     output: (lm || tracker.pts) && state.sure > 0 ? Array.from(livePts, (v, i) => v * (i % 2 ? H : W)) : null,
   };
+  if (NEAR && bench.k >= bench.warm) (bench.near ??= []).push({ k: T.k, since: Math.round(T.since), d: T.d, on: state.sure, found: !!lm, source: tracker.rigid ? tracker.source : lm ? 'flow' : 'none', s: tracker.head.s, inl: tracker.stats.inliers ?? 0,
+    eyes: EYE_BANDS.map(([a, b]) => { const m = (v, w = 1, h = 1) => [(v[2 * a] + v[2 * b]) / 2 * w, (v[2 * a + 1] + v[2 * b + 1]) / 2 * h], [x, y] = m(truth), p = est.output && m(est.output); return { in: x > 0 && y > 0 && x < W && y < H, off: p ? Math.hypot(p[0] - x, p[1] - y) / T.d : null }; }) });
   if (bench.prevTruth && bench.k >= bench.warm) {
     for (const [name, e] of Object.entries(est)) {
       const S = (bench.sets[name] ??= { ev: 0, vv: 0, frames: [], prevE: null, d: [] });
@@ -1844,7 +1883,7 @@ function benchStep(lm, t) {
         missed: bench.N - S.frames.length,
       };
     }
-    out.jumps = bench.jumps; out.timeline = bench.timeline; out.lid = bench.lid; out.eyes = bench.eyes;
+    out.jumps = bench.jumps; out.near = bench.near; out.timeline = bench.timeline; out.lid = bench.lid; out.eyes = bench.eyes;
     window.__bench = out; console.log('BENCH', JSON.stringify(out));
   }
 }
@@ -1942,7 +1981,7 @@ function secondPerson() {
   const f = (n) => new Float32Array(n), n = STABLE.length * 2, templates = [new EyeTemplate(), new EyeTemplate()], t = new FusedTracker(TRACK.length, STABLE.length, REF.length); t.eyes = templates;
   const tex = texture(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, OCC_N, OCC_N, 0, gl.RED, gl.UNSIGNED_BYTE, null);
   const mask = Object.assign(Object.create(shared), { on: false, rect: f(4), frac: 0, ms: 0, last: 0, layers: {}, buf: new Uint8Array(OCC_N * OCC_N), mask: new Uint8Array(OCC_N * OCC_N) });
-  const s = { ...state, phase: 'idle', amount: 0, target: 0, genId: 0, last: null, thumb: null, looks: null, best: null, takes: 0, failures: 0, retryAt: 0, makeshift: false, wasMakeshift: false, unchecked: false, unsure: false, occludedAt: -1e9, lastSeen: -1e9, lockedAt: -1e9 };
+  const s = { ...state, phase: 'idle', amount: 0, target: 0, genId: 0, last: null, thumb: null, looks: null, best: null, takes: 0, failures: 0, retryAt: 0, makeshift: false, wasMakeshift: false, unchecked: false, unsure: false, occludedAt: -1e9, closeAt: -1e9, lastSeen: -1e9, lockedAt: -1e9 };
   Object.defineProperty(s, 'revealed', { get: () => first.revealed, set: (v) => { first.revealed = v; } }); const first = state;
   people[0] = mine();
   people[1] = { holeData: [f(4), f(4)], lids: null, fading: null, earlier: [], warpCount: 0, occTex: tex, occ: mask, eyeTemplates: templates, filters: STABLE.map(() => [new OneEuro(), new OneEuro()]), livePts: f(n), projected: f(n), projectedBefore: f(n),
@@ -2019,7 +2058,11 @@ async function seeBoth(t) {
   if (!people.length) secondPerson();
   const t0 = performance.now(), both = [0, 1];
   let faces = [null, null], found = null; const scores = new Map();
-  if (gpu?.trusted) faces = await Promise.all(crowd.slots.map(({ lm }, k) => (lm ? gpu.face(frameSource, lm, k, crowd.before(k)) : null)));
+  if (gpu?.trusted) { // as in findFace(): where somebody's face was, or where flow has it, unless the other one is near
+    const S = crowd.slots, from = S.map(({ lm, behind, place: p }, k) => { use(k); const o = S[1 - k]; return lm ?? (p && !behind && !(o.lm && apart(p, o.place) < 2) && tracker.pts && tracker.rigid && tracker.rigidOk ? whereItIs() : null); });
+    faces = await Promise.all(from.map((lm, k) => (lm ? gpu.face(frameSource, lm, k, crowd.before(k)) : null)));
+    faces = faces.map((lm, k) => { use(k); return lm && (S[k].lm ? believable(lm) : nearby(lm, tracker.adrift ? 0.2 : 0.15)) ? lm : null; }); use(0);
+  }
   const all = !gpu?.trusted || crowd.search(t) ? imageLM?.detect(frameSource) : null;
   if (all) {
     found = all.faceLandmarks; found.forEach((lm, i) => scores.set(lm, all.faceBlendshapes?.[i]?.categories ?? []));
@@ -2140,7 +2183,7 @@ function showError(msg) {
 (async function main() {
   try {
     let source = null;
-    W = 1280; H = 720;            // until the camera says otherwise
+    [W, H] = SIZE;                // until the camera says otherwise
     if (await window.asked) setupGL(); // the about card is up: get everything ready behind it
     await window.begun;           // camera already allowed, or BEGIN pressed on the about card (see index.html)
     if (!demo && !location.pathname.startsWith('/measure')) import('./diagnostics.js').then(({ startTrace }) => {
@@ -2184,7 +2227,7 @@ function showError(msg) {
       if (bench && gpu) r = await gpu.face(demoImg, r); // the truth, from the model under test
       const P = (i) => [r[i].x * demoImg.width, r[i].y * demoImg.height, r[i].z * demoImg.width];
       if (params.get('motion') === 'turn') buildDemoMesh(r);
-      demoEyes = { r: [(P(33)[0] + P(133)[0]) / 2, (P(33)[1] + P(133)[1]) / 2], iod: Math.hypot(P(33)[0] - P(263)[0], P(33)[1] - P(263)[1]), cheek: P(50) };
+      demoEyes = { mid: [(P(33)[0] + P(263)[0]) / 2, (P(33)[1] + P(263)[1]) / 2], r: [(P(33)[0] + P(133)[0]) / 2, (P(33)[1] + P(133)[1]) / 2], iod: Math.hypot(P(33)[0] - P(263)[0], P(33)[1] - P(263)[1]), cheek: P(50) };
       if (bench) {
         bench.L0 = STABLE.map((i) => P(i)); bench.Leye = [P(263), P(362)];
         if (demoHand) await handImg.decode();
