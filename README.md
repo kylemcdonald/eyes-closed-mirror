@@ -77,6 +77,20 @@ better one replaces it, at no cost. After 3 s with both eyes in the picture the 
 who can't hold still, or a tablet at a fixed angle. A hand is different: those 3 s don't count while one is in the way, because it
 would stay in the picture for the whole visit. Only after 8 s, when it may be no hand at all, there is a photo with it, and the next clear
 frame replaces it. The same goes for a photo from before the hand mask was running, if it turns out to have a hand in it.
+
+Anything else in front of an eye would stay as a smudge: a strand of hair, or the head of somebody who leans in. So each eye is checked
+three times (`public/clear.js`). Before the photo, its surroundings must be face skin, and not within the outline of another face that is followed.
+Glasses that reflect can look like that all the time, so after 2.5 s there is a photo for now (8 s if it is more than glasses ever were). In the photo,
+both landmark models must see the eye in the same place: in 517 synthetic faces, 80 of them with glasses, they never disagreed by more than 3.5% of d, where
+something is in the way or the picture is blurred they do. Such a photo is thrown away before the eyes are closed, which costs about a
+quarter of a second. And afterwards, each eye in the mirror is compared with the photo whenever the head is turned the same way. If they look different four
+times in a row, or there was a little in front of the eye, there is another photo, faded in. Only if the closed eyes might be those of the other
+person a flaw is accepted after two tries, because that is worse.
+
+`bench/smudge.mjs` provokes it: somebody leans in front of an eye, is there from the start, comes out from behind, or a strand of hair falls. In 60 visits
+there were 28 photos with something in front of an eye, on the screen for 85 s in all, and 18 stayed until the end. Now there are 9, for 24 s, and 5 stay,
+slivers at the corner of the patch. Of 46 faces with nothing in front of them none waits longer. 2 of the 80 with glasses are over the limit.
+
 While a hint shows and everything is loaded, the bar all but stops.
 The camera frame and its landmarks stay local, unless `?api=true` is set. Then the editor receives one face crop.
 
