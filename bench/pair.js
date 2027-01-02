@@ -45,6 +45,8 @@ const SCENES = {
   peek: (t, at, ms, away = 1500, { deep, unit }) => [[1, 0.4 + unit * (0.5 + (1.12 - deep) * ramp(t, at, ms) + (0.6 + deep) * ramp(t, at + ms + away, 600)), 0.45, 0.95], [0, 0.4, 0.45, 1.05]],
   // a strand of hair (&lock=1) falls in front of it
   hair: () => [[0, 0.5, 0.45, 1]],
+  // for bench/memory.mjs, again and again every 26 s: the second one comes and goes, then the third one, and then the first one is away for a moment
+  party: (t, at, ms) => { const u = t < at ? -1 : (t - at) % 26000, here = (a, b) => (u < 0 ? 0 : ramp(u, a, ms) - ramp(u, b, ms)); return [[1, 1.3 - 0.58 * here(0, 9000), 0.45, 1], [2, 1.3 - 0.58 * here(11000, 19000), 0.46, 1], [0, 0.3 - 0.6 * here(21000, 24000), 0.45, 1]]; },
   // a third one looks in from behind
   third: (t, at, ms) => [[2, 0.5, 1.4 - 1.0 * ramp(t, at, ms) + ramp(t, at + 5000, ms), 0.6], [1, 0.76, 0.47, 1], [0, 0.24, 0.47, 1]],
 };

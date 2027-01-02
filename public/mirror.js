@@ -16,6 +16,8 @@ import { NoseEdge } from './nose.js';
 import { eyeFrame, LiveBrows, photoBrows } from './brows.js';
 import { LightWatch, lightOf } from './light.js';
 import { Crowd, Company, alike, apart, facing, looks, place, mark, tooLarge, turned } from './people.js';
+import { free, letGo } from './memory.js';
+import { last as lastVisit, keepNote, again } from './visit.js';
 import { veils, disagree, overlap, prints, trust, brightness, EyeCheck, POSE } from './clear.js';
 import { PhotoGuard, MUCH, HAND, handShare, sharpness, HOLD } from './photo.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
@@ -61,8 +63,16 @@ let live = null;
 const PAIRS = params.get('people') !== '1' && !API && !LIVE && !params.has('bench') && !debugOn;
 const company = new Company(PAIRS && params.get('people') === '2');
 let two = company.two;
+// The browser ended the last visit in this tab, most likely because it took too much memory: take less this time. The network that closes the eyes is
+// put away after every photo, which costs about half a second for the next one.
+const SPARE = !!lastVisit || params.get('spare') === '1';
+const WATCHED = debugOn || params.has('stages') || LOOK; // something looks at the pictures of a photo afterwards
+let photos = 0, sleeping = null;
+// Safari closes the eyes on the CPU: it is one photo, and on an iPhone the live version left an eye open, which may have been
+// its GPU (that runs the other two models at the same time). ?test=1 compares the two there and reports the difference.
+const SAFARI = navigator.vendor.startsWith('Apple');
 const EDIT_MS = { 'gpt-image-2.6-flare@low-816': 4800, 'mai-image-2.7-flash': 9100 };
-const progress = new Progress({ network: !API && !LIVE, photo: API ? EDIT_MS[settings.model] ?? 6000 : TIMES.photo });
+const progress = new Progress({ network: !API && !LIVE && (SAFARI ? 'cpu' : true), photo: API ? EDIT_MS[settings.model] ?? 6000 : TIMES.photo });
 countDownloads(progress);
 // Start the tracker while the intro is visible or the camera is opening.
 // A detector result from the actual snapshot is required before capture.
@@ -521,10 +531,11 @@ function drawDemo(t) {
 
 // ---------------------------------------------------------------- WebGL2
 const canvas = $('#out');
-const gl = canvas.getContext('webgl2', { premultipliedAlpha: false, preserveDrawingBuffer: !!demo });
+// The last pass fills the whole canvas: smooth edges and depth would only be 28 MB for nothing
+const gl = canvas.getContext('webgl2', { premultipliedAlpha: false, preserveDrawingBuffer: !!demo, antialias: false, depth: false });
 // phones drop WebGL contexts under memory pressure; everything here is cheap to rebuild, so just start over
 canvas.addEventListener('webglcontextlost', (e) => e.preventDefault());
-canvas.addEventListener('webglcontextrestored', () => location.reload());
+canvas.addEventListener('webglcontextrestored', again);
 
 // Occluder mask: 1 - face skin, from the segmenter's output for a square crop around the eye region, sampled through
 // uOccRect (crop origin + size in normalized frame coords). Where it is 1 the live frame is kept, and neither image
@@ -725,7 +736,7 @@ function forget(photo) { if (photo && !photo.saved) gl.deleteTexture(photo.tex);
 let album = []; // { photo, light, looks, looked, at }
 // `same`: none of 4,095 pairs of different people is this much alike. The same person is when they look the same way as before, with the same expression; otherwise
 // they wait for a new photo like everybody else. `lead`: more than anybody else here
-const ALBUM = { people: 3, ms: 60000, same: 0.95, lead: 0.1 };
+const ALBUM = { people: SPARE ? 1 : 3, ms: 60000, same: 0.95, lead: 0.1 };
 function drop(a) { a.photo.saved = false; forget(a.photo); return false; }
 function putAway() { // the closed eyes of whoever was here
   if (!PAIRS || state.phase !== 'ready' || state.makeshift || !lids?.light || !state.looks) return;
@@ -751,7 +762,7 @@ function setLids(photo) {
 }
 // `light` is null if it must not come back: it has a hand in it, or it is of the visitor before.
 function retire(photo) {
-  if (photo?.light) { earlier.push(photo); if (earlier.length > 2) forget(earlier.shift()); } else forget(photo);
+  if (photo?.light) { earlier.push(photo); if (earlier.length > (SPARE ? 1 : 2)) forget(earlier.shift()); } else forget(photo);
 }
 const eyeAspect = new Float32Array(2);
 let P, quadVao, warpVao, warpPosBuf, warpTexBuf, warpIdxBuf, warpCount = 0;
@@ -978,7 +989,7 @@ function segmentCrop({ x, y, s }, i, frame = frameSource) {
   const body = get(SEG_BODY_SKIN), clothes = get(SEG_CLOTHES), face = get(SEG_FACE_SKIN);
   for (let i = 0; i < L.live.length; i++) { L.body[i] = 255 * Math.min(1, body[i] + clothes[i]); L.cloth[i] = 255 * clothes[i]; L.live[i] = 255 * Math.max(0, Math.min(1, 1 - face[i])); }
   if (debugOn) L.classes = r.confidenceMasks.map((c) => c.getAsFloat32Array().slice());
-  r.close?.();
+  r.close?.(); for (const v of [body, clothes, face]) free(v);
   return Object.assign(L, { x, y, s });
 }
 // Fuse both crops on the tight grid. Keep the stronger hand prediction.
@@ -1020,6 +1031,7 @@ function updateOcclusion(pts, layers) {
   // the image. Keep the learned eyes.
   if (tracker.rigid && tracker.source === 'detector' && tracker.farDet >= 2) for (const eye of eyeTemplates) eye.previous = false;
   const { x0, y0, x1, y1 } = eyeBand(pts), [{ x, y, s }] = layers;
+  if (!WATCHED && occ.layers.tight?.bytes !== layers[0].bytes) free(occ.layers.tight?.bytes);
   occ.layers = { tight: layers[0], wide: layers[1] };
   mergeLayers(occ.layers, [x0 * W, y0 * H, x1 * W, y1 * H]);
   const other = two && crowd.before(me); // the face of somebody in front of this one is no place for these eyes
@@ -1316,13 +1328,10 @@ const bar = {
 };
 // Close the eyes with a small network in this browser (eyelids.js). The photo isn't sent anywhere.
 let eyelids = null;
-// Safari does this on the CPU: it is one photo, and on an iPhone the live version left an eye open, which may have been
-// its GPU (that runs the other two models at the same time). ?test=1 compares the two there and reports the difference.
-const SAFARI = navigator.vendor.startsWith('Apple');
 // Why it didn't start, each time: goes to the log with the next photo, because the log isn't there yet when the page opens.
 const trouble = [];
 const loadEyelids = () => (eyelids ??= import('./eyelids.js').then((m) => m.loadEyelids({ backend: SAFARI ? 'wasm' : null, failed: (why) => trouble.push(why) }))
-  .then((net) => { startedOver(false); return net; }, (e) => { eyelids = null; if (startedOver(true)) throw e; reportTrouble(); location.reload(); return new Promise(() => {}); }));
+  .then((net) => { startedOver(false); return net; }, (e) => { eyelids = null; if (startedOver(true)) throw e; reportTrouble(); again(); return new Promise(() => {}); }));
 // Several attempts have failed: load the page again, but only once. Returns whether that has been done already.
 function startedOver(now) {
   try {
@@ -1366,7 +1375,8 @@ async function closeEyes(net, cropC, cropLm, ticket, rest, who) {
     trace?.note('eyelids', { gpu: true, off: Math.round(off * 1000) }, ticket);
     trace?.note('look', { part: 'cut', off: Math.round(cutFault() * 1000) }, ticket);
   }, 4000);
-  return { blob: await new Promise((res) => closed.toBlob(res, 'image/jpeg', 0.95)), apiMs: Math.round(ms), model: 'local', shut: shut && Math.min(...shut) };
+  const blob = await new Promise((res) => closed.toBlob(res, 'image/jpeg', 0.95)); if (!WATCHED) letGo(closed);
+  return { blob, apiMs: Math.round(ms), model: 'local', shut: shut && Math.min(...shut) };
 }
 
 async function requestEdit(cropC, id, ticket, cropLm, rest) {
@@ -1435,17 +1445,17 @@ async function capture(result, cause = 'manual', frame = frameSource) {
   if (!API && !bench && state.flaw > 1) { // the next one will be better. Somebody without closed eyes doesn't wait for that forever
     trace?.note('discarded', { drift: Math.round(1000 * (state.moved ?? 9)) }, ticket);
     state.flawed++;
-    if (keep && !state.hurry) { stay(cause, Math.min(5000, 200 * 1.6 ** state.flawed)); return; }
+    if (keep && !state.hurry) { letGo(c); stay(cause, Math.min(5000, 200 * 1.6 ** state.flawed)); return; }
     // These may be the eyes of somebody else (hurry): worse than a flaw, so two tries have to do
-    if (keep && state.flawed < 2) { stay(cause, 50); return; }
-    if (!keep && state.flawed < 4) { state.phase = 'idle'; return; }
+    if (keep && state.flawed < 2) { letGo(c); stay(cause, 50); return; }
+    if (!keep && state.flawed < 4) { letGo(c); state.phase = 'idle'; return; }
     state.makeshift = true;
   }
   state.flawed = 0; state.hurry = false;
   state.phase = 'generating'; state.message = API ? `sending to ${settings.model}…` : 'closing the eyes on this device…';
   const t0 = performance.now(), of = kept.of, taken = kept.taken;
   if (PAIRS) { state.looks = looks(frame, lm, W, H); state.looked = facing(lm, W, H); if (two) crowd.met(who, state.looks); }
-  flying[who]++;
+  flying[who]++; let used = null;
   try {
     await rest?.(); use(who);
     const edit = await requestEdit(c, id, ticket, photo.lm, rest); use(who);
@@ -1460,9 +1470,14 @@ async function capture(result, cause = 'manual', frame = frameSource) {
       }
       state.best = null; state.takes = 0;
     }
+    used = take.photo.image;
     await applyEdit(take.edit.blob, take.photo, t0, take.edit.apiMs, take.edit.model, ticket, rest, id); use(who);
     if (demoPair && lids) Object.assign(lids, { of, taken: taken && { ...taken, cause, flaw: +lids.flaw?.toFixed(2), veil: +lids.veil?.toFixed(2) }, id });
-  } catch (e) { use(who); trace?.error(e, ticket); if (keep && id === state.genId) { console.error(e); stay(cause, 10000); } else failed(id, e); } finally { flying[who]--; }
+  } catch (e) { use(who); trace?.error(e, ticket); if (keep && id === state.genId) { console.error(e); stay(cause, 10000); } else failed(id, e); } finally {
+    flying[who]--; photos++;
+    if (!WATCHED) for (const image of [c, used]) if (image !== state.best?.photo.image && image !== demoImg) letGo(image);
+    if (SPARE && flying[0] + flying[1] === 0) { clearTimeout(sleeping); sleeping = setTimeout(() => { if (flying[0] + flying[1] === 0) eyelids?.then((net) => net.sleep()).catch(() => {}); }, 4000); }
+  }
 }
 // The new photo was no use. Go on with the one before, and try again later.
 function stay(cause, ms) {
@@ -1474,7 +1489,8 @@ function editPyramid(image) {
   const c = Object.assign(document.createElement('canvas'), { width: size, height: size });
   const ctx = c.getContext('2d', { alpha: false });
   ctx.drawImage(image, 0, 0, size, size);
-  return buildPyramid(ctx.getImageData(0, 0, size, size).data, size, size, 0, 0);
+  const { data } = ctx.getImageData(0, 0, size, size), pyramid = buildPyramid(data, size, size, 0, 0); free(data); letGo(c);
+  return pyramid;
 }
 
 // Install a generated image: landmarks in it, mesh, texture. `photo`: what it was made from, and the landmarks in that.
@@ -1516,7 +1532,7 @@ async function applyEdit(blob, photo, t0, apiMs, model = settings.model, ticket,
   }
 
   use(who);
-  if (id !== state.genId) return; // somebody else by now
+  if (id !== state.genId) { bmp.close(); return; } // somebody else by now
   if (ticket) ticket.stage = 'texture';
   const tex = texture();
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
@@ -1531,7 +1547,7 @@ async function applyEdit(blob, photo, t0, apiMs, model = settings.model, ticket,
   if (photo.light) light.took(photo.light, performance.now());
 
   const total = Math.round(performance.now() - t0);
-  if (debugOn) state.got = { bmp, srcPts, capturePts, genLm, bytes: blob.size, type: blob.type, at: performance.now() };
+  if (!debugOn) bmp.close(); else state.got = { bmp, srcPts, capturePts, genLm, bytes: blob.size, type: blob.type, at: performance.now() };
   state.last = { model, total, apiMs, closed, drift, detected: !!genLm };
   if (state.thumb) URL.revokeObjectURL(state.thumb);
   state.thumb = URL.createObjectURL(blob);
@@ -2239,6 +2255,13 @@ function benchOcclusion(pts) {
   B.frames++; if (any) B.covered++;
 }
 
+// For the log and for the next page (visit.js). `mb`: what the page knows it has: photos, canvases and textures. Chrome also tells how large its own heap is.
+function aboutNow() {
+  const shown = people.length ? people.map((p, k) => (k === me ? mine() : p)) : [mine()], all = new Set(shown.flatMap((p) => [p.lids, p.fading?.from, ...p.earlier]).concat(album.map((a) => a.photo)).filter(Boolean));
+  const bytes = [...all].reduce((n, p) => n + 4 * p.size[0] * p.size[1], 0) + W * H * (4 * (4 + shown.length) + 5 + 4) + shown.length * 3 * OCC_N * OCC_N, heap = performance.memory?.usedJSHeapSize;
+  return { seconds: Math.round((performance.now() - begunAt) / 1000), people: two ? 2 : 1, photos, mb: Math.round(bytes / 1048576), spare: SPARE, ...(heap && { heap: Math.round(heap / 1048576) }) };
+}
+
 function showError(msg) {
   document.body.classList.remove('loading');
   $('#error').hidden = false; $('#error').textContent = msg;
@@ -2251,9 +2274,9 @@ function showError(msg) {
     if (await window.asked) setupGL(); // the about card is up: get everything ready behind it
     await window.begun;           // camera already allowed, or BEGIN pressed on the about card (see index.html)
     if (!demo && !location.pathname.startsWith('/measure')) import('./diagnostics.js').then(({ startTrace }) => {
-      trace = startTrace(state, canvas, phone);
+      trace = startTrace(state, canvas, phone, lastVisit, aboutNow);
     }).catch(() => {}); // Optional. Camera startup must work if logging is unavailable.
-    begunAt = performance.now();
+    begunAt = performance.now(); if (!bench) keepNote(aboutNow);
     if (P) source = setupSource();
     if (!source) { source = setupSource(); setupGL(); } // the graphics are set up while the camera opens
     await source;

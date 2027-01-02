@@ -2,6 +2,7 @@
 // LiteRT.js. The page stays free while the GPU works, and mirror.js holds the camera frame back until its answers are in.
 // Where this can't load, or stops working, mirror.js goes back to MediaPipe (face.js).
 import { drawing } from './eyelids.js';
+import { free } from './memory.js';
 import { OUTLINE, eyesOf } from './people.js';
 import { MODEL, SEG_MODEL, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, drawSquare } from './face.js';
 
@@ -98,6 +99,7 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
     return { ctx, run() { // resolves once the GPU has the work, not when it is done
       const { data } = ctx.getImageData(0, 0, N, N);
       for (let i = 0, j = 0; i < pixels.length; j += 4) for (let c = 0; c < 3; c++) pixels[i++] = black + scale * data[j + c];
+      free(data);
       device.queue.writeBuffer(memory, 0, pixels);
       return model.run(tensor);
     } };
@@ -168,6 +170,7 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
     const W = frame.width, H = frame.height, k = S / Math.max(W, H), dx = (S - k * W) / 2, dy = (S - k * H) / 2, x = new Float32Array(S * S * 3);
     small.fillStyle = '#000'; small.fillRect(0, 0, S, S); small.imageSmoothingQuality = 'medium'; small.drawImage(frame, dx, dy, k * W, k * H);
     const { data } = small.getImageData(0, 0, S, S); for (let i = 0, j = 0; i < x.length; j += 4) for (let c = 0; c < 3; c++) x[i++] = data[j + c] / 127.5 - 1;
+    free(data);
     const input = new L.Tensor(x, [1, S, S, 3]), out = await finder.run(input), [boxes, scores] = [16, 1].map((n) => out[finder.getOutputDetails().findIndex((d) => d.shape.at(-1) === n)].toTypedArray().slice());
     input.delete(); for (const o of out) o.delete();
     return eyesOf(boxes, scores, S).map(({ x, y, d, score }) => ({ x: (x - dx) / k, y: (y - dy) / k, d: d / k, score }));
@@ -217,7 +220,8 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
   });
 
   // Segment two square crops of one frame ({ x, y, s } in frame px). Resolves as soon as the GPU has the work; read()
-  // then waits for the crops with their `live` (not face skin), `body` (hand or sleeve) and `cloth` (that part of body), 0-255.
+  // `bytes`: where all of them are, for free() in memory.js. read()
+  // waits for the crops with their `live` (not face skin), `body` (hand or sleeve) and `cloth` (that part of body), 0-255.
   const pack = await device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code: PACK }), entryPoint: 'main' } });
   const half = N * N, pairs = labels && each(() => ({ crops: [0, 1].map(() => ({ ...input(labels, -1, 1), packed: buffer(3 * half, STORAGE | COPY_SRC) })), both: buffer(6 * half, MAP_READ | COPY_DST) }));
   async function masks(frame, rects, classes, person = 0) {
@@ -243,7 +247,7 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
     for (const [o] of outs) o.delete();
     return { rects, read: async () => {
       const bytes = await read(both);
-      return rects.map((r, i) => ({ ...r, canvas: crops[i].ctx.canvas, classes: all?.[i],
+      return rects.map((r, i) => ({ ...r, bytes, canvas: crops[i].ctx.canvas, classes: all?.[i],
         live: new Uint8Array(bytes, i * 3 * half, half), body: new Uint8Array(bytes, (i * 3 + 1) * half, half), cloth: new Uint8Array(bytes, (i * 3 + 2) * half, half) }));
     } };
   }

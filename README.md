@@ -22,7 +22,7 @@ the mirror takes another photo, up to three. On the CPU the network runs in a wo
 doesn't stand still when it closes the eyes in another photo later on. It paints at 192 px, so its lids are smoother than skin with
 camera noise. `regrain` gives them what they lack (`&grain=0` turns it off): made-up noise, as strong, as coarse and as colorful as in the
 calmest part of the forehead and cheeks, because pores and wrinkles are not noise. The network and its runtime add about 19 MB to the
-first visit. `bench/eyelids.html` times it on a phone, `bench/compare-eyelids.mjs` puts it next to the large model it learned
+first visit, 17 in Safari, which gets the smaller runtime without a GPU part. `bench/eyelids.html` times it on a phone, `bench/compare-eyelids.mjs` puts it next to the large model it learned
 from, and `bench/modes.mjs` checks that nothing is uploaded. `bench/archive.mjs` runs the page's code on a folder of photos and
 prints how many eyes it closed and how much fine detail the lids have, next to the image API's result for the same photo.
 
@@ -117,6 +117,35 @@ ONNX Runtime can fail to start: it sets 4 GB of address space aside for a networ
 that after a few reloads. So its limit is 128 MB, and if it still fails, three more attempts with a fresh copy, then one reload of the page. The
 mirror never opens with the plain video: the feed stays frosted and says "please reload the page" while the attempts go on.
 The log has the reason (`eyelids-failed`: memory, download, wrong answer, runtime). `bench/failures.mjs` makes it fail.
+
+### Memory
+
+An iPhone ends a page that takes too much memory, without a word, and Safari loads it again: no event, no error, the log just stops. That
+happened after two and a half minutes with two people and 13 photos. The page didn't leak. It asked for 40 to 120 MB of new memory a second, mostly
+camera pictures that it reads, and Safari only looks for what is no longer needed when a page has grown to about twice its size. So now
+
+- `public/memory.js` gives pictures and masks back as soon as they have been used, instead of leaving them to the garbage collector
+- Safari gets the runtime for the CPU alone (15 MB of code instead of 29), and the network's file is handed to the worker, not copied
+- canvases and bitmaps of a photo are emptied when its eyes are on the screen, and the picture on the screen has no buffers for depth and smooth edges
+
+`bench/memory.mjs` runs the mirror for minutes and measures its process (`--people 3`: three who come and go, `bench/pair.js` scene `party`). Four
+minutes in WebKit, in MB:
+
+| | usually | 90% of the time below | most |
+|---|---|---|---|
+| one person, before | 657 | 1100 | 1289 |
+| one person, now | 631 | 641 | 706 |
+| three people, before | 929 | 1294 | 1411 |
+| three people, now | 596 | 722 | 824 |
+
+This is WebKit on a computer, without WebGPU. How much an iPhone allows, and how much the page takes there, can't be measured from here. In Chromium
+little changed (most: 655, now 644), because it cleans up sooner.
+
+If a page is ended all the same, the next one knows (`public/visit.js`): while the mirror is on the screen it keeps a note in the tab's own storage, with
+numbers only, and takes it back when the page is closed, reloaded or put in the background. If the note is still there and less than 30 seconds old, the mirror goes on
+without the card, and takes less: the network is put away between photos (`?spare=1`), which costs about half a second per photo. If it
+happens twice within two minutes, the card is back. The same goes for a page that had to load itself again because the graphics were lost. The log has `stopped` in
+`start`, with how long the last visit was, how many people and photos, and `running` once a minute. `bench/ended.mjs` stops the process the hard way and checks all that.
 
 ### Eyebrows
 

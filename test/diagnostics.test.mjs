@@ -34,6 +34,13 @@ test('why the network did not start is one of a few words, never the text of the
   assert.deepEqual(parseDiagnostics({ page, events: [{ ...failed, why: 'RangeError: Out of memory' }] }).events, [rest]);
 });
 
+test('how the last visit ended and how much this one has are numbers', () => {
+  const start = { event: 'start', ms: 10, attempt: 0, stopped: true, ago: 2100, lastSeconds: 148, lastPeople: 2, lastPhotos: 13, lastMb: 60, times: 1, self: false };
+  const running = { event: 'running', ms: 60000, attempt: 1, seconds: 60, people: 2, photos: 5, mb: 48, heap: 90, spare: false };
+  assert.deepEqual(parseDiagnostics({ page, events: [start, running] }).events, [start, running]);
+  assert.deepEqual(parseDiagnostics({ page, events: [{ ...running, people: 'two names', mb: [1] }] }).events.map((e) => [e.people, e.mb]), [[undefined, undefined]]);
+});
+
 test('diagnostics have separate limits and log just the validated events', async t => {
   const logs = [];
   t.mock.method(console, 'log', row => logs.push(row));

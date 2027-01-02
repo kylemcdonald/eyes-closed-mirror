@@ -10,6 +10,7 @@
 // The network doesn't close every eye at the first try: deep-set eyes under low brows, or harsh light, can leave one half
 // open. So `judge(canvas)` says how closed each eye looks, [right, left] in 0..1 (or a promise of that), and where one isn't,
 // the network gets the patch again cut a little differently. Each eye keeps its best try.
+import { letGo } from './memory.js';
 const SHUT = 0.6; // closed enough to stop trying
 const TRIES = [{}, { zoom: 1.4 }, { zoom: 1.7, passes: 3 }, { zoom: 1.7, up: -0.08 }, { zoom: 1.5, passes: 2 }, { zoom: 1.7 }];
 const PATIENCE = 2000; // ms, for slow devices: no new try after this
@@ -215,9 +216,10 @@ export async function loadEyelids({ url = '/models/eyelids.onnx', backend = null
   } finally { done(); }
 }
 
-export async function startRuntime() {
+// The one for the CPU alone is half as large: 15 MB of code instead of 29. In Safari, where nothing else is used, starting it took up to 330 MB less.
+export async function startRuntime(ep) {
   // Once its start has failed, ONNX Runtime refuses every other one. Under another address it is a new copy that doesn't know.
-  const copy = copies++, ort = await import(`${ORT}ort.webgpu.min.mjs${copy ? `?${copy}` : ''}`);
+  const copy = copies++, ort = await import(`${ORT}ort.${ep === 'wasm' ? 'wasm' : 'webgpu'}.min.mjs${copy ? `?${copy}` : ''}`);
   ort.env.wasm.wasmPaths = ORT;
   ort.env.wasm.numThreads = 1; // more would need cross-origin isolation headers
   ort.env.logLevel = 'error';
@@ -233,41 +235,44 @@ export async function startNetwork(ort, bytes, ep) {
   } };
 }
 // The same in a worker (eyelids-worker.js). Null if there can't be one here. When the network doesn't start in it, the worker is
-// gone, and all of its memory with it.
-async function beside(bytes) {
+// gone, and all of its memory with it. `take()` gets the model: it is handed over, not copied.
+async function beside(take) {
   let worker, stop; const waiting = [];
   try { worker = new Worker(new URL('./eyelids-worker.js', import.meta.url), { type: 'module' }); } catch { return null; }
   const broken = new Promise((_, no) => { stop = no; }); broken.catch(() => {});
   worker.onerror = (e) => { e.preventDefault?.(); stop(Object.assign(new Error(e.message || 'the worker stopped'), { worker: true })); };
   worker.onmessage = ({ data }) => { const { yes, no } = waiting.shift(); if (data.error) no(Object.assign(new Error(data.error), { why: data.why })); else yes(data); };
-  const ask = (what) => Promise.race([broken, new Promise((yes, no) => { waiting.push({ yes, no }); worker.postMessage(what); })]);
+  const ask = (what, over) => Promise.race([broken, new Promise((yes, no) => { waiting.push({ yes, no }); worker.postMessage(what, over); })]);
   try {
-    const { n } = await ask({ bytes });
-    return { n, beside: true, run: async (input) => (await ask({ input })).y };
+    const bytes = await take(), { n } = await ask({ bytes }, [bytes.buffer]);
+    return { n, beside: true, end: () => worker.terminate(), run: async (input) => (await ask({ input })).y };
   } catch (e) { worker.terminate(); if (e.worker) { console.warn('eyelids: no worker', e); return null; } throw e; }
 }
 
 async function load(url, backend, kept) {
   const t0 = performance.now(), download = (work) => work.catch((e) => { throw Object.assign(e, { why: 'download' }); });
-  let runtime = null;
-  const [bytes, answers] = kept.files ??= await download(Promise.all([
-    fetch(url).then(async (r) => { if (!r.ok) throw new Error(`eyelid model: HTTP ${r.status}`); return new Uint8Array(await r.arrayBuffer()); }),
-    fetch(url.replace(/onnx$/, 'json')).then((r) => (r.ok ? r.json() : null)).catch(() => null)]));
+  const runtimes = {};
+  // 14 MB that only the network itself needs. Whoever needs it again gets it from the browser's cache.
+  let weight = 0;
+  const model = () => download(fetch(url).then(async (r) => { if (!r.ok) throw new Error(`eyelid model: HTTP ${r.status}`); return new Uint8Array(await r.arrayBuffer()); }));
+  const take = async () => { const bytes = kept.model ?? await model(); kept.model = null; weight = bytes.length; return bytes; };
+  [kept.model, kept.answers] = await Promise.all([kept.model ?? model(), kept.answers ?? fetch(url.replace(/onnx$/, 'json')).then((r) => (r.ok ? r.json() : null)).catch(() => null)]);
+  const { answers } = kept;
   // Some browsers offer WebGPU on an emulated GPU, which is far slower than the CPU. Skip those, and time the rest:
   // a slow GPU has to beat the CPU to be used.
   const gpu = await navigator.gpu?.requestAdapter().catch(() => null);
   const realGpu = gpu && !(gpu.info?.isFallbackAdapter ?? gpu.isFallbackAdapter) && !/swiftshader|llvmpipe/i.test(gpu.info?.architecture + gpu.info?.description);
   const tryOn = async (ep) => {
     // The CPU takes a third of a second on a phone, and the mirror would stand still for that long: do it beside the page.
-    let own = ep === 'wasm' && globalThis.Worker ? await beside(bytes) : null;
-    if (!own) { runtime ??= await download(startRuntime()); own = await startNetwork(runtime, bytes, ep); }
+    let own = ep === 'wasm' && globalThis.Worker ? await beside(take) : null;
+    if (!own) own = await startNetwork(runtimes.webgpu ?? (runtimes[ep] ??= await download(startRuntime(ep))), await take(), ep); // the one for the GPU can do both
     const { n } = own, input = new Float32Array(2 * 3 * n * n), run = () => own.run(input);
     input.set(drawing(n));
     let y = await run(); // compiles the shaders, so the first photo isn't slow
     const start = performance.now(); y = await run();
     const ms = performance.now() - start, off = answers ? Math.max(...answers.at.map((i, k) => Math.abs(y[i] - answers.is[k]))) : 0;
     if (!(off < 0.03)) throw Object.assign(new Error(`wrong by ${off}`), { wrong: true }); // also when it is NaN
-    return { ep, n, input, run, ms, off, beside: own.beside };
+    return { ep, n, input, run, ms, off, beside: own.beside, end: own.end };
   };
   let net = null, error, gpuWrong = false;
   for (const ep of backend ? [backend] : [...(realGpu ? ['webgpu'] : []), 'wasm']) {
@@ -280,7 +285,7 @@ async function load(url, backend, kept) {
     }
   }
   if (!net) throw Object.assign(error, error.wrong && { why: 'wrong' });
-  const { n, input, run } = net, plane = n * n;
+  const { n, input } = net, plane = n * n; let { run, end } = net;
   const alpha = feather(n), patch = canvas(n), px = patch.getContext('2d', { willReadFrequently: true });
   const loadMs = performance.now() - t0;
 
@@ -288,17 +293,18 @@ async function load(url, backend, kept) {
   async function draw(photo, lm, { zoom, up, passes = 1 }) {
     const w = photo.width, h = photo.height, mats = EYES.map((eye) => patchMatrix(lm, eye, w, h, n, zoom, up));
     // Canvas skips pixels when it shrinks an image a lot, so halve the photo first where needed.
-    let src = photo, k = 1;
+    let src = photo, k = 1; const halves = [];
     while (Math.hypot(mats[0].a, mats[0].b) / k < 0.5 && k > 1 / 8) {
       const half = document.createElement('canvas'); half.width = src.width >> 1; half.height = src.height >> 1;
       const c = half.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(src, 0, 0, half.width, half.height);
-      src = half; k /= 2;
+      halves.push(src = half); k /= 2;
     }
     mats.forEach((m, e) => {
       px.setTransform(m); px.imageSmoothingQuality = 'high'; px.drawImage(src, 0, 0, w, h); px.resetTransform();
       const d = px.getImageData(0, 0, n, n).data, o = e * 3 * plane;
       for (let i = 0; i < plane; i++) for (let c = 0; c < 3; c++) input[o + c * plane + i] = d[i * 4 + c] / 255;
     });
+    halves.forEach(letGo);
     const before = input.slice(); let y;
     for (let p = 0; p < passes; p++) { if (p) for (let i = 0; i < y.length; i++) input[i] = Math.max(0, Math.min(1, y[i])); y = await run(); }
     return mats.map((m, e) => {
@@ -318,7 +324,12 @@ async function load(url, backend, kept) {
   }
 
   return {
-    enough: SHUT, backend: net.ep, beside: !!net.beside, size: n, bytes: bytes.length, loadMs, off: net.off, gpuWrong,
+    enough: SHUT, backend: net.ep, beside: !!net.beside, size: n, bytes: weight, loadMs, off: net.off, gpuWrong,
+    // Nobody needs it for now: end the worker, and with it all of its memory, about 180 MB in Safari. The next photo starts another one.
+    sleep() {
+      if (!end) return;
+      end(); end = null; run = async () => { const next = await beside(take); if (!next) throw new Error('no worker'); end = next.end; run = () => next.run(input); return run(); };
+    },
     // For ?test=1: the last photo again on the other backend. Resolves to the largest difference in 0..1.
     async compare() {
       const other = await tryOn(net.ep === 'webgpu' ? 'wasm' : 'webgpu'), mine = await run();
@@ -333,14 +344,14 @@ async function load(url, backend, kept) {
     async close(photo, lm, judge = null, grain = false, rest = null) {
       const start = performance.now(), best = [null, null]; let tries = 0, out;
       for (const how of TRIES) {
-        const eyes = await draw(photo, lm, how); await rest?.(); out = lay(photo, eyes); tries++; await rest?.();
+        const eyes = await draw(photo, lm, how); await rest?.(); letGo(out); out = lay(photo, eyes); tries++; await rest?.();
         const shut = await judge?.(out);
         if (!shut) { if (tries === 1) { if (grain) await regrain(photo, out, lm, rest); return { canvas: out, shut: null, tries, ms: performance.now() - start }; } continue; }
         eyes.forEach((eye, e) => { if (!(best[e]?.shut >= shut[e])) best[e] = { ...eye, shut: shut[e], at: tries }; });
         if (best.every((b) => b.shut >= SHUT) || performance.now() - start > PATIENCE) break;
       }
       await rest?.();
-      if (!best.every((b) => b.at === tries)) out = lay(photo, best);
+      if (!best.every((b) => b.at === tries)) { letGo(out); out = lay(photo, best); }
       if (grain) await regrain(photo, out, lm, rest);
       return { canvas: out, shut: best.map((b) => b.shut), tries, ms: performance.now() - start };
     },

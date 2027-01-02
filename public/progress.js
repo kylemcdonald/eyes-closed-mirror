@@ -9,6 +9,7 @@
 export const FILES = {
   tracker: { 'vision_wasm_internal.wasm': [2005451, 9423986], 'face_landmarker.task': [3758596] },
   network: { 'eyelids.onnx': [13745835], 'ort-wasm-simd-threaded.asyncify.wasm': [5983404, 28747738] },
+  cpu: { 'eyelids.onnx': [13745835], 'ort-wasm-simd-threaded.wasm': [2798035, 14848852] }, // instead of `network` in Safari
 };
 // Milliseconds on an iPhone, from the page's own log: start the face tracker, start the eyelid network, find the face and
 // wait until it holds still, close the eyes in the photo and put it on the face. `again`: what is left of that when the first
@@ -19,10 +20,10 @@ const GUESS = 5000, WINDOW = 3000; // bytes per ms before anything has arrived; 
 const left = (ms, since, now) => since == null ? ms : Math.max(0, ms - (now - since));
 
 export class Progress {
-  // `network`: whether the eyes are closed on this device. `photo`: ms to close them, if an API does it.
+  // `network`: whether the eyes are closed on this device, 'cpu' if without its GPU. `photo`: ms to close them, if an API does it.
   constructor({ network = true, photo = TIMES.photo } = {}) {
     this.groups = { tracker: this.group('tracker') };
-    if (network) this.groups.network = this.group('network');
+    if (network) this.groups.network = this.group(network === 'cpu' ? 'cpu' : 'network');
     this.photo = photo;
     this.since = {}; // when each step began
     this.speeds = []; // [time, bytes so far]

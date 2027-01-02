@@ -2,6 +2,7 @@
 // that combines optical flow (zero lag, very low jitter, but drifts) with per-frame landmark detection
 // (no drift, but noisy) as a complementary filter.
 
+import { free } from './memory.js';
 const LEVELS = 4;     // pyramid levels: 1, 1/2, 1/4, 1/8
 export let HW = 8;    // LK window half-size -> 17x17
 const MAX_ITER = 12;
@@ -536,6 +537,7 @@ export class FusedTracker {
     const t0 = performance.now();
     const img = ctx.getImageData(x0, y0, rw, rh);
     const cur = buildPyramid(img.data, rw, rh, x0, y0, this.spare);
+    free(this.seen?.rgba);
     this.seen = { rgba: img.data, w: rw, h: rh, x0, y0 }; // this frame in colour around the eyes, for nose.js
     const t1 = performance.now();
 

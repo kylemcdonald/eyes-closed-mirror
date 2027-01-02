@@ -37,6 +37,14 @@ test('the sizes are those of the files in use', () => {
   assert.match(source('face.js'), /MP_VERSION = '0\.10\.14'/);
 });
 
+test('without the GPU there is less to load', () => {
+  const sum = (network) => Object.values(new Progress({ network }).groups.network.files).reduce((n, f) => n + f.wire, 0);
+  assert.ok(sum('cpu') < sum(true) - 3e6);
+  assert.equal(new Progress({ network: false }).groups.network, undefined);
+  const source = fs.readFileSync(new URL('../public/eyelids.js', import.meta.url), 'utf8'); // its runtime is the one for the CPU alone
+  assert.match(source, /ep === 'wasm' \? 'wasm' : 'webgpu'/);
+});
+
 test('a course starts where the bar is, moves on, and never arrives by itself', () => {
   for (const [now, next] of [[20000, 550], [750, 550], [0, 550], [550, 0], [0, 0], [1e9, 550]]) {
     const steps = course(now, next);

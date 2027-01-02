@@ -90,7 +90,7 @@
 <body class="loading">
 <script>
   // ?api=true: an online image model closes the eyes, instead of a network in this browser. For demos on slow devices and
-  // connections: a photo each way is about 0.2 MB, the network and its runtime are 19 MB. This class is what mirror.js reads.
+  // connections: a photo each way is about 0.2 MB, the network and its runtime are 19 MB (17 in Safari). This class is what mirror.js reads.
   { const api = new URLSearchParams(location.search).get('api'); if (api !== null && !['false', '0'].includes(api)) document.body.classList.add('api'); }
 </script>
 <div id="stage">
@@ -160,6 +160,9 @@
   let setAsked; window.asked = new Promise((r) => { setAsked = r; });
   window.begun = (async () => {
     if (new URLSearchParams(location.search).get('demo') && !new URLSearchParams(location.search).has('intro')) return setAsked(false);
+    try { // the browser ended the mirror a moment ago, in the middle of it (visit.js): go on without the card, but only once
+      if (sessionStorage.getItem('ecm.visit')) { const { last, SOON } = await import('./visit.js'); if (last && last.ago < SOON && last.times < 2) return setAsked(false); }
+    } catch {}
     try { if ((await navigator.permissions.query({ name: 'camera' })).state === 'granted') return setAsked(false); } catch {}
     setAsked(true);
     const about = document.getElementById('about');

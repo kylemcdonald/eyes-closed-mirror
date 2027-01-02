@@ -25,7 +25,8 @@ export function eyeSample(gl, camera, x, y, mirror, occ) {
 
 // One random name per document, including reloads. No cookies or storage.
 // Buffer nearby milestones and flush on hide, even while an edit is pending.
-export function startTrace(state, canvas, coarse) {
+// `last`: the visit before this one, if the browser ended it (visit.js). `now()`: numbers about this one, sent once a minute: when a page is ended, the log just stops.
+export function startTrace(state, canvas, coarse, last = null, now = null) {
   const page = Array.from(crypto.getRandomValues(new Uint8Array(12)), x => x.toString(16).padStart(2, '0')).join('');
   let current = { attempt: 0, stage: 'startup' }, timer, queue = [];
   let due = Infinity, installed = 0, sample = 0, frames = 0, misses = 0, inactive = 0;
@@ -50,7 +51,9 @@ export function startTrace(state, canvas, coarse) {
       'NetworkError', 'NotReadableError', 'TypeError', 'RangeError', 'SecurityError', 'RuntimeError'].includes(e?.name) ? e.name : 'other';
     note('error', { error: name }, ticket);
   }
-  note('start', { coarse, navigation: performance.getEntriesByType('navigation')[0]?.type });
+  note('start', { coarse, navigation: performance.getEntriesByType('navigation')[0]?.type, stopped: !!last,
+    ...(last && { ago: last.ago, lastSeconds: last.seconds, lastPeople: last.people, lastPhotos: last.photos, lastMb: last.mb, times: last.times, self: last.self }) });
+  if (now) setInterval(() => { if (!document.hidden) note('running', now()); }, 60000);
   document.addEventListener('visibilitychange', () => note(document.hidden ? 'hidden' : 'visible'));
   window.addEventListener('pagehide', e => { note('pagehide', { persisted: e.persisted }); flush(); });
   window.addEventListener('pageshow', e => { if (e.persisted) note('pageshow', { persisted: true }); });
