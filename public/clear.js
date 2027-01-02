@@ -36,6 +36,33 @@ export function veils(mask, n, rect, lm, w, h) {
   });
 }
 
+// How much each crop of the segmenter counts where they don't agree what is face. In very weak light it takes dark skin for background, most of all in
+// the wide crop, and the closed eyes would be gone. But there is a face, or there were no landmarks: so the more of its middle, `band` [x0, y0, x1, y1] in px,
+// a crop sees as neither face nor hand, the less it counts. Only in such light, where the face is at most `DIM` bright, 0-255: in any other, a crop that
+// sees no face may well be the one that sees what is held in front of it. `crops`: { live, body, x, y, s }, n x n. `bright`: of the face.
+const DIM = [16, 24];
+export function trust(crops, n, [x0, y0, x1, y1], bright) {
+  const dim = Math.max(0, Math.min(1, (DIM[1] - bright) / (DIM[1] - DIM[0]))); if (!dim) return crops.map(() => 1 / crops.length);
+  const blind = crops.map(({ live, body, x, y, s }) => {
+    let sum = 0, all = 0;
+    for (let j = 0; j < M; j++) for (let i = 0; i < M; i++) {
+      const u = Math.floor((x0 + (x1 - x0) * (i + 0.5) / M - x) / s * n), v = Math.floor((y0 + (y1 - y0) * (j + 0.5) / M - y) / s * n); if (u < 0 || v < 0 || u >= n || v >= n) continue;
+      all++; sum += Math.max(0, live[v * n + u] - body[v * n + u]);
+    }
+    return all ? sum / all / 255 : 0;
+  });
+  const see = blind.map((b) => (1 - b) ** 2), sum = see.reduce((p, q) => p + q);
+  return see.map((v) => (1 - dim) / crops.length + dim * (sum > 0.01 ? v / sum : 1 / crops.length));
+}
+
+// How bright that is, 0-255, in the grayscale pyramid of flow.js
+export function brightness(pyr, [x0, y0, x1, y1]) {
+  const at = pyr.levels.length - 1, { w, h, data } = pyr.levels[at], f = 1 << at, lim = (v, m) => Math.max(0, Math.min(m, v));
+  const u0 = lim(Math.round((x0 - pyr.x0) / f), w - 1), u1 = lim(Math.round((x1 - pyr.x0) / f), w), v0 = lim(Math.round((y0 - pyr.y0) / f), h - 1), v1 = lim(Math.round((y1 - pyr.y0) / f), h);
+  let sum = 0, all = 0; for (let v = v0; v < v1; v++) for (let u = u0; u < u1; u++) { sum += data[v * w + u]; all++; }
+  return all ? sum / all : 255;
+}
+
 // How far apart two sets of landmarks of the same picture are at the corners of the eyes, [right, left], 1 is the most there may be. Where something is in front of an eye, or the
 // picture is blurred, two models don't guess the same.
 export function disagree(a, b, w = 1, h = 1) {

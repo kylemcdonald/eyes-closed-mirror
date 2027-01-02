@@ -16,7 +16,7 @@ import { NoseEdge } from './nose.js';
 import { eyeFrame, LiveBrows, photoBrows } from './brows.js';
 import { LightWatch, lightOf } from './light.js';
 import { Crowd, Company, alike, apart, facing, looks, place, mark, tooLarge, turned } from './people.js';
-import { veils, disagree, overlap, prints, EyeCheck, POSE } from './clear.js';
+import { veils, disagree, overlap, prints, trust, brightness, EyeCheck, POSE } from './clear.js';
 import { PhotoGuard, MUCH, HAND, handShare, sharpness, HOLD } from './photo.js';
 import { EyeTemplate, FusedTracker, setWindow, setKeyEps, buildPyramid, registerEdit } from './flow.js';
 // phones: smaller optical-flow windows to keep per-frame tracking cheap
@@ -934,6 +934,7 @@ let occ = {
   lo: 0.25, hi: 0.6, // where the mask's edge sits (smoothstep on 1 - face skin)
   layers: {},        // tight / wide: the segmentation of each crop
   buf: new Uint8Array(OCC_N * OCC_N),  // hand or sleeve: steers the tracker and holds off captures
+  cloth: new Uint8Array(OCC_N * OCC_N), // not 0 where that is more cloth than skin
   mask: new Uint8Array(OCC_N * OCC_N), // everything but face skin: where the live frame is kept
 };
 const shared = occ; // with the models
@@ -968,24 +969,26 @@ const cropLayers = [];
 function segmentCrop({ x, y, s }, i, frame = frameSource) {
   const L = (cropLayers[i] ??= {
     canvas: Object.assign(document.createElement('canvas'), { width: OCC_N, height: OCC_N }),
-    live: new Uint8Array(OCC_N * OCC_N), body: new Uint8Array(OCC_N * OCC_N),
+    live: new Uint8Array(OCC_N * OCC_N), body: new Uint8Array(OCC_N * OCC_N), cloth: new Uint8Array(OCC_N * OCC_N),
   });
   L.ctx ??= L.canvas.getContext('2d', { alpha: false });
   L.ctx.fillStyle = '#808080'; L.ctx.fillRect(0, 0, OCC_N, OCC_N);
   drawSquare(L.ctx, frame, x, y, s, OCC_N);
   const r = occ.seg.segment(L.canvas), get = (c) => r.confidenceMasks[c].getAsFloat32Array();
   const body = get(SEG_BODY_SKIN), clothes = get(SEG_CLOTHES), face = get(SEG_FACE_SKIN);
-  for (let i = 0; i < L.live.length; i++) { L.body[i] = 255 * Math.min(1, body[i] + clothes[i]); L.live[i] = 255 * Math.max(0, Math.min(1, 1 - face[i])); }
+  for (let i = 0; i < L.live.length; i++) { L.body[i] = 255 * Math.min(1, body[i] + clothes[i]); L.cloth[i] = 255 * clothes[i]; L.live[i] = 255 * Math.max(0, Math.min(1, 1 - face[i])); }
   if (debugOn) L.classes = r.confidenceMasks.map((c) => c.getAsFloat32Array().slice());
   r.close?.();
   return Object.assign(L, { x, y, s });
 }
 // Fuse both crops on the tight grid. Keep the stronger hand prediction.
 const resampleRow = { i: new Int32Array(OCC_N), f: new Float32Array(OCC_N) };
-function mergeLayers({ tight, wide }) {
+// `band` [x0, y0, x1, y1] in px: the middle of the face.
+function mergeLayers({ tight, wide }, band) {
   occ.buf.set(tight.body); occ.mask.set(tight.live);
-  if (!wide) return;
-  const { live, body } = wide, { i: xi, f: xf } = resampleRow, k = tight.s / wide.s, max = OCC_N - 1.001;
+  if (!wide) { for (let o = 0; o < occ.cloth.length; o++) occ.cloth[o] = 2 * tight.cloth[o] > tight.body[o] ? 255 : 0; return; }
+  const [ka, kb] = trust([tight, wide], OCC_N, band, tracker.pyr ? brightness(tracker.pyr, band) : 255);
+  const { live, body, cloth } = wide, { i: xi, f: xf } = resampleRow, k = tight.s / wide.s, max = OCC_N - 1.001;
   const at = (from, to, u) => Math.max(0, Math.min(max, (from - to) / wide.s * OCC_N + (u + 0.5) * k - 0.5));
   for (let u = 0; u < OCC_N; u++) { const v = at(tight.x, wide.x, u); xi[u] = v; xf[u] = v - xi[u]; }
   for (let j = 0, o = 0; j < OCC_N; j++) {
@@ -998,7 +1001,9 @@ function mergeLayers({ tight, wide }) {
       // for those, keeping either crop's evidence of a finger or sleeve.
       // Give ambiguous hand boundaries a soft safety margin. Keep the
       // original probabilities in buf for pose fitting and capture.
-      occ.mask[o] = Math.min(255, Math.max(1.4 * Math.max(occ.buf[o], b), (occ.mask[o] + m) * 0.5));
+      occ.mask[o] = Math.min(255, Math.max(1.4 * Math.max(occ.buf[o], b), ka * occ.mask[o] + kb * m));
+      const c = cloth[a] * w00 + cloth[a + 1] * w10 + cloth[a + OCC_N] * w01 + cloth[a + OCC_N + 1] * w11, most = Math.max(tight.cloth[o], c);
+      occ.cloth[o] = most > Math.max(tight.body[o] - tight.cloth[o], b - c) ? 255 : 0; // more cloth than skin
       if (b > occ.buf[o]) occ.buf[o] = b;
     }
   }
@@ -1016,9 +1021,9 @@ function updateOcclusion(pts, layers) {
   if (tracker.rigid && tracker.source === 'detector' && tracker.farDet >= 2) for (const eye of eyeTemplates) eye.previous = false;
   const { x0, y0, x1, y1 } = eyeBand(pts), [{ x, y, s }] = layers;
   occ.layers = { tight: layers[0], wide: layers[1] };
-  mergeLayers(occ.layers);
+  mergeLayers(occ.layers, [x0 * W, y0 * H, x1 * W, y1 * H]);
   const other = two && crowd.before(me); // the face of somebody in front of this one is no place for these eyes
-  if (other) for (const m of [occ.mask, occ.buf]) mark(m, OCC_N, other, W, H, x, y, s);
+  if (other) { for (const m of [occ.mask, occ.buf]) mark(m, OCC_N, other, W, H, x, y, s); mark(occ.cloth, OCC_N, other, W, H, x, y, s, 0); }
   // share of the eye band's bounding box that is covered (gates captures, extends the face-lost grace)
   const toM = (v, c0) => Math.max(0, Math.min(OCC_N - 1, Math.round((v - c0) / s * OCC_N)));
   const bx0 = toM(x0 * W, x), bx1 = toM(x1 * W, x), by0 = toM(y0 * H, y), by1 = toM(y1 * H, y);
@@ -1613,9 +1618,9 @@ function notePhoto() {
 async function checkPhoto() {
   if (!state.unchecked || state.phase !== 'ready' || !occ.ready) return;
   state.unchecked = false; const lm = kept.result.faceLandmarks[0], crops = eyeBand(bandOf(lm)).crops;
-  const who = me, [{ live, body, x, y, s }] = gpu?.trusted ? await (await gpu.masks(kept.canvas, crops, false, who)).read() : [segmentCrop(crops[0], 0, kept.canvas)];
+  const who = me, [{ live, body, cloth, x, y, s }] = gpu?.trusted ? await (await gpu.masks(kept.canvas, crops, false, who)).read() : [segmentCrop(crops[0], 0, kept.canvas)];
   const rect = [x / W, y / H, s / W, s / H], veil = Math.max(...veils(live, OCC_N, rect, lm, W, H)); use(who); if (lids) lids.veil = veil; state.doubt = veil > DOUBT; state.doubtful = performance.now();
-  if (handShare(body, OCC_N, rect, lm, W, H) > HAND || veil > 1) state.makeshift = true;
+  if (handShare(body, OCC_N, rect, lm, W, H, cloth) > HAND || veil > 1) state.makeshift = true;
 }
 // How much there is in front of the worse eye in this frame, 1 is the most there may be (clear.js)
 const DOUBT = 0.5, DOUBTFUL = 15000; // with more than this, another photo as soon as there is clearly less, for so many ms
@@ -1625,7 +1630,7 @@ function veilOf(lm) {
 }
 // Something was in front of an eye in the photo after all: another one.
 function checkEyes(result, lm, t) {
-  const free = occ.on && handShare(occ.buf, OCC_N, occ.rect, lm, W, H) <= HAND && veilOf(lm) <= 1;
+  const free = occ.on && handShare(occ.buf, OCC_N, occ.rect, lm, W, H, occ.cloth) <= HAND && veilOf(lm) <= 1;
   if (!free || turned(facing(lm, W, H), lids.way) > POSE || (eyesClosedScore(result) ?? 0) > 0.3) return;
   if (eyeCheck.look(prints(frameSource, lm, W, H), lids.prints, t)) { state.makeshift = state.doubt = true; state.doubtful = t; guard.reset(); eyeCheck.reset(); }
 }
@@ -1644,7 +1649,7 @@ function considerPhoto(result, t) {
   if (photoWorks && exposure.settled && !occ.ready && t - hands.seen < 500) hands.left -= t - hands.seen;
   hands.seen = t;
   const coming = settings.occlusion && !occ.on && !occ.none && (occ.ready || hands.left > 0);
-  const first = !state.revealed, hand = occ.on ? handShare(occ.buf, OCC_N, occ.rect, lm, W, H) : coming ? null : 0, blink = eyesClosedScore(result) ?? 0;
+  const first = !state.revealed, hand = occ.on ? handShare(occ.buf, OCC_N, occ.rect, lm, W, H, occ.cloth) : coming ? null : 0, blink = eyesClosedScore(result) ?? 0;
   if (again && light.due(t)) {
     if (hand > HAND || hand === null) state.handAt = t;
     const was = light.wanted;
@@ -2037,7 +2042,7 @@ function use(k) {
 function secondPerson() {
   const f = (n) => new Float32Array(n), n = STABLE.length * 2, templates = [new EyeTemplate(), new EyeTemplate()], t = new FusedTracker(TRACK.length, STABLE.length, REF.length); t.eyes = templates;
   const tex = texture(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, OCC_N, OCC_N, 0, gl.RED, gl.UNSIGNED_BYTE, null);
-  const mask = Object.assign(Object.create(shared), { on: false, rect: f(4), frac: 0, ms: 0, last: 0, layers: {}, buf: new Uint8Array(OCC_N * OCC_N), mask: new Uint8Array(OCC_N * OCC_N) });
+  const mask = Object.assign(Object.create(shared), { on: false, rect: f(4), frac: 0, ms: 0, last: 0, layers: {}, buf: new Uint8Array(OCC_N * OCC_N), cloth: new Uint8Array(OCC_N * OCC_N), mask: new Uint8Array(OCC_N * OCC_N) });
   const s = { ...state, phase: 'idle', amount: 0, target: 0, genId: 0, last: null, thumb: null, looks: null, best: null, takes: 0, failures: 0, retryAt: 0, makeshift: false, wasMakeshift: false, doubt: false, flawed: 0, unchecked: false, unsure: false, occludedAt: -1e9, closeAt: -1e9, askAt: 0, guess: null, lastSeen: -1e9, lockedAt: -1e9 };
   Object.defineProperty(s, 'revealed', { get: () => first.revealed, set: (v) => { first.revealed = v; } }); const first = state;
   people[0] = mine();

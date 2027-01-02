@@ -78,6 +78,10 @@ who can't hold still, or a tablet at a fixed angle. A hand is different: those 3
 would stay in the picture for the whole visit. Only after 8 s, when it may be no hand at all, there is a photo with it, and the next clear
 frame replaces it. The same goes for a photo from before the hand mask was running, if it turns out to have a hand in it.
 
+The segmenter calls a headscarf or a beanie clothes, like a sleeve. Next to the eyes that is no hand, and it stays as long as its owner: 18 of 178
+synthetic faces with a headscarf and 7 of 167 with a beanie waited 8 s for nothing. So cloth only counts where the closed eye is painted, and skin everywhere. Now it
+is none of them, and of 1,266 eyes with a synthetic hand or sleeve over them, 1,239 are noticed instead of 1,246: one hand and 6 sleeves less.
+
 Anything else in front of an eye would stay as a smudge: a strand of hair, or the head of somebody who leans in. So each eye is checked
 three times (`public/clear.js`). Before the photo, its surroundings must be face skin, and not within the outline of another face that is followed.
 Glasses that reflect can look like that all the time, so after 2.5 s there is a photo for now (8 s if it is more than glasses ever were). In the photo,
@@ -198,7 +202,9 @@ average with WebGPU and 1.6 px with MediaPipe, on a 1280 x 720 picture, and both
 The closed eyes are drawn, and colours sampled for the blend, only on pixels labelled face skin, so hands, hair, glasses
 frames and objects all stay in front. Body skin + clothes (a hand or sleeve) separately tells the tracker which points
 are covered. Two square crops around the eyes are segmented for every frame. Either can protect a hand or sleeve. The mirror
-averages other non-face predictions to reduce false positives from sharp shadows. The wide crop (3.2x the eye band's width) shows the model the whole hand and arm. Without
+averages other non-face predictions to reduce false positives from sharp shadows. In almost no light (the face at most 24 of 255 bright) the wide crop takes very
+dark skin for background, and then a crop counts less the less face it sees in the middle of the face (`trust` in `public/clear.js`): 4 of 38
+people with very dark skin got no closed eyes there, or after 4 to 10 s, and none of 37 with light skin. Now all 75 do, within 3 s. The wide crop (3.2x the eye band's width) shows the model the whole hand and arm. Without
 that it calls a finger face skin, above all when motion blurs it. The tight one (1.6x) keeps the edges sharp. On generated
 photos of people holding a finger over one eye, degraded with blur, motion and dim light, the tight crop alone finds 70% of
 the finger, the wide one 77%, both 83%. In the live benchmark (`&hand=point`, a pointing hand in the face's own skin colour)

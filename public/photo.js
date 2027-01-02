@@ -111,19 +111,24 @@ export class PhotoGuard {
 
 // How much of what the closed eyes are painted on is a hand. `mask`: n x n, 0-255, how much each place looks like a hand or a
 // sleeve, for the square `rect` [x, y, w, h] in 0..1 of the picture. The patches are those of eyelids.js, with a margin.
+// `cloth`: how much of that is cloth. A headscarf or a beanie is next to the eyes for as long as somebody is there, and is no hand: with those, 26 of 345
+// people waited 8 s for nothing. So cloth only counts where the closed eye is painted, and there it may be twice as much.
+const CLOTH = 0.02;
 const PATCH = 0.55 * 1.4;    // their side, in distances between the outer eye corners
-export function handShare(mask, n, rect, lm, w, h) {
+export function handShare(mask, n, rect, lm, w, h, cloth = null) {
   const ax = lm[33].x * w, ay = lm[33].y * h, bx = lm[263].x * w, by = lm[263].y * h, iod = Math.hypot(bx - ax, by - ay), ux = (bx - ax) / iod, uy = (by - ay) / iod;
   let most = 0;
   for (const [out, inner] of [[33, 133], [263, 362]]) {
-    const cx = (lm[out].x + lm[inner].x) * w / 2, cy = (lm[out].y + lm[inner].y) * h / 2; let hit = 0, all = 0;
+    const cx = (lm[out].x + lm[inner].x) * w / 2, cy = (lm[out].y + lm[inner].y) * h / 2; let hit = 0, all = 0, worn = 0, painted = 0;
     for (let j = 0; j < 24; j++) for (let i = 0; i < 24; i++) {
+      const paint = Math.hypot(((i + 0.5) / 12 - 1) * 1.4 / 0.97, (((j + 0.5) / 12 - 1) * 1.4 + 0.04) / 0.86) < 0.95; // feather() in eyelids.js
       const a = ((i + 0.5) / 24 - 0.5) * PATCH * iod, b = ((j + 0.5) / 24 - 0.5) * PATCH * iod;
       const u = Math.floor(((cx + a * ux - b * uy) / w - rect[0]) / rect[2] * n), v = Math.floor(((cy + a * uy + b * ux) / h - rect[1]) / rect[3] * n);
       if (u < 0 || v < 0 || u >= n || v >= n) continue;
-      all++; if (mask[v * n + u] > 90) hit++;
+      const k = v * n + u; all++; if (paint) painted++;
+      if (mask[k] > 90) { if (!cloth || 2 * cloth[k] <= mask[k]) hit++; else if (paint) worn++; }
     }
-    if (all) most = Math.max(most, hit / all);
+    if (all) most = Math.max(most, hit / all, painted ? worn / painted * HAND / CLOTH : 0);
   }
   return most;
 }

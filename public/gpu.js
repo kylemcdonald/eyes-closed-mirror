@@ -10,12 +10,12 @@ const N = 256; // both models look at 256x256 pictures
 const TIMEOUT = 5, STARTUP = 40; // seconds. A frame that takes this long isn't coming. Compiling the shaders is slower
 
 // What the mirror needs from the segmenter's six scores per pixel, one byte each: how much it is not face skin, then how
-// much it is a hand or sleeve. MediaPipe takes the softmax on the CPU; here only these 2 of 24 bytes leave the GPU.
+// much it is a hand or sleeve, and how much of that is cloth. MediaPipe takes the softmax on the CPU; here only these 3 of 24 bytes leave the GPU.
 const PACK = `
 @group(0) @binding(0) var<storage, read> score: array<f32>;
 @group(0) @binding(1) var<storage, read_write> packed: array<u32>;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
-  var live: vec4f; var body: vec4f;
+  var live: vec4f; var body: vec4f; var cloth: vec4f;
   for (var k = 0u; k < 4u; k++) {
     let at = (id.x * 4u + k) * 6u;
     var top = score[at]; var sum = 0.0; var e: array<f32, 6>;
@@ -23,9 +23,11 @@ const PACK = `
     for (var c = 0u; c < 6u; c++) { e[c] = exp(score[at + c] - top); sum += e[c]; }
     live[k] = 1.0 - e[${SEG_FACE_SKIN}] / sum;
     body[k] = (e[${SEG_BODY_SKIN}] + e[${SEG_CLOTHES}]) / sum;
+    cloth[k] = e[${SEG_CLOTHES}] / sum;
   }
   packed[id.x] = pack4x8unorm(live);
   packed[${N * N / 4}u + id.x] = pack4x8unorm(body);
+  packed[${N * N / 2}u + id.x] = pack4x8unorm(cloth);
 }`;
 
 const download = async (url) => {
@@ -215,9 +217,9 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
   });
 
   // Segment two square crops of one frame ({ x, y, s } in frame px). Resolves as soon as the GPU has the work; read()
-  // then waits for the crops with their `live` (not face skin) and `body` (hand or sleeve), 0-255.
+  // then waits for the crops with their `live` (not face skin), `body` (hand or sleeve) and `cloth` (that part of body), 0-255.
   const pack = await device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code: PACK }), entryPoint: 'main' } });
-  const half = N * N, pairs = labels && each(() => ({ crops: [0, 1].map(() => ({ ...input(labels, -1, 1), packed: buffer(2 * half, STORAGE | COPY_SRC) })), both: buffer(4 * half, MAP_READ | COPY_DST) }));
+  const half = N * N, pairs = labels && each(() => ({ crops: [0, 1].map(() => ({ ...input(labels, -1, 1), packed: buffer(3 * half, STORAGE | COPY_SRC) })), both: buffer(6 * half, MAP_READ | COPY_DST) }));
   async function masks(frame, rects, classes, person = 0) {
     const { crops, both } = pairs(person);
     const outs = await Promise.all(rects.map(({ x, y, s }, i) => {
@@ -234,7 +236,7 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
         entries: [o.toGpuBuffer(), packed].map((buffer, binding) => ({ binding, resource: { buffer } })) }));
       pass.dispatchWorkgroups(half / 4 / 64);
       pass.end();
-      encoder.copyBufferToBuffer(packed, 0, both, i * 2 * half, 2 * half);
+      encoder.copyBufferToBuffer(packed, 0, both, i * 3 * half, 3 * half);
     });
     device.queue.submit([encoder.finish()]);
     const all = classes && await Promise.all(outs.map(([o]) => allClasses(o))); // only the debug page looks at these
@@ -242,7 +244,7 @@ async function prepare(L, device, task, segmenter, guard, eyelids, answers, peop
     return { rects, read: async () => {
       const bytes = await read(both);
       return rects.map((r, i) => ({ ...r, canvas: crops[i].ctx.canvas, classes: all?.[i],
-        live: new Uint8Array(bytes, i * 2 * half, half), body: new Uint8Array(bytes, (i * 2 + 1) * half, half) }));
+        live: new Uint8Array(bytes, i * 3 * half, half), body: new Uint8Array(bytes, (i * 3 + 1) * half, half), cloth: new Uint8Array(bytes, (i * 3 + 2) * half, half) }));
     } };
   }
   async function allClasses(o) {

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { veils, disagree, overlap, level, EyeCheck } from '../public/clear.js';
-import { PhotoGuard } from '../public/photo.js';
+import { veils, disagree, overlap, level, trust, brightness, EyeCheck } from '../public/clear.js';
+import { PhotoGuard, handShare, HAND } from '../public/photo.js';
 import { OUTLINE } from '../public/people.js';
 import { capturePose } from '../public/face.js';
 
@@ -60,3 +60,20 @@ test('glasses that always reflect get a photo for now after 2.5 s, a head in fro
   assert.ok(guard(3, 9000).took >= 7500, `${guard(3, 9000).took}`);
 });
 test('closed eyes that are there already are never replaced by covered ones', () => assert.equal(guard(1.3, 12000, { must: true }).took, null));
+
+test('a headscarf next to the eyes is no hand, skin at the same place is, and so is a sleeve over an eye', () => {
+  const near = mask((x) => x < 0.44), none = mask(() => false), lm = face(), share = (m, cloth) => handShare(m, N, whole, lm, 1, 1, cloth);
+  assert.ok(share(near, none) > HAND); assert.ok(share(near, near) <= HAND, `${share(near, near)}`); assert.ok(share(near) > HAND);
+  const sleeve = mask((x) => x < 0.46); assert.ok(share(sleeve, sleeve) > HAND);
+});
+test('a crop that sees no face where there is one does not count in very weak light, and does in any other', () => {
+  const crop = (live, body) => ({ live: mask(() => live), body: mask(() => body), x: 0, y: 0, s: 100 }), band = [30, 30, 70, 50], face = crop(false, false), nothing = crop(true, false), hand = crop(true, true);
+  assert.deepEqual(trust([face, nothing], N, band, 8), [1, 0]);
+  assert.deepEqual(trust([face, nothing], N, band, 90), [0.5, 0.5]);
+  assert.deepEqual(trust([face, nothing], N, band, 20), [0.75, 0.25]);
+  for (const pair of [[face, face], [nothing, nothing], [hand, hand], [face, hand]]) assert.deepEqual(trust(pair, N, band, 8), [0.5, 0.5]);
+});
+test('the brightness of a part of the picture comes from the coarsest level', () => {
+  const data = new Uint8Array(100).map((_, i) => (i % 10 < 5 ? 10 : 200)), pyr = { x0: 80, y0: 0, levels: [null, null, null, { w: 10, h: 10, data }] };
+  assert.equal(brightness(pyr, [80, 8, 120, 40]), 10); assert.equal(brightness(pyr, [120, 8, 160, 40]), 200);
+});

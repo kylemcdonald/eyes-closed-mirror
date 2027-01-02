@@ -56,13 +56,13 @@ export function tooLarge(lm, w, h) {
   return Math.hypot((lm[263].x - lm[33].x) * w, (lm[263].y - lm[33].y) * h) > 0.28 * Math.min(w, h) && OUTLINE.some((i) => lm[i].x < 0 || lm[i].y < 0 || lm[i].x > 1 || lm[i].y > 1);
 }
 // Marks a face in a square mask of n x n that shows the part of the picture from x, y on, `s` px wide: whatever is there belongs to that face.
-export function mark(mask, n, lm, w, h, x, y, s) {
+export function mark(mask, n, lm, w, h, x, y, s, value = 255) {
   const p = OUTLINE.map((i) => [(lm[i].x * w - x) / s * n, (lm[i].y * h - y) / s * n]), mx = p.reduce((a, q) => a + q[0], 0) / p.length, my = p.reduce((a, q) => a + q[1], 0) / p.length;
   for (const q of p) { q[0] = mx + 1.05 * (q[0] - mx); q[1] = my + 1.05 * (q[1] - my); }
   for (let j = Math.max(0, Math.ceil(Math.min(...p.map((q) => q[1])))); j < n && j <= Math.max(...p.map((q) => q[1])); j++) {
     let from = Infinity, to = -Infinity; // the outline is convex, more or less: one stretch in each row
     p.forEach(([ax, ay], i) => { const [bx, by] = p[(i + 1) % p.length]; if ((ay <= j) === (by <= j)) return; const q = ax + (j - ay) / (by - ay) * (bx - ax); from = Math.min(from, q); to = Math.max(to, q); });
-    if (from < n && to > 0) mask.fill(255, j * n + Math.max(0, Math.floor(from)), j * n + Math.min(n, Math.ceil(to)));
+    if (from < n && to > 0) mask.fill(value, j * n + Math.max(0, Math.floor(from)), j * n + Math.min(n, Math.ceil(to)));
   }
 }
 
