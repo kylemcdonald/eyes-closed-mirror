@@ -15,6 +15,8 @@ const CLEAR = 300;           // ms since the last sign of a hand. Its edge is bl
 export const HOLD = { first: 250, later: 700 }; // ms that all of it has to last
 const WINDOW = 120;          // ms over which the speed is measured: the landmarks tremble from frame to frame
 const PATIENCE = 3000;       // ms with both eyes in the picture, then the best frame so far has to do
+const VEILED = 2500;         // ms with something else in front of an eye (clear.js: hair, another head). It may always be there, like glasses that reflect,
+export const MUCH = 2;            // but those never cover that much more than they may. That is somebody else, and about to go
 const COVERED = 8000;        // ms with a hand in the way. It may be none (a beard, glasses), so take a photo then, but only until there is a better one
 const SLOW = 500;            // ms before "hold still" or "center your face" shows because of what is only wanted
 const CENTER = 'Center your face', FACE = 'Face the camera', EYES = 'Show both eyes', STILL = 'Hold still';
@@ -61,13 +63,14 @@ export function steps(d, w, h) {
 export class PhotoGuard {
   // `keep()`: put this frame aside, it is the best one so far.
   constructor(keep = () => {}) { this.keep = keep; this.reset(); }
-  reset() { this.path = []; this.good = this.spent = this.covered = 0; this.blind = false; this.handAt = -1e9; this.last = -1e9; this.best = null; this.wait = { why: '', since: 0 }; this.speed = 0; }
+  reset() { this.path = []; this.good = this.spent = this.covered = this.veiled = 0; this.veilAt = this.muchAt = -1e9; this.blind = false; this.handAt = -1e9; this.last = -1e9; this.best = null; this.wait = { why: '', since: 0 }; this.speed = 0; }
 
   // One frame with a face. `pose`: capturePose() of it. `sharp()`: how sharp the eyes are. `blocked`: another reason against
   // a photo. `hand`: how much of the patches around the eyes is one, 0..1, or null as long as nobody knows, but will soon.
+  // `veil`: how much else there is in front of an eye, 1 is the most there may be.
   // `must`: there is a photo already, take only a good one. Returns
   // why this frame isn't good (''), the `hint` for the visitor, and whether to `take` the best one now.
-  look({ lm, w, h, viewW, viewH, pose, sharp, hold = HOLD.first, blocked = '', hand = 0, must = false, t }) {
+  look({ lm, w, h, viewW, viewH, pose, sharp, hold = HOLD.first, blocked = '', hand = 0, veil = 0, must = false, t }) {
     if (t - this.last > 500) this.reset();
     const passed = Math.min(100, t - this.last); this.last = t;
     const { iod, room, seen } = placed(lm, w, h, viewW, viewH), speed = this.speed = this.moving(lm, w, h, iod, t);
@@ -75,20 +78,22 @@ export class PhotoGuard {
     if (never) { this.good = 0; return { ...this.say(never, t, 0), take: false }; }
     if (hand > HAND) this.handAt = t;
     const covered = t - this.handAt < CLEAR; // no patience with a hand: it would be in the picture for as long as the visitor stays
-    if (covered) this.covered += passed; else this.spent += passed;
+    if (veil > 1) this.veilAt = t; if (veil > MUCH) this.muchAt = t;
+    const veiled = !covered && t - this.veilAt < CLEAR;
+    if (covered) this.covered += passed; else { this.spent += passed; if (veiled) this.veiled += passed * (t - this.muchAt < CLEAR ? VEILED / COVERED : 1); }
     // Frames from before the hands were known may have one in front of the eyes, also if there is none any more: it may have just gone.
     if (this.blind && hand !== null) this.best = null;
     this.blind = hand === null;
-    const tight = room < ROOM || seen < SEEN, why = covered ? EYES : tight ? CENTER : !pose.facing ? FACE : speed > SPEED ? STILL : '';
+    const tight = room < ROOM || seen < SEEN, why = covered || veiled ? EYES : tight ? CENTER : !pose.facing ? FACE : speed > SPEED ? STILL : '';
     // A good frame is better than any other, and any other is better than one with a hand. Among those it counts how much is
     // wrong, more than how sharp they are.
-    const over = (v, limit) => Math.max(0, v / limit - 1), good = why ? covered ? 0 : 1 : 2;
-    const score = sharp() / (1 + over(speed, SPEED) + 3 * over(pose.turn, 1) + 20 * (hand ?? 0) + (tight ? 2 : 0));
+    const over = (v, limit) => Math.max(0, v / limit - 1), good = why ? covered ? 0 : veiled ? 0.5 : 1 : 2;
+    const score = sharp() / (1 + over(speed, SPEED) + 3 * over(pose.turn, 1) + 20 * (hand ?? 0) + 3 * over(veil, 1) + (tight ? 2 : 0));
     // Whether the head moves. One frame can't tell, nor can two in quick succession, but a slow device has no more than two in this time.
     const known = this.path.length > 2 || (this.path.length === 2 && t - this.path[0][4] >= WINDOW);
-    if (known && (!this.best || good > this.best.good || (good === this.best.good && score > this.best.score))) { this.best = { good, score, why, t, covered }; this.keep(); }
+    if (known && (!this.best || good > this.best.good || (good === this.best.good && score > this.best.score))) { this.best = { good, score, why, t, covered: covered || veiled }; this.keep(); }
     this.good = why ? 0 : this.good || t;
-    return { ...this.say(why, t, why === FACE ? 0 : SLOW), take: !this.blind && ((!why && t - this.good >= hold) || (!must && ((this.spent >= PATIENCE && !covered && !this.best?.covered) || this.covered >= COVERED))) };
+    return { ...this.say(why, t, why === FACE ? 0 : SLOW), take: !this.blind && ((!why && t - this.good >= hold) || (!must && ((this.spent >= PATIENCE && !covered && !this.best?.covered) || (this.veiled >= VEILED && !covered && !!this.best) || this.covered >= COVERED))) };
   }
   // A hint that comes and goes with every tremble helps nobody.
   say(why, t, delay) {
