@@ -204,7 +204,7 @@ frames and objects all stay in front. Body skin + clothes (a hand or sleeve) sep
 are covered. Two square crops around the eyes are segmented for every frame. Either can protect a hand or sleeve. The mirror
 averages other non-face predictions to reduce false positives from sharp shadows. In almost no light (the face at most 24 of 255 bright) the wide crop takes very
 dark skin for background, and then a crop counts less the less face it sees in the middle of the face (`trust` in `public/clear.js`): 4 of 38
-people with very dark skin got no closed eyes there, or after 4 to 10 s, and none of 37 with light skin. Now all 75 do, within 3 s. The wide crop (3.2x the eye band's width) shows the model the whole hand and arm. Without
+people with very dark skin got no closed eyes there, or after 4 to 10 s, and none of 37 with light skin. Now all 75 do, 74 within 1 s and the darkest picture after 1 to 7 s. The wide crop (3.2x the eye band's width) shows the model the whole hand and arm. Without
 that it calls a finger face skin, above all when motion blurs it. The tight one (1.6x) keeps the edges sharp. On generated
 photos of people holding a finger over one eye, degraded with blur, motion and dim light, the tight crop alone finds 70% of
 the finger, the wide one 77%, both 83%. In the live benchmark (`&hand=point`, a pointing hand in the face's own skin colour)
